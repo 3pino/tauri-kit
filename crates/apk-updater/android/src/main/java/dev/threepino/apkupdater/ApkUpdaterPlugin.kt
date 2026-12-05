@@ -1,0 +1,181 @@
+package dev.threepino.apkupdater
+
+import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.core.content.FileProvider
+import app.tauri.annotation.Command
+import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.TauriPlugin
+import app.tauri.plugin.Channel
+import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSObject
+import app.tauri.plugin.Plugin
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+
+/** plugins.apk-updater in tauri.conf.json */
+@InvokeArg
+class UpdaterConfig {
+  lateinit var repo: String
+}
+
+@InvokeArg
+class DownloadArgs {
+  lateinit var url: String
+  var onProgress: Channel? = null
+}
+
+@TauriPlugin
+class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
+  // The config is read after the plugin is loaded (when a command is called)
+  private val rules by lazy { UrlRules(getConfig(UpdaterConfig::class.java).repo) }
+
+  private fun canInstallPackages(): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+
+  @Command
+  fun canInstall(invoke: Invoke) {
+    val ret = JSObject()
+    ret.put("granted", canInstallPackages())
+    invoke.resolve(ret)
+  }
+
+  /** Opens the "install unknown apps" settings screen (Android 8 and later). */
+  @Command
+  fun openInstallSettings(invoke: Invoke) {
+    try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+        activity.startActivity(intent)
+      }
+      invoke.resolve()
+    } catch (ex: Exception) {
+      invoke.reject(ex.message)
+    }
+  }
+
+  /**
+   * Finds the tag of the latest release without the GitHub API (unauthenticated, the API allows 60 requests
+   * per hour, and other people on the same IP, such as a mobile network or a VPN, can make it return 403).
+   * It reads the redirect target of the "latest release" page instead.
+   */
+  @Command
+  fun latestTag(invoke: Invoke) {
+    Thread {
+      try {
+        val conn = URL(rules.latestUrl).openConnection() as HttpURLConnection
+        try {
+          conn.instanceFollowRedirects = false
+          conn.connectTimeout = 15_000
+          conn.readTimeout = 15_000
+          if (conn.responseCode !in 300..399) throw Exception("最新のリリースを確かめられません (HTTP ${conn.responseCode})")
+          val tag = rules.tagFromLocation(conn.getHeaderField("Location"))
+            ?: throw Exception("最新のリリースのタグを読めません")
+          invoke.resolve(JSObject().put("tag", tag))
+        } finally {
+          conn.disconnect()
+        }
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
+      }
+    }.start()
+  }
+
+  /**
+   * Downloads the APK into the cache and opens the system installer.
+   * The signature check on replacement is done by the Android installer (only an APK signed with the same key as the installed app gets in).
+   */
+  @Command
+  fun downloadAndInstall(invoke: Invoke) {
+    val args = invoke.parseArgs(DownloadArgs::class.java)
+    if (!rules.isAllowed(args.url)) {
+      invoke.reject("このアドレスからはダウンロードしません")
+      return
+    }
+    Thread {
+      try {
+        val dir = File(activity.cacheDir, "updates")
+        dir.deleteRecursively()
+        dir.mkdirs()
+        val part = File(dir, "update.apk.part")
+        val file = File(dir, "update.apk")
+        download(args.url, part, args.onProgress)
+        if (!looksLikeApk(part)) {
+          part.delete()
+          throw Exception("取った APK が壊れています")
+        }
+        if (!part.renameTo(file)) throw Exception("取った APK を置けませんでした")
+        install(file)
+        invoke.resolve()
+      } catch (ex: Exception) {
+        invoke.reject(ex.message ?: ex.toString())
+      }
+    }.start()
+  }
+
+  private fun looksLikeApk(file: File): Boolean {
+    val head = ByteArray(4)
+    val n = file.inputStream().use { it.read(head) }
+    return n == 4 && ApkRules.looksLikeApk(head)
+  }
+
+  private fun download(url: String, file: File, progress: Channel?) {
+    // A GitHub download goes through a redirect to another host (objects.githubusercontent.com)
+    val conn = URL(url).openConnection() as HttpURLConnection
+    conn.instanceFollowRedirects = true
+    conn.connectTimeout = 15_000
+    conn.readTimeout = 30_000
+    try {
+      if (conn.responseCode !in 200..299) throw Exception("ダウンロードに失敗しました (HTTP ${conn.responseCode})")
+      val total = conn.contentLengthLong
+      var downloaded = 0L
+      var lastSent = 0L
+      conn.inputStream.use { input ->
+        file.outputStream().use { output ->
+          val buf = ByteArray(64 * 1024)
+          while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            output.write(buf, 0, n)
+            downloaded += n
+            val now = System.currentTimeMillis()
+            if (progress != null && now - lastSent > 150) {
+              lastSent = now
+              progress.send(progressObj(downloaded, total))
+            }
+          }
+        }
+      }
+      progress?.send(progressObj(downloaded, total))
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun progressObj(downloaded: Long, total: Long): JSObject {
+    val o = JSObject()
+    o.put("downloaded", downloaded)
+    o.put("total", if (total > 0) total else null)
+    return o
+  }
+
+  private fun install(file: File) {
+    val uri = FileProvider.getUriForFile(activity, "${activity.packageName}.apkupdater", file)
+    @Suppress("DEPRECATION")
+    val intent = Intent(Intent.ACTION_INSTALL_PACKAGE).apply {
+      setDataAndType(uri, "application/vnd.android.package-archive")
+      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+      activity.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+      intent.action = Intent.ACTION_VIEW
+      activity.startActivity(intent)
+    }
+  }
+}
