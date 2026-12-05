@@ -1,0 +1,5 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow vibrating for touch feedback and switching it on or off"
+permissions = ["allow-vibrate", "allow-set-enabled"]

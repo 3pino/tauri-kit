@@ -6,6 +6,7 @@
 | --- | --- |
 | [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
+| [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -82,6 +83,29 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 ```sh
 cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest
 ```
+
+## haptics の使い方
+
+`src-tauri/Cargo.toml`（Android だけ）:
+
+```toml
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
+```
+
+`src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
+
+JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-web/core/haptics` の `createHaptics` が呼ぶ）:
+
+| コマンド | 引数 | やること |
+| --- | --- | --- |
+| `vibrate` | `{ ms, enabled? }` | 短く振動する（1〜1000 ms、既定 12 ms）。鳴らさないときも成功として返す |
+| `set_enabled` | `{ enabled }` | アプリの「操作時の振動」の設定を保存し、WebView の標準の振動（長押しなど）へ反映してから返す |
+
+- 鳴らすのは、アプリの設定がオン、着信音がサイレントでない、集中モードが「すべて許可」のときだけ。読めないものがあれば鳴らさない
+- デバイス自身の「タッチ操作の振動」の設定は読まない。用途はタッチだけ（通知・通話・アラームにしない）
+- WebView の `navigator.vibrate` は、押している最中（user activation が無い）に拒否されることがあるため、長押しの合図はネイティブで鳴らす
+- Kotlin の試験: `cd src-tauri/gen/android && ./gradlew :tauri-plugin-haptics:testDebugUnitTest`
 
 ## ライセンス
 

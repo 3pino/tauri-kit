@@ -1,0 +1,13 @@
+[package]
+name = "tauri-plugin-haptics"
+version = "0.1.0"
+description = "Short vibrations for touch feedback on Android, following the app's setting, the ringer mode and Do Not Disturb"
+edition = "2021"
+publish = false
+links = "tauri-plugin-haptics"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
