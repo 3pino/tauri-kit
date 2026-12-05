@@ -15,7 +15,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.2.0" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
