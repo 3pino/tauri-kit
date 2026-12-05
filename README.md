@@ -4,9 +4,39 @@
 
 | クレート | 役目 |
 | --- | --- |
+| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
+
+## tauri-kit の使い方
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.2.0" }
+# 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+```
+
+`src-tauri/src/lib.rs`:
+
+```rust
+use tauri_kit::{platform::PlatformInfo, BuilderExt};
+
+tauri::Builder::default()
+    .with_single_instance() // 最初に。2 つ目の起動は、既存の `main` ウィンドウを前に出す（Android は何もしない）
+    .with_platform("__MYAPP_PLATFORM__", &PlatformInfo::detect()) // window.__MYAPP_PLATFORM__ に OS の事実を入れる
+    .with_updater() // デスクトップの updater と process（Android は何もしない）
+    .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
+```
+
+- `with_single_instance_then(|app| …)`: 2 つ目の起動のときの動きを、アプリが決める
+- `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
+- 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
+- `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
+- `tauri-plugin-single-instance` はアプリの依存に要らない（権限が無いので、kit が持つ）
 
 ## apk-updater の使い方
 

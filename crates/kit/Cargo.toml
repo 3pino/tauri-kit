@@ -1,0 +1,23 @@
+[package]
+name = "tauri-kit"
+version = "0.1.0"
+description = "Boilerplate shared by the 3pino Tauri apps: single instance, updater, platform facts, devtools"
+edition = "2021"
+publish = false
+
+[features]
+# Lets `open_devtools` work in release builds too (enables tauri's `devtools` feature)
+default = ["devtools"]
+devtools = ["tauri/devtools"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The desktop-only plugins. The apps keep their own direct dependency on tauri-plugin-updater and
+# tauri-plugin-process too: tauri-build only finds a plugin's permissions through a direct dependency.
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
