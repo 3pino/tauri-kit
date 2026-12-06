@@ -20,6 +20,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - run: npx --yes -p github:3pino/works#v0.10.0 check-docs
       - run: npx --yes -p github:3pino/works#v0.10.0 check-typos
       - uses: dtolnay/rust-toolchain@stable
         with:
