@@ -45,7 +45,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.1.0" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
