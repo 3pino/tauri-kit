@@ -65,7 +65,18 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// second launch (instead of showing the main window). No-op on Android.
     fn with_single_instance_then<F>(self, on_second_launch: F) -> Self
     where
-        F: Fn(&AppHandle<R>) + Send + Sync + 'static;
+        F: Fn(&AppHandle<R>) + Send + Sync + 'static,
+    {
+        self.with_single_instance_args(move |app, _args| on_second_launch(app))
+    }
+
+    /// Like [`with_single_instance_then`](Self::with_single_instance_then), and the reaction also gets the
+    /// command line of the second launch (`args[0]` is the program), e.g. to open the page it asks for.
+    /// The callback runs while the second process waits; hand slow or blocking work to another thread.
+    /// No-op on Android.
+    fn with_single_instance_args<F>(self, on_second_launch: F) -> Self
+    where
+        F: Fn(&AppHandle<R>, Vec<String>) + Send + Sync + 'static;
 
     /// Desktop: the updater (checks `latest.json`, verifies the signature with the public key in
     /// `tauri.conf.json`) and the process plugin (relaunch after the swap). No-op on Android; there the
@@ -77,14 +88,14 @@ pub trait BuilderExt<R: Runtime>: Sized {
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
-    fn with_single_instance_then<F>(self, on_second_launch: F) -> Self
+    fn with_single_instance_args<F>(self, on_second_launch: F) -> Self
     where
-        F: Fn(&AppHandle<R>) + Send + Sync + 'static,
+        F: Fn(&AppHandle<R>, Vec<String>) + Send + Sync + 'static,
     {
         #[cfg(desktop)]
         {
-            self.plugin(tauri_plugin_single_instance::init(move |app, _args, _cwd| {
-                on_second_launch(app)
+            self.plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+                on_second_launch(app, args)
             }))
         }
         #[cfg(not(desktop))]

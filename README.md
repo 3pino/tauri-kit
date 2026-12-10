@@ -15,7 +15,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -34,6 +34,7 @@ tauri::Builder::default()
 ```
 
 - `with_single_instance_then(|app| …)`: 2 つ目の起動のときの動きを、アプリが決める
+- `with_single_instance_args(|app, args| …)`: 同じで、2 つ目の起動のコマンドライン（`args[0]` はプログラム）も受ける（kakiume: `--page` で求めたページを開く）。2 つ目のプロセスが待っているあいだに呼ばれるので、重い処理は別のスレッドへ
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
@@ -45,7 +46,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -90,7 +91,7 @@ cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTes
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.3.0" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
