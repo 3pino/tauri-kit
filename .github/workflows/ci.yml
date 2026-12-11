@@ -20,8 +20,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - run: npx --yes -p github:3pino/works#v0.13.1 check-docs
-      - run: npx --yes -p github:3pino/works#v0.13.1 check-typos
+      - run: npx --yes -p github:3pino/works#v0.14.0 check-docs
+      - run: npx --yes -p github:3pino/works#v0.14.0 check-typos
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

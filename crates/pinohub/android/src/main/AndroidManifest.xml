@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Seeing pinohub (its package and its content provider) -->
+    <queries>
+        <package android:name="dev.pinohub.app" />
+        <provider android:authorities="dev.pinohub.app.link" />
+    </queries>
+
+    <application>
+        <!-- What pinohub hands over: messages from the server and a change of the server. Only pinohub may
+             send to it: the permission is defined by pinohub, signature level, so only pinohub holds it.
+             The app names its handler (a PinohubHandler) in its own manifest:
+             <meta-data android:name="dev.threepino.pinohub.handler" android:value="com.example.MyHandler" /> -->
+        <receiver
+            android:name="dev.threepino.pinohub.PushReceiver"
+            android:exported="true"
+            android:permission="dev.pinohub.permission.DELIVER">
+            <intent-filter>
+                <action android:name="dev.pinohub.action.PUSH" />
+                <action android:name="dev.pinohub.action.SERVER_CHANGED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

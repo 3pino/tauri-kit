@@ -1,0 +1,16 @@
+[package]
+name = "tauri-plugin-pinohub"
+version = "0.1.0"
+description = "The link to pinohub: the server's address, and the messages pinohub hands to the app (Android receiver, desktop config file)"
+edition = "2021"
+publish = false
+links = "tauri-plugin-pinohub"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

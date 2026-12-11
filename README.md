@@ -7,6 +7,7 @@
 | [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
+| [`tauri-plugin-pinohub`](crates/pinohub) | pinohub との連携: サーバーのアドレスを尋ねる（Android は pinohub に、PC は設定ファイル）。Android では、pinohub が渡す通知を受ける |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -15,7 +16,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.5.0" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -46,7 +47,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.5.0" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -91,7 +92,7 @@ cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTes
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.4.0" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.5.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
@@ -107,6 +108,53 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 - デバイス自身の「タッチ操作の振動」の設定は読まない。用途はタッチだけ（通知・通話・アラームにしない）
 - WebView の `navigator.vibrate` は、押している最中（user activation が無い）に拒否されることがあるため、長押しの合図はネイティブで鳴らす
 - Kotlin の試験: `cd src-tauri/gen/android && ./gradlew :tauri-plugin-haptics:testDebugUnitTest`
+
+## pinohub の使い方
+
+3Pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.5.0" }
+```
+
+`src-tauri/src/lib.rs`: `.plugin(tauri_plugin_pinohub::init())`（すべての OS）。`src-tauri/capabilities/*.json` に権限 `pinohub:default`（読むだけなら `pinohub:allow-server`）。
+
+JS から呼ぶコマンド（`plugin:pinohub|…`）:
+
+| コマンド | 引数 | 返り値 |
+| --- | --- | --- |
+| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は pinohub に尋ねる。PC は pinohub の設定ファイル（`<設定のフォルダ>/pinohub/config.json`）を読む（`url` だけ。`state` は `unknown`） |
+| `open` | なし | なし（Android: pinohub を開く。無ければダウンロードのページ） |
+| `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを pinohub に渡す。pinohub が、利用者に尋ねてから使う） |
+
+- `url` が空なら、サーバーは未設定。`installed` が偽なら、pinohub が無い（Android は、本物の pinohub の署名まで確かめる）。アプリは、その画面で「pinohub で設定」を出す
+- アプリは、`url` に自分のパス（`/disnans`・`/offsave`）を足して使う
+- Rust だけで足りるとき（PC のアプリ）は、`tauri_plugin_pinohub::config::server_url()` が設定ファイルを直接読む
+
+### メッセージを受ける（Android）
+
+pinohub のブロードキャスト（サーバーからのメッセージ、サーバーの変更）は、ライブラリの `PushReceiver` が受け、アプリの `PinohubHandler` に渡す。`PushReceiver` は、pinohub だけが送れる（署名レベルの権限で守る。Android 14 以降は、送り主のパッケージも見る）。
+
+```kotlin
+class MyHandler : PinohubHandler {
+  override fun onPush(context: Context, push: Push) { /* push.app・push.data から通知を出す */ }
+  override fun onServerChanged(context: Context, server: Server) {}
+}
+```
+
+アプリの `AndroidManifest.xml`（`<application>` の中）に、ハンドラの名前を書く。引数の無いコンストラクターが要る。
+
+```xml
+<meta-data android:name="dev.threepino.pinohub.handler" android:value="com.example.MyHandler" />
+```
+
+- 呼ばれるのは、別のスレッド（`goAsync`）。Android が処理を待つのは 10 秒ほど。通知を出すところまでをここで行い、重い取得は、そのあとのサービスに任せる
+- アプリは起動していなくてもよい（このために、プロセスが起こされる）
+- 通知を出すのは、いつもアプリ。pinohub は、アプリの代わりに通知を出さない
+- 画面（JS）には渡さない。画面があるときは、`server` を読み直す（アプリに戻ったときなど）
+- Kotlin の試験: `cd src-tauri/gen/android && ./gradlew :tauri-plugin-pinohub:testDebugUnitTest`
 
 ## ライセンス
 

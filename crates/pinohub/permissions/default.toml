@@ -1,0 +1,5 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow reading the server pinohub holds, opening pinohub, and handing it an address"
+permissions = ["allow-server", "allow-open", "allow-setup"]
