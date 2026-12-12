@@ -56,4 +56,7 @@ jobs:
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
           test -n "$manifest" && test -f "$manifest"
           echo "TAURI_ANDROID_DIR=$(dirname "$manifest")/mobile/android" >> "$GITHUB_ENV"
-      - run: gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest
+      - name: Fetch retry-transient.sh
+        run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.15.1/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
+      # Retries only on transient failures such as Maven's 429 (Too Many Requests)
+      - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest
