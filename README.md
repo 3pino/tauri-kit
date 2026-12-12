@@ -78,13 +78,7 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）
 
-### Kotlin の試験
-
-アプリの Android プロジェクトから動かす。
-
-```sh
-cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest
-```
+Kotlin の試験は、下の「Kotlin の試験」。
 
 ## haptics の使い方
 
@@ -107,7 +101,7 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 - 鳴らすのは、アプリの設定がオン、着信音がサイレントでない、集中モードが「すべて許可」のときだけ。読めないものがあれば鳴らさない
 - デバイス自身の「タッチ操作の振動」の設定は読まない。用途はタッチだけ（通知・通話・アラームにしない）
 - WebView の `navigator.vibrate` は、押している最中（user activation が無い）に拒否されることがあるため、長押しの合図はネイティブで鳴らす
-- Kotlin の試験: `cd src-tauri/gen/android && ./gradlew :tauri-plugin-haptics:testDebugUnitTest`
+- Kotlin の試験: 下の「Kotlin の試験」
 
 ## pinohub の使い方
 
@@ -154,7 +148,20 @@ class MyHandler : PinohubHandler {
 - アプリは起動していなくてもよい（このために、プロセスが起こされる）
 - 通知を出すのは、いつもアプリ。pinohub は、アプリの代わりに通知を出さない
 - 画面（JS）には渡さない。画面があるときは、`server` を読み直す（アプリに戻ったときなど）
-- Kotlin の試験: `cd src-tauri/gen/android && ./gradlew :tauri-plugin-pinohub:testDebugUnitTest`
+- Kotlin の試験: 下の「Kotlin の試験」
+
+## Kotlin の試験
+
+`android-check/` が、各プラグインの Kotlin を Android の SDK と tauri の Android のライブラリでコンパイルし、単体の試験を動かす（Rust のビルド・APK・実機は使わない）。CI の `android` が、push のたびに動かす。Android Gradle Plugin と Kotlin の版は、アプリの Android プロジェクトとそろえる（`android-check/build.gradle.kts`）。
+
+```sh
+export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
+gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest
+```
+
+- `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-36` が要る
+- プラグインを足したら、`android-check/settings.gradle.kts` と CI のタスクにも足す
+- 取り込むアプリの Android プロジェクトでも、`cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest` のように動かせる
 
 ## ライセンス
 

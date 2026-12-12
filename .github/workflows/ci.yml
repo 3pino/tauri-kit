@@ -1,5 +1,4 @@
-# push・PR のたびに、Rust の試験が通るかを確かめる。
-# Kotlin の試験は、取り込む側のアプリの CI（`./gradlew :tauri-plugin-apk-updater:testDebugUnitTest`）が行う。
+# push・PR のたびに、Rust の試験と、Android のプラグインの Kotlin の試験（android-check/）が通るかを確かめる。
 name: CI
 
 on:
@@ -20,8 +19,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - run: npx --yes -p github:3pino/works#v0.14.0 check-docs
-      - run: npx --yes -p github:3pino/works#v0.14.0 check-typos
+      - run: npx --yes -p github:3pino/works#v0.15.1 check-docs
+      - run: npx --yes -p github:3pino/works#v0.15.1 check-typos
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -32,3 +31,29 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # Compiles each plugin's Kotlin against the Android SDK and tauri's Android library, and runs the unit tests.
+  # No Rust build, no APK, no device.
+  android:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.9.2
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - uses: android-actions/setup-android@v4
+        with:
+          # Only the SDK to compile with (no emulator, no adb)
+          packages: 'platforms;android-36 build-tools;36.0.0'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The Android library of the tauri crate
+        run: |
+          manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
+          test -n "$manifest" && test -f "$manifest"
+          echo "TAURI_ANDROID_DIR=$(dirname "$manifest")/mobile/android" >> "$GITHUB_ENV"
+      - run: gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest
