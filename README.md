@@ -160,6 +160,25 @@ class MyHandler : PinohubHandler {
 - 少しのあいだ止まるので、メインスレッドでは呼ばない
 - Kotlin の試験: 下の「Kotlin の試験」
 
+### 起動中に受け渡す（PC）
+
+PC では、起動しているアプリが、pinohub にローカルのソケット（Windows は名前付きパイプ）でつなぎ、サーバーからのメッセージを受け、自分のメッセージ（`up`）を送れる（pinohub の docs/link.md の「起動しているアプリとの受け渡し（PC）」）。
+
+```rust
+use tauri_plugin_pinohub::handoff::{self, Event};
+
+let link = handoff::connect("offsave", |event| match event {
+    Event::Push(p) => { /* p.data */ }
+    Event::Server(s) => { /* s.state（connected など） */ }
+    Event::Gone => { /* pinohub が終わった。自分でつなぐ */ }
+});
+link.up(&serde_json::json!({"type": "heartbeat"})).await?;
+```
+
+- pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
+- `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
+- 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
+
 ## Kotlin の試験
 
 `android-check/` が、各プラグインの Kotlin を Android の SDK と tauri の Android のライブラリでコンパイルし、単体の試験を動かす（Rust のビルド・APK・実機は使わない）。CI の `android` が、push のたびに動かす。Android Gradle Plugin と Kotlin の版は、アプリの Android プロジェクトとそろえる（`android-check/build.gradle.kts`）。

@@ -5,7 +5,8 @@
 //!   Android asks pinohub's content provider (Kotlin, see `android/`); a PC reads pinohub's config file
 //!   ([`config`]). An app's code does not care which: it gets a [`Server`].
 //! - **Messages** (Android): pinohub's broadcast reaches the library's `PushReceiver`, which calls the
-//!   app's `PinohubHandler` (named in the manifest). See the README.
+//!   app's `PinohubHandler` (named in the manifest). See the README. On a PC, a running app connects to
+//!   pinohub with [`handoff::connect`] (a local socket or pipe), which also sends the app's `up`.
 //! - `plugin:pinohub|open` opens pinohub (or its download page); `plugin:pinohub|setup` `{ server }`
 //!   hands pinohub an address the app used to keep (pinohub asks the user before using it). Android only.
 //!
@@ -13,6 +14,8 @@
 //! A PC app that only needs the address (no webview command) can call [`config::server_url`] directly.
 
 pub mod config;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod handoff;
 
 use serde::{Deserialize, Serialize};
 use tauri::{
