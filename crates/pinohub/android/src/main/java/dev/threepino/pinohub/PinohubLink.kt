@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import org.json.JSONObject
 import java.security.MessageDigest
 
 /** Asks pinohub, after making sure the app that answers is the genuine pinohub. */
@@ -28,6 +29,27 @@ object PinohubLink {
         } catch (e: SecurityException) {
             Server(installed = true, denied = true)
         }
+    }
+
+    /**
+     * Sends [data] to this app's part of the server through pinohub's connection. Null when pinohub
+     * sent it; otherwise why not: `absent` (no genuine pinohub), `old_pinohub` (it has no `up`),
+     * `denied`, or pinohub's reason (`not_connected`, `server_old`, `bad_json`, `too_large`).
+     * The server's answer comes back as a push ([PinohubHandler.onPush]). Blocks briefly: not on the main thread.
+     */
+    fun up(ctx: Context, data: JSONObject): String? {
+        val provider = ctx.packageManager.resolveContentProvider(Contract.AUTHORITY, 0)
+        if (provider == null || provider.packageName != Contract.PINOHUB_PACKAGE) return "absent"
+        if (!Contract.isGenuine(signers(ctx, Contract.PINOHUB_PACKAGE))) return "absent"
+        val b = try {
+            ctx.contentResolver.call(Uri.parse("content://${Contract.AUTHORITY}"), "up", data.toString(), null)
+        } catch (e: SecurityException) {
+            return "denied"
+        } catch (e: Exception) {
+            // An older pinohub (no such method) or pinohub went away
+            return "old_pinohub"
+        } ?: return "old_pinohub"
+        return Contract.upAnswer(b.getBoolean("ok"), b.getString("reason"))
     }
 
     /** Opens pinohub; when it is not installed, its download page. */

@@ -150,6 +150,14 @@ class MyHandler : PinohubHandler {
 - アプリは起動していなくてもよい（このために、プロセスが起こされる）
 - 通知を出すのは、いつもアプリ。pinohub は、アプリの代わりに通知を出さない
 - 画面（JS）には渡さない。画面があるときは、`server` を読み直す（アプリに戻ったときなど）
+
+### サーバーに送る（Android）
+
+`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、pinohub の接続に乗せて送る（pinohub の docs/link.md の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
+
+- 答えは、送れたら `null`。だめなら理由: `absent`（pinohub が無い）・`old_pinohub`（pinohub が古い）・`denied`・`not_connected`（pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
+- 送れなかったら、アプリは自分でサーバーにつなぐ。送れても、サーバーが受け取ったとは限らない。答えが来なければ、あとで送り直す
+- 少しのあいだ止まるので、メインスレッドでは呼ばない
 - Kotlin の試験: 下の「Kotlin の試験」
 
 ## Kotlin の試験

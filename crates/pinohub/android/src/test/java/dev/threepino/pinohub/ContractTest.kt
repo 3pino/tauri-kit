@@ -41,4 +41,12 @@ class ContractTest {
         assertTrue(j.getBoolean("installed"))
         assertFalse(Server.ABSENT.toJson().getBoolean("installed"))
     }
+
+    @Test
+    fun anUpAnswerIsNullWhenSentElseTheReason() {
+        assertNull(Contract.upAnswer(true, ""))
+        assertEquals("not_connected", Contract.upAnswer(false, "not_connected"))
+        assertEquals("refused", Contract.upAnswer(false, ""))
+        assertEquals("refused", Contract.upAnswer(false, null))
+    }
 }
