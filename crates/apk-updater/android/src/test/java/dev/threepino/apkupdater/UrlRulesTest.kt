@@ -58,4 +58,13 @@ class UrlRulesTest {
       assertThrows(bad, IllegalArgumentException::class.java) { UrlRules(bad) }
     }
   }
+
+  @Test
+  fun theTagOfAnAllowedApk() {
+    assertEquals("v0.2.0", rules.tagOf("https://github.com/3pino/offsave/releases/download/v0.2.0/offsave_0.2.0_android-arm64.apk"))
+    assertEquals("v0.4.0-beta.2", rules.tagOf("https://github.com/3pino/offsave/releases/download/v0.4.0-beta.2/offsave_0.4.0-beta.2_android-arm64.apk"))
+    assertNull(rules.tagOf("https://github.com/3pino/fixplor/releases/download/v0.2.0/a.apk"))
+    assertNull(rules.tagOf("https://github.com/3pino/offsave/releases/download/latest/a.apk"))
+    assertNull(rules.tagOf("https://github.com/3pino/offsave/releases/download/v1.0.0/x/a.apk"))
+  }
 }

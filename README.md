@@ -69,11 +69,13 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `can_install` | なし | `{ granted }`（「不明なアプリのインストール」の許可） |
+| `can_install` | なし | `{ granted, via }`（入れられるか。`via` は `pinohub`（pinohub が入れる）か `installer`（「不明なアプリのインストール」の許可）） |
 | `open_install_settings` | なし | なし（その設定画面を開く） |
 | `latest_tag` | なし | `{ tag }`（GitHub の API を使わず、`releases/latest` の転送先から読む） |
-| `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | なし（取って、インストーラーを開く） |
+| `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（pinohub に頼んだか、取ってインストーラーを開いたか） |
 
+- [pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、pinohub に頼む（pinohub の `docs/link.md` の「更新を頼む」）。pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。pinohub が失敗したときは、許可があればインストーラーで入れ直す
+- pinohub に頼むのは、本物の pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確かめ方）のときだけ
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）

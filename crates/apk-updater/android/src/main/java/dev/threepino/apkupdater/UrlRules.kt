@@ -22,6 +22,14 @@ class UrlRules(repo: String) {
   /** Extracts the tag name (`v1.2.3`) from the redirect target of `latestUrl` (`.../releases/tag/v1.2.3`); null if it is not as expected. */
   fun tagFromLocation(location: String?): String? = location?.let { tagLocation.matchEntire(it)?.groupValues?.get(1) }
 
+  /** The release tag of an allowed APK URL (`.../releases/download/<tag>/<file>.apk`); null for anything else. */
+  fun tagOf(url: String): String? {
+    if (!isAllowed(url)) return null
+    val parts = url.removePrefix(allowedPrefix).split('/')
+    if (parts.size != 2) return null
+    return parts[0].takeIf { TAG.matches(it) }
+  }
+
   fun isAllowed(url: String): Boolean =
     url.startsWith(allowedPrefix) &&
       url.endsWith(".apk") &&
@@ -30,6 +38,7 @@ class UrlRules(repo: String) {
 
   companion object {
     private val REPO = Regex("^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$")
+    private val TAG = Regex("^v?\\d+(\\.\\d+){1,3}([-+][0-9A-Za-z.-]+)?$")
   }
 }
 

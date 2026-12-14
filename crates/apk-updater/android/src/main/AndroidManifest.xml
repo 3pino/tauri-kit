@@ -2,6 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- pinohub installs the update when it can (its content provider takes the request) -->
+    <queries>
+        <package android:name="dev.pinohub.app" />
+        <provider android:authorities="dev.pinohub.app.link" />
+    </queries>
+
     <application>
         <!-- A dedicated class and authority, so it does not collide with the app's own FileProvider -->
         <provider

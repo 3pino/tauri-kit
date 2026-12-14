@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Log
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -32,17 +33,30 @@ class DownloadArgs {
 
 @TauriPlugin
 class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
+  private companion object {
+    const val TAG = "ApkUpdater"
+    const val POLL_MS = 500L
+  }
+
   // The config is read after the plugin is loaded (when a command is called)
   private val rules by lazy { UrlRules(getConfig(UpdaterConfig::class.java).repo) }
 
   private fun canInstallPackages(): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
 
+  /**
+   * Whether the app can update now: pinohub can install it (`via` is `pinohub`), or the app may open
+   * the system installer (`installer`).
+   */
   @Command
   fun canInstall(invoke: Invoke) {
-    val ret = JSObject()
-    ret.put("granted", canInstallPackages())
-    invoke.resolve(ret)
+    Thread {
+      val viaPinohub = PinohubUpdates.ready(activity)
+      val ret = JSObject()
+      ret.put("granted", viaPinohub || canInstallPackages())
+      ret.put("via", if (viaPinohub) "pinohub" else "installer")
+      invoke.resolve(ret)
+    }.start()
   }
 
   /** Opens the "install unknown apps" settings screen (Android 8 and later). */
@@ -99,6 +113,17 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
     }
     Thread {
       try {
+        // pinohub first: it installs with Shizuku (no permission, no installer screen)
+        val tag = rules.tagOf(args.url)
+        if (tag != null && PinohubUpdates.ready(activity)) {
+          val why = viaPinohub(tag, args.onProgress)
+          if (why == null) {
+            invoke.resolve(JSObject().put("via", "pinohub"))
+            return@Thread
+          }
+          Log.w(TAG, "pinohub did not update the app ($why); the installer takes over")
+          if (!canInstallPackages()) throw Exception("pinohub で更新できませんでした（$why）")
+        }
         val dir = File(activity.cacheDir, "updates")
         dir.deleteRecursively()
         dir.mkdirs()
@@ -111,11 +136,32 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
         }
         if (!part.renameTo(file)) throw Exception("取った APK を置けませんでした")
         install(file)
-        invoke.resolve()
+        invoke.resolve(JSObject().put("via", "installer"))
       } catch (ex: Exception) {
         invoke.reject(ex.message ?: ex.toString())
       }
     }.start()
+  }
+
+  /**
+   * Asks pinohub to install [tag] and passes its progress on. Returns null once pinohub installs (Android
+   * then replaces this app and ends this process), else why it did not.
+   */
+  private fun viaPinohub(tag: String, progress: Channel?): String? {
+    PinohubUpdates.start(activity, tag)?.let { return it }
+    var misses = 0
+    while (true) {
+      Thread.sleep(POLL_MS)
+      val status = PinohubUpdates.status(activity)
+      misses = if (status == null) misses + 1 else 0
+      when (val step = PinohubWait.step(status?.state, status?.error, misses)) {
+        PinohubWait.Step.Wait -> if (status != null && progress != null) {
+          progress.send(progressObj(status.downloaded, status.total))
+        }
+        PinohubWait.Step.Installing -> return null
+        is PinohubWait.Step.Failed -> return step.reason
+      }
+    }
   }
 
   private fun looksLikeApk(file: File): Boolean {
