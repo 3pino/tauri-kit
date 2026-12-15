@@ -75,7 +75,7 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 | `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（pinohub に頼んだか、取ってインストーラーを開いたか） |
 
 - [pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、pinohub に頼む（pinohub の `docs/link.md` の「更新を頼む」）。pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。pinohub が失敗したときは、許可があればインストーラーで入れ直す
-- pinohub に頼むのは、本物の pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確かめ方）のときだけ
+- pinohub に頼むのは、本物の pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）
@@ -107,7 +107,7 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 
 ## pinohub の使い方
 
-3Pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
+3pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
 
 `src-tauri/Cargo.toml`:
 
@@ -125,7 +125,7 @@ JS から呼ぶコマンド（`plugin:pinohub|…`）:
 | `open` | なし | なし（Android: pinohub を開く。無ければダウンロードのページ） |
 | `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを pinohub に渡す。pinohub が、利用者に尋ねてから使う） |
 
-- `url` が空なら、サーバーは未設定。`installed` が偽なら、pinohub が無い（Android は、本物の pinohub の署名まで確かめる）。アプリは、その画面で「pinohub で設定」を出す
+- `url` が空なら、サーバーは未設定。`installed` が偽なら、pinohub が無い（Android は、本物の pinohub の署名まで確認する）。アプリは、その画面で「pinohub で設定」を出す
 - アプリは、`url` に自分のパス（`/disnans`・`/offsave`）を足して使う
 - Rust だけで足りるとき（PC のアプリ）は、`tauri_plugin_pinohub::config::server_url()` が設定ファイルを直接読む
 

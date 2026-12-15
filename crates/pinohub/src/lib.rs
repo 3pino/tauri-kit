@@ -1,4 +1,4 @@
-//! The link between an app and pinohub (3pino Works): pinohub keeps the address of 3Pino Works
+//! The link between an app and pinohub (3pino Works): pinohub keeps the address of 3pino Works
 //! Server and hands the apps their messages. The app has no server settings of its own.
 //!
 //! - **The server** (`plugin:pinohub|server`): the address, the login on it and the connection state.

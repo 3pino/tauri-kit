@@ -87,7 +87,7 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
           conn.instanceFollowRedirects = false
           conn.connectTimeout = 15_000
           conn.readTimeout = 15_000
-          if (conn.responseCode !in 300..399) throw Exception("最新のリリースを確かめられません (HTTP ${conn.responseCode})")
+          if (conn.responseCode !in 300..399) throw Exception("最新のリリースを確認できません (HTTP ${conn.responseCode})")
           val tag = rules.tagFromLocation(conn.getHeaderField("Location"))
             ?: throw Exception("最新のリリースのタグを読めません")
           invoke.resolve(JSObject().put("tag", tag))
