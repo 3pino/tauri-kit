@@ -7,6 +7,7 @@
 | [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
+| [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確かめ、足りないものを付ける |
 | [`tauri-plugin-pinohub`](crates/pinohub) | pinohub との連携: サーバーのアドレスを尋ねる（Android は pinohub に、PC は設定ファイル）。Android では、pinohub が渡す通知を受ける |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -105,6 +106,63 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 - WebView の `navigator.vibrate` は、押している最中（user activation が無い）に拒否されることがあるため、長押しの合図はネイティブで鳴らす
 - Kotlin の試験: 下の「Kotlin の試験」
 
+## shizuku の使い方
+
+[Shizuku](https://shizuku.rikka.app/)（と、同じ API で答える Shizuku+ など）を通して、`adb shell` と同じ権限でコマンドを動かす。アプリの Android の設定は、設定画面へ案内せずに、これで付ける。
+
+`src-tauri/Cargo.toml`（Android だけ）:
+
+```toml
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+```
+
+`src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shizuku::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `shizuku:default`。
+
+- マニフェスト（`queries` と `rikka.shizuku.ShizukuProvider`）はライブラリが持つ。アプリのマニフェストとプラグインに書かない（同じ provider が 2 つになる）
+- Shizuku の binder は、provider のあるプロセス（アプリの既定のプロセス）に届く。画面を別のプロセスで動かすアプリ（pinohub）は、JS の命令を使わず、既定のプロセスから Kotlin の `ShizukuShell`・`SettingChecks` を呼ぶ
+
+JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-web/android` が呼ぶ）:
+
+| コマンド | 引数 | 返り値 |
+| --- | --- | --- |
+| `status` | なし | `{ state, manager }`。`state` は `not_installed`・`not_running`・`too_old`・`no_permission`・`denied`・`ready`。`manager` は入っている Shizuku のパッケージ（無ければ null） |
+| `request` | なし | `status` と同じ（Shizuku の許可の画面を出し、答えを待つ） |
+| `open_manager` | なし | `{ opened }`（Shizuku のアプリを開く） |
+| `check` | `{ items }` | `status` に `items: [{ id, ok, error }]` を足したもの |
+| `fix` | `{ items }` | `check` と同じ。足りないものを Shizuku で付けてから確かめ直す（許可がまだなら、先に許可の画面を出す） |
+| `open_app_settings` | なし | `{ opened }`（このアプリの「アプリ情報」。shell で変えられないものだけに使う） |
+
+`items` は設定の名前の配列:
+
+| 名前 | 付いているとき | 付け方 |
+| --- | --- | --- |
+| `battery` | 電池の最適化の対象外 | `cmd deviceidle whitelist +<pkg>` と `appops set <pkg> RUN_ANY_IN_BACKGROUND allow` |
+| `notifications` | 通知を出せる | `pm grant <pkg> android.permission.POST_NOTIFICATIONS`（Android 13 以降。12 以前は付けられない） |
+| `secure_settings` | `WRITE_SECURE_SETTINGS` を持つ | `pm grant` |
+| `usage_access` | 使用状況へのアクセス | `appops set <pkg> GET_USAGE_STATS allow` |
+| `overlay` | 他のアプリの上に表示 | `appops set <pkg> SYSTEM_ALERT_WINDOW allow` |
+| `all_files` | すべてのファイルへのアクセス（Android 10 以前は保存領域の権限） | `appops set --uid <pkg> MANAGE_EXTERNAL_STORAGE allow` |
+| `permission:<権限>` | その権限を持つ | `pm grant <pkg> <権限>` |
+| `accessibility:<クラス>` | そのユーザー補助のサービスが有効 | `settings put secure enabled_accessibility_services …`（ほかのサービスは残す） |
+| `notification_listener:<クラス>` | その通知リスナーが許可されている | `cmd notification allow_listener <pkg>/<クラス>` |
+| `device_admin:<クラス>` | そのデバイス管理者が有効 | `dpm set-active-admin --user current <pkg>/<クラス>` |
+
+- `<クラス>` は完全な名前（`dev.offsave.enforcer.GuardService`）。アプリの ID からの相対の名前にしない
+- `error`: `shizuku_<state>`（Shizuku が使えないので付けていない）・`failed: <出力>`・`unsupported`（この Android では shell で変えられない）・`unknown`（知らない名前）
+- 権限の付与は、利用者が「今後は表示しない」で拒否した印（`user-set`・`user-fixed`）を先に消してから行う
+
+アプリの Kotlin（自分のプラグイン）から使うときは、`build.gradle.kts` に `implementation(project(":tauri-plugin-shizuku"))` を足す（アプリが直接の依存に持てば、tauri.settings.gradle が組み込む）。
+
+```kotlin
+val state = ShizukuShell.state(context)            // ShizukuShell.State
+val r = ShizukuShell.exec(listOf("pm", "grant", context.packageName, perm))  // 止まるので、メインスレッドで呼ばない
+val result = SettingChecks.fix(context, listOf("battery", "notifications"))   // 同じく
+```
+
+- `ShizukuShell.warn` を差し替えると、警告をアプリの記録に回せる
+- Kotlin の試験: 下の「Kotlin の試験」
+
 ## pinohub の使い方
 
 3pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
@@ -185,7 +243,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 
 ```sh
 export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
-gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest
+gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
 ```
 
 - `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-36` が要る

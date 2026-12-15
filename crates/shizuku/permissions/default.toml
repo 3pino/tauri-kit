@@ -1,0 +1,12 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow reading Shizuku's state, asking for its permission, opening it, and checking and fixing the app's Android settings through it"
+permissions = [
+  "allow-status",
+  "allow-request",
+  "allow-open-manager",
+  "allow-check",
+  "allow-fix",
+  "allow-open-app-settings",
+]

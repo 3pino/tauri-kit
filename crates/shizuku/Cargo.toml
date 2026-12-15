@@ -1,0 +1,13 @@
+[package]
+name = "tauri-plugin-shizuku"
+version = "0.1.0"
+description = "Commands with the shell's rights through Shizuku on Android, and the app's Android settings checked and fixed with them"
+edition = "2021"
+publish = false
+links = "tauri-plugin-shizuku"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
