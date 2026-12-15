@@ -8,7 +8,7 @@
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
-| [`tauri-plugin-pinohub`](crates/pinohub) | pinohub との連携: サーバーのアドレスを尋ねる（Android は pinohub に、PC は設定ファイル）。Android では、pinohub が渡す通知を受ける |
+| [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスを尋ねる（Android は Pinohub に、PC は設定ファイル）。Android では、Pinohub が渡す通知を受ける |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -17,7 +17,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -36,7 +36,7 @@ tauri::Builder::default()
 ```
 
 - `with_single_instance_then(|app| …)`: 2 つ目の起動のときの動きを、アプリが決める
-- `with_single_instance_args(|app, args| …)`: 同じで、2 つ目の起動のコマンドライン（`args[0]` はプログラム）も受ける（kakiume: `--page` で求めたページを開く）。2 つ目のプロセスが待っているあいだに呼ばれるので、重い処理は別のスレッドへ
+- `with_single_instance_args(|app, args| …)`: 同じで、2 つ目の起動のコマンドライン（`args[0]` はプログラム）も受ける（Kakiume: `--page` で求めたページを開く）。2 つ目のプロセスが待っているあいだに呼ばれるので、重い処理は別のスレッドへ
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
@@ -49,7 +49,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -71,13 +71,13 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `can_install` | なし | `{ granted, via }`（入れられるか。`via` は `pinohub`（pinohub が入れる）か `installer`（「不明なアプリのインストール」の許可）） |
+| `can_install` | なし | `{ granted, via }`（入れられるか。`via` は `pinohub`（Pinohub が入れる）か `installer`（「不明なアプリのインストール」の許可）） |
 | `open_install_settings` | なし | なし（その設定画面を開く） |
 | `latest_tag` | なし | `{ tag }`（GitHub の API を使わず、`releases/latest` の転送先から読む） |
-| `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（pinohub に頼んだか、取ってインストーラーを開いたか） |
+| `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（Pinohub に頼んだか、取ってインストーラーを開いたか） |
 
-- [pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、pinohub に頼む（pinohub の `docs/link.md` の「更新を頼む」）。pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。pinohub が失敗したときは、許可があればインストーラーで入れ直す
-- pinohub に頼むのは、本物の pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ
+- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `docs/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す
+- Pinohub に頼むのは、本物の Pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）
@@ -90,7 +90,7 @@ Kotlin の試験は、下の「Kotlin の試験」。
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
@@ -115,13 +115,13 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shizuku::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `shizuku:default`。
 
 - マニフェスト（`queries` と `rikka.shizuku.ShizukuProvider`）はライブラリが持つ。アプリのマニフェストとプラグインに書かない（同じ provider が 2 つになる）
-- Shizuku の binder は、provider のあるプロセス（アプリの既定のプロセス）に届く。画面を別のプロセスで動かすアプリ（pinohub）は、JS の命令を使わず、既定のプロセスから Kotlin の `ShizukuShell`・`SettingChecks` を呼ぶ
+- Shizuku の binder は、provider のあるプロセス（アプリの既定のプロセス）に届く。画面を別のプロセスで動かすアプリ（Pinohub）は、JS の命令を使わず、既定のプロセスから Kotlin の `ShizukuShell`・`SettingChecks` を呼ぶ
 
 JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-web/android` が呼ぶ）:
 
@@ -166,12 +166,12 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 
 ## Pinohub の使い方
 
-3pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
+3pino Works Server のアドレスの管理と通知の配達は、[Pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、Pinohub に尋ねる。Pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
 
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
+tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_pinohub::init())`（すべての OS）。`src-tauri/capabilities/*.json` に権限 `pinohub:default`（読むだけなら `pinohub:allow-server`）。
@@ -180,17 +180,17 @@ JS から呼ぶコマンド（`plugin:pinohub|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は pinohub に尋ねる。PC は pinohub の設定ファイル（`<設定のフォルダ>/pinohub/config.json`）を読む（`url` だけ。`state` は `unknown`） |
-| `open` | なし | なし（Android: pinohub を開く。無ければダウンロードのページ） |
-| `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを pinohub に渡す。pinohub が、利用者に尋ねてから使う） |
+| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は Pinohub に尋ねる。PC は Pinohub の設定ファイル（`<設定のフォルダ>/pinohub/config.json`）を読む（`url` だけ。`state` は `unknown`） |
+| `open` | なし | なし（Android: Pinohub を開く。無ければダウンロードのページ） |
+| `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを Pinohub に渡す。Pinohub が、利用者に尋ねてから使う） |
 
-- `url` が空なら、サーバーは未設定。`installed` が偽なら、pinohub が無い（Android は、本物の pinohub の署名まで確認する）。アプリは、その画面で「pinohub で設定」を出す
+- `url` が空なら、サーバーは未設定。`installed` が偽なら、Pinohub が無い（Android は、本物の Pinohub の署名まで確認する）。アプリは、その画面で「Pinohub で設定」を出す
 - アプリは、`url` に自分のパス（`/disnans`・`/offsave`）を足して使う
 - Rust だけで足りるとき（PC のアプリ）は、`tauri_plugin_pinohub::config::server_url()` が設定ファイルを直接読む
 
 ### メッセージを受ける（Android）
 
-pinohub のブロードキャスト（サーバーからのメッセージ、サーバーの変更）は、ライブラリの `PushReceiver` が受け、アプリの `PinohubHandler` に渡す。`PushReceiver` は、pinohub だけが送れる（署名レベルの権限で守る。Android 14 以降は、送り主のパッケージも見る）。
+Pinohub のブロードキャスト（サーバーからのメッセージ、サーバーの変更）は、ライブラリの `PushReceiver` が受け、アプリの `PinohubHandler` に渡す。`PushReceiver` は、Pinohub だけが送れる（署名レベルの権限で守る。Android 14 以降は、送り主のパッケージも見る）。
 
 ```kotlin
 class MyHandler : PinohubHandler {
@@ -207,21 +207,21 @@ class MyHandler : PinohubHandler {
 
 - 呼ばれるのは、別のスレッド（`goAsync`）。Android が処理を待つのは 10 秒ほど。通知を出すところまでをここで行い、重い取得は、そのあとのサービスに任せる
 - アプリは起動していなくてもよい（このために、プロセスが起こされる）
-- 通知を出すのは、いつもアプリ。pinohub は、アプリの代わりに通知を出さない
+- 通知を出すのは、いつもアプリ。Pinohub は、アプリの代わりに通知を出さない
 - 画面（JS）には渡さない。画面があるときは、`server` を読み直す（アプリに戻ったときなど）
 
 ### サーバーに送る（Android）
 
-`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、pinohub の接続に乗せて送る（pinohub の docs/link.md の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
+`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、Pinohub の接続に乗せて送る（pinohub の docs/link.md の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
 
-- 答えは、送れたら `null`。だめなら理由: `absent`（pinohub が無い）・`old_pinohub`（pinohub が古い）・`denied`・`not_connected`（pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
+- 答えは、送れたら `null`。だめなら理由: `absent`（Pinohub が無い）・`old_pinohub`（Pinohub が古い）・`denied`・`not_connected`（Pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
 - 送れなかったら、アプリは自分でサーバーにつなぐ。送れても、サーバーが受け取ったとは限らない。答えが来なければ、あとで送り直す
 - 少しのあいだ止まるので、メインスレッドでは呼ばない
 - Kotlin の試験: 下の「Kotlin の試験」
 
 ### 起動中に受け渡す（PC）
 
-PC では、起動しているアプリが、pinohub にローカルのソケット（Windows は名前付きパイプ）でつなぎ、サーバーからのメッセージを受け、自分のメッセージ（`up`）を送れる（pinohub の docs/link.md の「起動しているアプリとの受け渡し（PC）」）。
+PC では、起動しているアプリが、Pinohub にローカルのソケット（Windows は名前付きパイプ）でつなぎ、サーバーからのメッセージを受け、自分のメッセージ（`up`）を送れる（pinohub の docs/link.md の「起動しているアプリとの受け渡し（PC）」）。
 
 ```rust
 use tauri_plugin_pinohub::handoff::{self, Event};
@@ -234,8 +234,8 @@ let link = handoff::connect("offsave", |event| match event {
 link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 ```
 
-- pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
-- `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
+- Pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
+- `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
 - 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
 
 ## Kotlin の試験
