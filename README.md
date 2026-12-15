@@ -7,7 +7,7 @@
 | [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
-| [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確かめ、足りないものを付ける |
+| [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
 | [`tauri-plugin-pinohub`](crates/pinohub) | pinohub との連携: サーバーのアドレスを尋ねる（Android は pinohub に、PC は設定ファイル）。Android では、pinohub が渡す通知を受ける |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -130,7 +130,7 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | `request` | なし | `status` と同じ（Shizuku の許可の画面を出し、答えを待つ） |
 | `open_manager` | なし | `{ opened }`（Shizuku のアプリを開く） |
 | `check` | `{ items }` | `status` に `items: [{ id, ok, error }]` を足したもの |
-| `fix` | `{ items }` | `check` と同じ。足りないものを Shizuku で付けてから確かめ直す（許可がまだなら、先に許可の画面を出す） |
+| `fix` | `{ items }` | `check` と同じ。足りないものを Shizuku で付けてから確認し直す（許可がまだなら、先に許可の画面を出す） |
 | `open_app_settings` | なし | `{ opened }`（このアプリの「アプリ情報」。shell で変えられないものだけに使う） |
 
 `items` は設定の名前の配列:
@@ -144,7 +144,7 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | `overlay` | 他のアプリの上に表示 | `appops set <pkg> SYSTEM_ALERT_WINDOW allow` |
 | `all_files` | すべてのファイルへのアクセス（Android 10 以前は保存領域の権限） | `appops set --uid <pkg> MANAGE_EXTERNAL_STORAGE allow` |
 | `permission:<権限>` | その権限を持つ | `pm grant <pkg> <権限>` |
-| `accessibility:<クラス>` | そのユーザー補助のサービスが有効 | `settings put secure enabled_accessibility_services …`（ほかのサービスは残す） |
+| `accessibility:<クラス>` | そのユーザー補助のサービスが有効 | `settings put secure enabled_accessibility_services …`（他のサービスは残す） |
 | `notification_listener:<クラス>` | その通知リスナーが許可されている | `cmd notification allow_listener <pkg>/<クラス>` |
 | `device_admin:<クラス>` | そのデバイス管理者が有効 | `dpm set-active-admin --user current <pkg>/<クラス>` |
 
