@@ -40,7 +40,8 @@ tauri::Builder::default()
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
-- `tauri-plugin-single-instance` はアプリの依存に要らない（権限が無いので、kit が持つ）
+- `with_window_state()`: デスクトップで、`main` ウィンドウが、前に終わったときの大きさ・位置・最大化で開く（Android は何もしない）。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
+- `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 
 ## apk-updater の使い方
 
@@ -163,7 +164,7 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 - `ShizukuShell.warn` を差し替えると、警告をアプリの記録に回せる
 - Kotlin の試験: 下の「Kotlin の試験」
 
-## pinohub の使い方
+## Pinohub の使い方
 
 3pino Works Server のアドレスの管理と通知の配達は、[pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、pinohub に尋ねる。pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
 

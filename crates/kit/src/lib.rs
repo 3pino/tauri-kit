@@ -7,6 +7,7 @@
 //!     .with_single_instance()                                   // first: a second launch must not start up
 //!     .with_platform("__MYAPP_PLATFORM__", &tauri_kit::platform::PlatformInfo::detect())
 //!     .with_updater()                                           // desktop only; no-op on Android
+//!     .with_window_state()                                      // desktop only: the main window keeps its size and place
 //!     .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
 //! ```
 //!
@@ -85,6 +86,11 @@ pub trait BuilderExt<R: Runtime>: Sized {
 
     /// Assigns `window.<global_name>` to `info` before the page loads. See [`platform`]
     fn with_platform(self, global_name: &str, info: &impl Serialize) -> Self;
+
+    /// Desktop: the main window (label `main`) comes back with the size, position and maximized state it
+    /// had when the app last ended. Other windows (an app that opens more of them) start as they are made.
+    /// No-op on Android. See [`window_state`]
+    fn with_window_state(self) -> Self;
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
@@ -119,5 +125,58 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
 
     fn with_platform(self, global_name: &str, info: &impl Serialize) -> Self {
         self.plugin(platform::plugin(global_name, info))
+    }
+
+    fn with_window_state(self) -> Self {
+        #[cfg(desktop)]
+        {
+            self.plugin(window_state::plugin())
+        }
+        #[cfg(not(desktop))]
+        {
+            self
+        }
+    }
+}
+
+/// The window state that comes back at the next start (desktop only).
+#[cfg(desktop)]
+pub mod window_state {
+    use tauri::{plugin::TauriPlugin, Runtime};
+    use tauri_plugin_window_state::{Builder, StateFlags};
+
+    /// The label of the window whose state is kept.
+    pub const MAIN_WINDOW: &str = "main";
+
+    /// What is kept: size, position and maximized. Not visibility (a tray app hides its window on purpose),
+    /// decorations (an app with its own title bar sets them itself) or fullscreen.
+    pub const FLAGS: StateFlags = StateFlags::SIZE.union(StateFlags::POSITION).union(StateFlags::MAXIMIZED);
+
+    /// Only [`MAIN_WINDOW`] is kept: the windows an app opens while it runs have labels of their own
+    /// (each would add an entry to the state file that no later window uses).
+    pub fn tracked(label: &str) -> bool {
+        label == MAIN_WINDOW
+    }
+
+    pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
+        Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_main_window_is_tracked() {
+            assert!(tracked("main"));
+            assert!(!tracked("win-lx3k9a-1"));
+            assert!(!tracked(""));
+        }
+
+        #[test]
+        fn size_position_and_maximized_are_kept_and_nothing_else() {
+            assert!(FLAGS.contains(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED));
+            assert!(!FLAGS.intersects(StateFlags::VISIBLE | StateFlags::DECORATIONS | StateFlags::FULLSCREEN));
+        }
     }
 }
