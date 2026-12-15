@@ -17,7 +17,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.6.1" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -48,7 +48,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.6.1" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -89,7 +89,7 @@ Kotlin の試験は、下の「Kotlin の試験」。
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.6.1" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
@@ -170,7 +170,7 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.6.1" }
+tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.7.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_pinohub::init())`（すべての OS）。`src-tauri/capabilities/*.json` に権限 `pinohub:default`（読むだけなら `pinohub:allow-server`）。
