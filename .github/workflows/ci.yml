@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - run: npx --yes -p github:3pino/works#v0.17.3 check-docs
-      - run: npx --yes -p github:3pino/works#v0.17.3 check-typos
+      - run: npx --yes -p github:3pino/works#claude/ci-release check-docs
+      - run: npx --yes -p github:3pino/works#claude/ci-release check-typos
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -49,7 +49,7 @@ jobs:
       - uses: android-actions/setup-android@v4
         with:
           # Only the SDK to compile with (no emulator, no adb)
-          packages: 'platforms;android-36 build-tools;36.0.0'
+          packages: 'platforms;android-37.0 build-tools;36.0.0'
       - uses: dtolnay/rust-toolchain@stable
       - name: The Android library of the tauri crate
         run: |
@@ -57,6 +57,6 @@ jobs:
           test -n "$manifest" && test -f "$manifest"
           echo "TAURI_ANDROID_DIR=$(dirname "$manifest")/mobile/android" >> "$GITHUB_ENV"
       - name: Fetch retry-transient.sh
-        run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.17.3/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
+        run: curl -fsSL https://raw.githubusercontent.com/3pino/works/claude/ci-release/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
       # Retries only on transient failures such as Maven's 429 (Too Many Requests)
       - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest

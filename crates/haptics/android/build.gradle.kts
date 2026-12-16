@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "dev.threepino.haptics"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         minSdk = 24

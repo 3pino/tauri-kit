@@ -247,7 +247,7 @@ export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r
 gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
 ```
 
-- `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-36` が要る
+- `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-37.0` が必要（compileSdk は works の android.json と同じ 37）
 - プラグインを足したら、`android-check/settings.gradle.kts` と CI のタスクにも足す
 - 取り込むアプリの Android プロジェクトでも、`cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest` のように動かせる
 
