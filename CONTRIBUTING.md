@@ -1,12 +1,14 @@
 # 開発の手引き
 
+最終更新: v0.8.0
+
 tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開発とリリースの手順です。使い方は [README.md](README.md) にあります。共通のルール・リリースの手順は [3pino/works](https://github.com/3pino/works) に従います。
 
 ## 構成
 
 - `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）
 - `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/pinohub/`: Tauri のプラグイン（Rust と Kotlin）
-- `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[README.md の「Kotlin の試験」](README.md#kotlin-の試験)）
+- `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）
 
 ## テスト・検査
 
@@ -14,11 +16,25 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 git config core.hooksPath .githooks                         # 一度だけ。commit の前に check-typos --staged（誤字・画面の言葉）を動かす
 npx --yes -p github:3pino/works#v0.21.0 check-docs
 npx --yes -p github:3pino/works#v0.21.0 check-typos
+npx --yes -p github:3pino/works#v0.21.0 check-pins
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Kotlin の試験は [README.md の「Kotlin の試験」](README.md#kotlin-の試験)。Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works の `android.json` にそろえる（`check-pins` が確かめる）。
+Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works の `android.json` にそろえる（`check-pins` が確認する）。
+
+## Kotlin の試験
+
+`android-check/` が、各プラグインの Kotlin を Android の SDK と tauri の Android のライブラリでコンパイルし、単体の試験を動かす（Rust のビルド・APK・実機は使わない）。CI の `android` が、PR と `main` への push のたびに動かす。Android Gradle Plugin と Kotlin の版は、アプリの Android プロジェクトとそろえる（`android-check/build.gradle.kts`）。
+
+```sh
+export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
+gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
+```
+
+- `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-37.0` が必要（compileSdk は works の android.json と同じ 37）
+- プラグインを足したら、`android-check/settings.gradle.kts` と CI のタスクにも足す
+- 取り込むアプリの Android プロジェクトでも、`cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest` のように動かせる
 
 ## リリース
 
