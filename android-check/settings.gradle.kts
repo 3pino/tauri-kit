@@ -1,5 +1,5 @@
 // Compiles the Android side of the plugins and runs their unit tests, without Rust, an app or a device.
-// The CI runs it (.github/workflows/ci.yml); locally, see "Kotlin の試験" in README.md.
+// The CI runs it (.github/workflows/ci.yml); locally, see "Kotlin の試験" in CONTRIBUTING.md.
 rootProject.name = "tauri-kit-android-check"
 
 val plugins = mapOf(
@@ -18,7 +18,7 @@ for ((name, dir) in plugins) {
 val apiDir: File = requireNotNull(
     System.getenv("TAURI_ANDROID_DIR")?.let(::file)
         ?: plugins.values.map { file("$it/.tauri/tauri-api") }.firstOrNull { it.resolve("build.gradle.kts").isFile },
-) { "Set TAURI_ANDROID_DIR to the mobile/android directory of the tauri crate (see README.md)" }
+) { "Set TAURI_ANDROID_DIR to the mobile/android directory of the tauri crate (see CONTRIBUTING.md)" }
 require(apiDir.resolve("build.gradle.kts").isFile) { "TAURI_ANDROID_DIR has no build.gradle.kts: $apiDir" }
 include(":tauri-android")
 project(":tauri-android").projectDir = apiDir

@@ -9,7 +9,7 @@ import android.util.Log
 import java.security.MessageDigest
 
 /**
- * Hands the app's update to pinohub (pinohub's docs/link.md, "更新を頼む"). Pinohub installs it with
+ * Hands the app's update to pinohub (pinohub's development/link.md, "更新を頼む"). Pinohub installs it with
  * Shizuku, so the app needs no "install unknown apps" permission and the user no installer screen.
  * Pinohub checks who asks (the catalog's signer) and installs only this app, only a newer version,
  * only an APK signed with the catalog's key.

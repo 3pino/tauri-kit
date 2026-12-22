@@ -1,10 +1,12 @@
 # tauri-kit
 
+最終更新: v0.8.0
+
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
 | クレート | 役目 |
 | --- | --- |
-| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール |
+| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元 |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
@@ -76,13 +78,11 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 | `latest_tag` | なし | `{ tag }`（GitHub の API を使わず、`releases/latest` の転送先から読む） |
 | `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（Pinohub に頼んだか、取ってインストーラーを開いたか） |
 
-- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `docs/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す
+- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `development/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す
 - Pinohub に頼むのは、本物の Pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）
-
-Kotlin の試験は、下の「Kotlin の試験」。
 
 ## haptics の使い方
 
@@ -105,7 +105,6 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 - 鳴らすのは、アプリの設定がオン、着信音がサイレントでない、集中モードが「すべて許可」のときだけ。読めないものがあれば鳴らさない
 - デバイス自身の「タッチ操作の振動」の設定は読まない。用途はタッチだけ（通知・通話・アラームにしない）
 - WebView の `navigator.vibrate` は、押している最中（user activation が無い）に拒否されることがあるため、長押しの合図はネイティブで鳴らす
-- Kotlin の試験: 下の「Kotlin の試験」
 
 ## shizuku の使い方
 
@@ -150,7 +149,7 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | `device_admin:<クラス>` | そのデバイス管理者が有効 | `dpm set-active-admin --user current <pkg>/<クラス>` |
 
 - `<クラス>` は完全な名前（`dev.offsave.enforcer.GuardService`）。アプリの ID からの相対の名前にしない
-- `error`: `shizuku_<state>`（Shizuku が使えないので付けていない）・`failed: <出力>`・`unsupported`（この Android では shell で変えられない）・`unknown`（知らない名前）
+- `error`: `shizuku_<state>`（Shizuku が使えないので付けていない）・`failed: <出力>`（コマンドが失敗した）・`failed`（コマンドは成功したが、付いていない）・`unsupported`（この Android では shell で変えられない）・`unknown`（知らない名前）
 - 権限の付与は、利用者が「今後は表示しない」で拒否した印（`user-set`・`user-fixed`）を先に消してから行う
 
 アプリの Kotlin（自分のプラグイン）から使うときは、`build.gradle.kts` に `implementation(project(":tauri-plugin-shizuku"))` を足す（アプリが直接の依存に持てば、tauri.settings.gradle が組み込む）。
@@ -162,11 +161,10 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 ```
 
 - `ShizukuShell.warn` を差し替えると、警告をアプリの記録に回せる
-- Kotlin の試験: 下の「Kotlin の試験」
 
 ## Pinohub の使い方
 
-3pino Works Server のアドレスの管理と通知の配達は、[Pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、Pinohub に尋ねる。Pinohub 側の決まりは、pinohub の [docs/link.md](https://github.com/3pino/pinohub/blob/main/docs/link.md)。
+3pino Works Server のアドレスの管理と通知の配達は、[Pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、Pinohub に尋ねる。Pinohub 側の決まりは、pinohub の [development/link.md](https://github.com/3pino/pinohub/blob/main/development/link.md)。
 
 `src-tauri/Cargo.toml`:
 
@@ -212,16 +210,15 @@ class MyHandler : PinohubHandler {
 
 ### サーバーに送る（Android）
 
-`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、Pinohub の接続に乗せて送る（pinohub の docs/link.md の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
+`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、Pinohub の接続に乗せて送る（pinohub の `development/link.md` の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
 
 - 答えは、送れたら `null`。だめなら理由: `absent`（Pinohub が無い）・`old_pinohub`（Pinohub が古い）・`denied`・`not_connected`（Pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
 - 送れなかったら、アプリは自分でサーバーにつなぐ。送れても、サーバーが受け取ったとは限らない。答えが来なければ、あとで送り直す
 - 少しのあいだ止まるので、メインスレッドでは呼ばない
-- Kotlin の試験: 下の「Kotlin の試験」
 
 ### 起動中に受け渡す（PC）
 
-PC では、起動しているアプリが、Pinohub にローカルのソケット（Windows は名前付きパイプ）でつなぎ、サーバーからのメッセージを受け、自分のメッセージ（`up`）を送れる（pinohub の docs/link.md の「起動しているアプリとの受け渡し（PC）」）。
+PC（Linux・Windows）では、起動しているアプリが、Pinohub にローカルのソケット（Windows は名前付きパイプ）でつなぎ、サーバーからのメッセージを受け、自分のメッセージ（`up`）を送れる（pinohub の `development/link.md` の「起動しているアプリとの受け渡し（PC）」）。
 
 ```rust
 use tauri_plugin_pinohub::handoff::{self, Event};
@@ -238,18 +235,9 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 - `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
 - 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
 
-## Kotlin の試験
+## 開発
 
-`android-check/` が、各プラグインの Kotlin を Android の SDK と tauri の Android のライブラリでコンパイルし、単体の試験を動かす（Rust のビルド・APK・実機は使わない）。CI の `android` が、push のたびに動かす。Android Gradle Plugin と Kotlin の版は、アプリの Android プロジェクトとそろえる（`android-check/build.gradle.kts`）。
-
-```sh
-export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
-gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
-```
-
-- `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-37.0` が必要（compileSdk は works の android.json と同じ 37）
-- プラグインを足したら、`android-check/settings.gradle.kts` と CI のタスクにも足す
-- 取り込むアプリの Android プロジェクトでも、`cd src-tauri/gen/android && ./gradlew :tauri-plugin-apk-updater:testDebugUnitTest` のように動かせる
+構成・試験・リリースの手順は [CONTRIBUTING.md](CONTRIBUTING.md) にあります。
 
 ## ライセンス
 

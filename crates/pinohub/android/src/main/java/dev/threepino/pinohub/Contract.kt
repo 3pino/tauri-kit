@@ -3,7 +3,7 @@ package dev.threepino.pinohub
 import org.json.JSONObject
 
 /**
- * What pinohub and the apps agree on (pinohub: docs/link.md). Every answer and broadcast carries the
+ * What pinohub and the apps agree on (pinohub: development/link.md). Every answer and broadcast carries the
  * version `v`; pinohub raises it only when an old reader would misread, so an app reads what it knows.
  */
 object Contract {
