@@ -14,12 +14,14 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 ```sh
 git config core.hooksPath .githooks                         # 一度だけ。commit の前に check-typos --staged（誤字・画面の言葉）を動かす
-npx --yes -p github:3pino/works#v0.21.0 check-docs
-npx --yes -p github:3pino/works#v0.21.0 check-typos
-npx --yes -p github:3pino/works#v0.21.0 check-pins
+npx --yes -p github:3pino/works#v0.22.0 check-docs
+npx --yes -p github:3pino/works#v0.22.0 check-typos
+npx --yes -p github:3pino/works#v0.22.0 check-pins
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+push の前には、`.githooks/pre-push` が CI の検査のうちコンパイルの要らないものを動かします。
 
 Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works の `android.json` にそろえる（`check-pins` が確認する）。
 
