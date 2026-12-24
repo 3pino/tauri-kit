@@ -239,7 +239,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 
 ## dev-ipc と tauri-plugin-dev の使い方
 
-デスクトップの Tauri アプリで、開発者 CLI からのローカル IPC 要求（`screenshot`・`mobile`・`dom`・`eval`）を受けます。`dev-ipc` は Tauri に依存しません。
+デスクトップの Tauri アプリで、開発者 CLI からのローカル IPC 要求（`screenshot`・`mobile`・`dom`・`eval`）を受けます。`dev-ipc` は Tauri に依存しません。`tauri-plugin-dev` は Tauri 2.13 系（Linux は `webkit2gtk` 3・`gdk` 0.19）が要ります。
 
 `src-tauri/Cargo.toml`:
 
