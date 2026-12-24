@@ -474,7 +474,7 @@ mod tests {
         .unwrap();
 
         // User edits `a` externally; watcher debounce has NOT elapsed yet.
-        app_paths::fs::atomic_write(&target, "{\n  \"a\": 99,\n  \"b\": 1\n}\n").unwrap();
+        app_paths::fs::atomic_write(&target, b"{\n  \"a\": 99,\n  \"b\": 1\n}\n").unwrap();
         // App immediately updates `b` through the watcher.
         let updated = watcher.update_jsonc_field("b", &json!(2)).unwrap();
         let parsed = app_paths::jsonc::parse_value(updated.as_bytes()).unwrap();
