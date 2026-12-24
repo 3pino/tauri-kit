@@ -506,7 +506,7 @@ fn check_path_reachability(path: &Path) -> io::Result<()> {
 
 enum PreparedAction {
     Copy {
-        temp: tempfile::NamedTempFile,
+        temp: tempfile::TempPath,
         needs_backup: bool,
     },
     SkippedExisting {
@@ -635,7 +635,7 @@ fn commit_one_item(
             sync_parent_dir(dst_parent)?;
             hook(Step::AfterBackupExisting(&item.id))?;
             match temp.persist_noclobber(&item.dst) {
-                Ok(_) => {
+                Ok(()) => {
                     sync_parent_dir(dst_parent)?;
                     hook(Step::AfterPersist(&item.id))?;
                     Ok(ItemOutcome::Copied {
@@ -739,7 +739,7 @@ fn copy_to_temp_verified(
     secret: bool,
     item_id: &str,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
-) -> io::Result<tempfile::NamedTempFile> {
+) -> io::Result<tempfile::TempPath> {
     let target_meta = fs::metadata(src)?;
     let before_len = target_meta.len();
     let before_mtime = target_meta.modified().ok();
@@ -788,7 +788,7 @@ fn copy_to_temp_verified(
     }
     temp.as_file().sync_all()?;
     hook(Step::AfterSyncTemp(item_id))?;
-    Ok(temp)
+    Ok(temp.into_temp_path())
 }
 
 fn unique_backup_path(dst: &Path) -> io::Result<PathBuf> {
@@ -1711,5 +1711,48 @@ mod tests {
         assert_eq!(ts.len(), 16, "unexpected timestamp: {ts}");
         assert!(ts.ends_with('Z'));
         assert_eq!(&ts[8..9], "T");
+    }
+
+    #[test]
+    fn migrates_many_files_without_holding_open_temp_fds() {
+        const COUNT: usize = 1_100;
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+
+        let mut items = Vec::with_capacity(COUNT);
+        for i in 0..COUNT {
+            let name = format!("item-{i:04}.json");
+            let src = legacy.join(&name);
+            fs::write(&src, format!(r#"{{"i":{i}}}"#)).unwrap();
+            items.push(MigrateItem::new(
+                format!("item-{i:04}"),
+                [src],
+                app.root().join("drafts").join(&name),
+            ));
+        }
+
+        let report = migrate_files(&app, &items).unwrap();
+        assert!(report.completed);
+        assert_eq!(report.items.len(), COUNT);
+        assert_eq!(report.active_side("item-0000"), ActiveSide::New);
+        assert_eq!(
+            report.active_side(&format!("item-{:04}", COUNT - 1)),
+            ActiveSide::New
+        );
+        assert_eq!(
+            fs::read_to_string(app.root().join("drafts").join("item-0000.json")).unwrap(),
+            r#"{"i":0}"#
+        );
+        assert_eq!(
+            fs::read_to_string(
+                app.root()
+                    .join("drafts")
+                    .join(format!("item-{:04}.json", COUNT - 1))
+            )
+            .unwrap(),
+            format!(r#"{{"i":{}}}"#, COUNT - 1)
+        );
     }
 }

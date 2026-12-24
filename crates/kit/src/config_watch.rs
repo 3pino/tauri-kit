@@ -4,6 +4,10 @@
 //!   temp-file + rename keep delivering events.
 //! - If the target is a symlink, watches both the symlink's parent and the resolved target's parent.
 //! - On `notify` errors or rescan flags, re-registers watches and re-reads the file.
+//! - Windows limitation: re-watching after a watched directory disappears only triggers when
+//!   reading the target file fails and the directory no longer exists. Moving the directory to
+//!   the Recycle Bin (which is a rename) or deleting a directory without a failing read will not
+//!   trigger re-watching.
 //! - Call [`ConfigWatcher::update_jsonc_field`] for app writes so concurrent external edits that
 //!   arrived within the debounce window are delivered before the write completes.
 //! - On syntax or read errors, the previous valid value is preserved and `on_error` is called.
@@ -422,6 +426,8 @@ fn run_debounce_loop<E>(
             }
             Err(err) => {
                 // On Windows, notify drops a deleted directory's watch silently without sending Rescan.
+                // This recovery does not trigger for directory renames (e.g. moving to the Recycle Bin)
+                // or deletions that never produce a failing read of the target file.
                 if watch_dirs.iter().any(|d| !d.is_dir()) {
                     pending_rewatch = true;
                 }
