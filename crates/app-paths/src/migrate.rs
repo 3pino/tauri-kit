@@ -1199,15 +1199,26 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let (legacy, app, items, bad) = setup(dir.path());
                 let mut step = 0usize;
-                let res = migrate_files_inner(&app, &items, &mut |_| {
+                let mut state_already_written = false;
+                let res = migrate_files_inner(&app, &items, &mut |s| {
                     let current = step;
                     step += 1;
                     if current == fail_at {
+                        state_already_written = matches!(s, Step::AfterWriteState);
                         return Err(io::Error::other(format!("{HOOK_ABORT_PREFIX}{fail_at}")));
                     }
                     Ok(())
                 });
                 assert!(res.is_err(), "step {fail_at} (failing={include_failing}) should abort");
+
+                if state_already_written {
+                    // Once migration-state.json is written, the app is already on the new side.
+                    assert_eq!(active_side(&app, "a").unwrap(), ActiveSide::New);
+                    assert_eq!(active_side(&app, "b").unwrap(), ActiveSide::New);
+                } else {
+                    assert_eq!(active_side(&app, "a").unwrap(), ActiveSide::Legacy);
+                    assert_eq!(active_side(&app, "b").unwrap(), ActiveSide::Legacy);
+                }
 
                 // Modify both sources before re-running, and fix the failing item if present.
                 fs::write(legacy.join("a.json"), b"a-v2").unwrap();
@@ -1224,8 +1235,14 @@ mod tests {
                 );
                 assert_eq!(recovered.active_side("a"), ActiveSide::New);
                 assert_eq!(recovered.active_side("b"), ActiveSide::New);
-                assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"a-v2");
-                assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"b-v2");
+                let (expected_a, expected_b) = if state_already_written {
+                    assert!(recovered.already_completed);
+                    (b"a-v1".as_slice(), b"b-v1".as_slice())
+                } else {
+                    (b"a-v2".as_slice(), b"b-v2".as_slice())
+                };
+                assert_eq!(fs::read(app.root().join("a.json")).unwrap(), expected_a);
+                assert_eq!(fs::read(app.root().join("b.json")).unwrap(), expected_b);
                 assert_eq!(fs::read(legacy.join("a.json")).unwrap(), b"a-v2");
                 assert_eq!(fs::read(legacy.join("b.json")).unwrap(), b"b-v2");
                 if include_failing {
