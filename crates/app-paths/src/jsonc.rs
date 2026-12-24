@@ -254,7 +254,7 @@ fn insert_top_level_field(
 
     let mut out = String::with_capacity(body.len() + key.len() + raw_value.len() + 16);
     if let Some(last_end) = scan.last_value_end {
-        let already_has_comma = blank[last_end..close].as_bytes().contains(&b',');
+        let already_has_comma = blank.as_bytes()[last_end..close].contains(&b',');
         if already_has_comma {
             out.push_str(&body[..insert_at]);
         } else {
