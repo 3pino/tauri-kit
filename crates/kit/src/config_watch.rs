@@ -421,6 +421,10 @@ fn run_debounce_loop<E>(
                 }
             }
             Err(err) => {
+                // On Windows, notify drops a deleted directory's watch silently without sending Rescan.
+                if watch_dirs.iter().any(|d| !d.is_dir()) {
+                    pending_rewatch = true;
+                }
                 on_error(err.to_string());
             }
         }
@@ -579,7 +583,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn recreates_watch_after_watched_directory_is_removed_and_recreated() {
         let dir = tempfile::tempdir().unwrap();

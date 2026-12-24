@@ -4,16 +4,28 @@
 //! - `local/migration-state.json` stores only `{ "schemaVersion": 1, "migratedIds": [...] }`.
 //! - An item uses the new path if and only if its `id` is in `migratedIds`. Check with
 //!   [`active_side`] or [`MigrationReport::active_side`].
-//! - For each run, pending (unrecorded) items are copied from legacy candidates in order.
-//!   The updated `migratedIds` list is written atomically **once** only after every pending item
-//!   in the run succeeds. If any pending item fails, nothing is written to `migration-state.json`
-//!   so previously recorded `id`s stay on the new side and pending `id`s stay on the legacy side.
+//! - For each run, all pending (unrecorded) items are prepared to synced temp files first.
+//!   Only when every pending item prepares cleanly are they placed at their destinations.
+//!   The updated `migratedIds` list is written atomically **once** after every placement succeeds.
+//!   If any item fails during preparation, no destination files or backups are touched and nothing
+//!   is written to `migration-state.json` (previously recorded `id`s stay on the new side and
+//!   pending `id`s stay on the legacy side).
+//! - Residual limitation (no extra state/journal is kept): if the process stops or fails while
+//!   placing items into their destinations (after all temp files are ready) or before
+//!   `migration-state.json` is written, already-placed copies stay on the new side. If the user
+//!   edits the legacy source before retrying, the retry backs up the stale copy and copies the
+//!   latest source; if the user *deletes* the legacy source in that window, the already-placed copy
+//!   is kept and recorded (so the deleted file reappears).
 //! - If an unrecorded `id` already has a destination file:
 //!   - Symlink (including dangling): kept intact and `id` is recorded.
 //!   - No candidate source exists: destination is kept intact and `id` is recorded.
 //!   - Regular file with identical contents: left untouched and `id` is recorded.
 //!   - Regular file with different contents: moved to `<name>.before-migration-<timestamp>` in the
 //!     same directory before copying the source, and reported via [`ItemOutcome::Copied::backed_up_to`].
+//!     Callers should inform the user when `backed_up_to` is `Some`.
+//! - Never change an item's `id` after release and never delete `local/migration-state.json`
+//!   (or `local/`). Otherwise previously migrated items are treated as unrecorded, the new file is
+//!   backed up, and the legacy file is copied back over it.
 //! - Only `NotFound` means "not run yet"; unreadable or corrupt `migration-state.json` returns
 //!   `Err` without copying anything so the app never silently reverts to legacy.
 //! - A newer `schemaVersion` is left untouched and treated as migrated for all `id`s.
@@ -25,7 +37,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -138,6 +150,8 @@ pub struct MigrationReport {
     future_schema: bool,
     migrated_ids: BTreeSet<String>,
     /// Outcomes for pending items processed in this run (empty when `already_completed` is true).
+    /// When an item fails during preparation, no items are placed at their destinations and this
+    /// list contains only the failing items.
     pub items: Vec<ItemReport>,
 }
 
@@ -170,10 +184,13 @@ pub fn active_side(app: &AppPaths, id: &str) -> io::Result<ActiveSide> {
 ///
 /// - Acquires `app.migration_lock()` before reading `app.migration_state_json()`.
 /// - Returns `Err` without copying anything if `migration-state.json` exists but cannot be read
-///   or parsed, or if `items` contains duplicate `id`s.
-/// - Copies only items whose `id` is not yet in `migratedIds`.
+///   or parsed, or if `items` contains duplicate `id`s or duplicate destination paths.
+/// - Prepares all pending items (whose `id` is not yet in `migratedIds`) to synced temp files
+///   before touching any destination. If any item fails during preparation, no copies or backups
+///   are placed on the new side and `migration-state.json` is left untouched.
 /// - Writes `migration-state.json` once, atomically, only when all pending items succeed.
-///   If any pending item fails, `migration-state.json` is left untouched.
+/// - Never change an item's `id` after release and never delete `local/migration-state.json`.
+///   Inform the user when [`ItemOutcome::Copied::backed_up_to`] is `Some`.
 /// - Pass the same full item list from every process; abort before calling if listing items fails.
 pub fn migrate_files(app: &AppPaths, items: &[MigrateItem]) -> io::Result<MigrationReport> {
     migrate_files_inner(app, items, &mut |_| Ok(()))
@@ -194,17 +211,49 @@ enum Step<'a> {
 
 const HOOK_ABORT_PREFIX: &str = "injected-crash:";
 
+fn normalize_dst_key(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    #[cfg(windows)]
+    {
+        PathBuf::from(out.to_string_lossy().to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
+}
+
 fn migrate_files_inner(
     app: &AppPaths,
     items: &[MigrateItem],
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
 ) -> io::Result<MigrationReport> {
     let mut seen_ids = HashSet::with_capacity(items.len());
+    let mut seen_dsts = HashSet::with_capacity(items.len());
     for item in items {
         if !seen_ids.insert(item.id.as_str()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("duplicate migration item id: {}", item.id),
+            ));
+        }
+        if !seen_dsts.insert(normalize_dst_key(&item.dst)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate migration destination: {}", item.dst.display()),
             ));
         }
     }
@@ -241,9 +290,10 @@ fn migrate_files_inner(
         });
     }
 
-    let mut reports = Vec::with_capacity(pending.len());
+    // Phase 1: prepare every pending item to a synced temp file without touching any destination.
+    let mut prepared = Vec::with_capacity(pending.len());
+    let mut failed_reports = Vec::new();
     let mut cleaned_dirs = Vec::<PathBuf>::new();
-    let mut any_failed = false;
 
     for item in &pending {
         hook(Step::BeforeItem(&item.id))?;
@@ -256,11 +306,58 @@ fn migrate_files_inner(
             }
         }
 
-        let report = migrate_one_item(item, hook)?;
-        if matches!(report.outcome, ItemOutcome::Failed { .. }) {
-            any_failed = true;
+        match prepare_one_item(item, hook)? {
+            Ok(p) => prepared.push(p),
+            Err(report) => failed_reports.push(report),
         }
-        reports.push(report);
+    }
+
+    if !failed_reports.is_empty() {
+        // Dropping `prepared` removes all staged temp files; no destination or backup was touched.
+        return Ok(MigrationReport {
+            already_completed: false,
+            completed: false,
+            future_schema: false,
+            migrated_ids: prev_ids,
+            items: failed_reports,
+        });
+    }
+
+    // Phase 2: place all prepared items at their destinations, then record all IDs once.
+    let mut reports = Vec::with_capacity(prepared.len());
+    let mut any_failed = false;
+
+    for p in prepared {
+        let item = p.item;
+        let src = p.src.clone();
+        let from_symlink = p.from_symlink;
+        match commit_one_item(p, hook) {
+            Ok(outcome) => reports.push(ItemReport {
+                id: item.id.clone(),
+                src,
+                dst: item.dst.clone(),
+                outcome,
+                from_symlink,
+            }),
+            Err(err) => {
+                if err.kind() == io::ErrorKind::Other
+                    && err.to_string().starts_with(HOOK_ABORT_PREFIX)
+                {
+                    return Err(err);
+                }
+                reports.push(ItemReport {
+                    id: item.id.clone(),
+                    src,
+                    dst: item.dst.clone(),
+                    outcome: ItemOutcome::Failed {
+                        message: err.to_string(),
+                    },
+                    from_symlink,
+                });
+                any_failed = true;
+                break;
+            }
+        }
     }
 
     if any_failed {
@@ -407,26 +504,44 @@ fn check_path_reachability(path: &Path) -> io::Result<()> {
     ))
 }
 
-fn migrate_one_item(
-    item: &MigrateItem,
+enum PreparedAction {
+    Copy {
+        temp: tempfile::NamedTempFile,
+        needs_backup: bool,
+    },
+    SkippedExisting {
+        secret_chmod: bool,
+    },
+    KeptLink,
+    SkippedMissingSource,
+}
+
+struct PreparedItem<'a> {
+    item: &'a MigrateItem,
+    src: Option<PathBuf>,
+    from_symlink: bool,
+    action: PreparedAction,
+}
+
+fn prepare_one_item<'a>(
+    item: &'a MigrateItem,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
-) -> io::Result<ItemReport> {
+) -> io::Result<Result<PreparedItem<'a>, ItemReport>> {
     let mut chosen_src: Option<PathBuf> = None;
     let mut from_symlink = false;
-    match migrate_one_fallible(item, &mut chosen_src, &mut from_symlink, hook) {
-        Ok(outcome) => Ok(ItemReport {
-            id: item.id.clone(),
+    match prepare_one_fallible(item, &mut chosen_src, &mut from_symlink, hook) {
+        Ok(action) => Ok(Ok(PreparedItem {
+            item,
             src: chosen_src,
-            dst: item.dst.clone(),
-            outcome,
             from_symlink,
-        }),
+            action,
+        })),
         Err(err) => {
             if err.kind() == io::ErrorKind::Other && err.to_string().starts_with(HOOK_ABORT_PREFIX)
             {
                 return Err(err);
             }
-            Ok(ItemReport {
+            Ok(Err(ItemReport {
                 id: item.id.clone(),
                 src: chosen_src,
                 dst: item.dst.clone(),
@@ -434,20 +549,20 @@ fn migrate_one_item(
                     message: err.to_string(),
                 },
                 from_symlink,
-            })
+            }))
         }
     }
 }
 
-fn migrate_one_fallible(
+fn prepare_one_fallible(
     item: &MigrateItem,
     chosen_src: &mut Option<PathBuf>,
     from_symlink: &mut bool,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
-) -> io::Result<ItemOutcome> {
+) -> io::Result<PreparedAction> {
     // 1. Always preserve an existing destination symlink (including dangling links).
     let dst_lmeta = match fs::symlink_metadata(&item.dst) {
-        Ok(meta) if meta.file_type().is_symlink() => return Ok(ItemOutcome::KeptLink),
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(PreparedAction::KeptLink),
         Ok(meta) if !meta.is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -463,76 +578,104 @@ fn migrate_one_fallible(
     let source = resolve_source(&item.sources)?;
     let Some(source) = source else {
         return match dst_lmeta {
-            Some(_) => {
-                if item.secret {
-                    ensure_secret_file_mode(&item.dst)?;
-                }
-                Ok(ItemOutcome::SkippedExisting)
-            }
-            None => Ok(ItemOutcome::SkippedMissingSource),
+            Some(_) => Ok(PreparedAction::SkippedExisting {
+                secret_chmod: item.secret,
+            }),
+            None => Ok(PreparedAction::SkippedMissingSource),
         };
     };
     *chosen_src = Some(source.path.clone());
     *from_symlink = source.from_symlink;
 
-    // 3. If destination already exists, keep it when identical; otherwise back it up first.
-    let backup_path = if let Some(dst_meta) = dst_lmeta {
+    // 3. Stage copy in a synced temp file without moving or modifying any destination file yet.
+    if let Some(dst_meta) = dst_lmeta {
         if files_equal_verified(&source.path, &item.dst, &dst_meta)? {
+            return Ok(PreparedAction::SkippedExisting {
+                secret_chmod: item.secret,
+            });
+        }
+        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
+        Ok(PreparedAction::Copy {
+            temp,
+            needs_backup: true,
+        })
+    } else {
+        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
+        Ok(PreparedAction::Copy {
+            temp,
+            needs_backup: false,
+        })
+    }
+}
+
+fn commit_one_item(
+    prepared: PreparedItem<'_>,
+    hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
+) -> io::Result<ItemOutcome> {
+    let item = prepared.item;
+    match prepared.action {
+        PreparedAction::KeptLink => Ok(ItemOutcome::KeptLink),
+        PreparedAction::SkippedMissingSource => Ok(ItemOutcome::SkippedMissingSource),
+        PreparedAction::SkippedExisting { secret_chmod } => {
+            if secret_chmod {
+                ensure_secret_file_mode(&item.dst)?;
+            }
+            Ok(ItemOutcome::SkippedExisting)
+        }
+        PreparedAction::Copy {
+            temp,
+            needs_backup: true,
+        } => {
             if item.secret {
                 ensure_secret_file_mode(&item.dst)?;
             }
-            return Ok(ItemOutcome::SkippedExisting);
-        }
-        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
-        if item.secret {
-            ensure_secret_file_mode(&item.dst)?;
-        }
-        let backup = unique_backup_path(&item.dst)?;
-        let dst_parent = parent_dir(&item.dst)?;
-        fs::rename(&item.dst, &backup)?;
-        sync_parent_dir(dst_parent)?;
-        hook(Step::AfterBackupExisting(&item.id))?;
-        match temp.persist_noclobber(&item.dst) {
-            Ok(_) => {
-                sync_parent_dir(dst_parent)?;
-                hook(Step::AfterPersist(&item.id))?;
-                Some(backup)
-            }
-            Err(err) => {
-                // Best-effort restore so the original file is back at dst; backup stays untouched if this fails.
-                let restore_note = if err.error.kind() != io::ErrorKind::AlreadyExists {
-                    match fs::rename(&backup, &item.dst) {
-                        Ok(()) => {
-                            let _ = sync_parent_dir(dst_parent);
-                            String::new()
+            let backup = unique_backup_path(&item.dst)?;
+            let dst_parent = parent_dir(&item.dst)?;
+            fs::rename(&item.dst, &backup)?;
+            sync_parent_dir(dst_parent)?;
+            hook(Step::AfterBackupExisting(&item.id))?;
+            match temp.persist_noclobber(&item.dst) {
+                Ok(_) => {
+                    sync_parent_dir(dst_parent)?;
+                    hook(Step::AfterPersist(&item.id))?;
+                    Ok(ItemOutcome::Copied {
+                        backed_up_to: Some(backup),
+                    })
+                }
+                Err(err) => {
+                    // Best-effort restore so the original file is back at dst; backup stays untouched if this fails.
+                    let restore_note = if err.error.kind() != io::ErrorKind::AlreadyExists {
+                        match fs::rename(&backup, &item.dst) {
+                            Ok(()) => {
+                                let _ = sync_parent_dir(dst_parent);
+                                String::new()
+                            }
+                            Err(re) => format!(
+                                " (original preserved at {}; restore failed: {re})",
+                                backup.display()
+                            ),
                         }
-                        Err(re) => format!(" (original preserved at {}; restore failed: {re})", backup.display()),
-                    }
-                } else {
-                    format!(" (original preserved at {})", backup.display())
-                };
-                return Err(io::Error::new(
-                    err.error.kind(),
-                    format!("{}{restore_note}", err.error),
-                ));
+                    } else {
+                        format!(" (original preserved at {})", backup.display())
+                    };
+                    Err(io::Error::new(
+                        err.error.kind(),
+                        format!("{}{restore_note}", err.error),
+                    ))
+                }
             }
         }
-    } else {
-        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
-        let dst_parent = parent_dir(&item.dst)?;
-        match temp.persist_noclobber(&item.dst) {
-            Ok(_) => {
-                sync_parent_dir(dst_parent)?;
-                hook(Step::AfterPersist(&item.id))?;
-                None
-            }
-            Err(err) => return Err(err.error),
+        PreparedAction::Copy {
+            temp,
+            needs_backup: false,
+        } => {
+            let dst_parent = parent_dir(&item.dst)?;
+            temp.persist_noclobber(&item.dst).map_err(|e| e.error)?;
+            sync_parent_dir(dst_parent)?;
+            hook(Step::AfterPersist(&item.id))?;
+            Ok(ItemOutcome::Copied { backed_up_to: None })
         }
-    };
-
-    Ok(ItemOutcome::Copied {
-        backed_up_to: backup_path,
-    })
+    }
 }
 
 fn ensure_secret_file_mode(path: &Path) -> io::Result<()> {
@@ -894,6 +1037,7 @@ mod tests {
         assert_eq!(r1.active_side("ok"), ActiveSide::Legacy);
         assert_eq!(r1.active_side("bad"), ActiveSide::Legacy);
         assert!(!app.migration_state_json().exists());
+        assert!(!app.root().join("ok.json").exists(), "failed run must leave no copy on new side");
 
         // User edits legacy ok.json while still on legacy side, and bad.json becomes readable.
         fs::write(&src_ok, b"ok-v2").unwrap();
@@ -906,10 +1050,64 @@ mod tests {
         assert_eq!(r2.active_side("bad"), ActiveSide::New);
         assert_eq!(fs::read(app.root().join("ok.json")).unwrap(), b"ok-v2");
         assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"bad-fixed");
+        assert!(collect_backup_contents(app.root(), "ok.json").is_empty());
+    }
+
+    #[test]
+    fn phase1_failure_leaves_no_copies_and_deleted_legacy_is_not_resurrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(app.root()).unwrap();
+
+        let src_a = legacy.join("a.json");
+        let src_b = legacy.join("b.json");
+        let src_bad = legacy.join("bad.json");
+        fs::write(&src_a, b"a-v1").unwrap();
+        fs::write(&src_b, b"b-v1").unwrap();
+        fs::create_dir_all(&src_bad).unwrap();
+        fs::write(app.root().join("b.json"), b"b-preexisting").unwrap();
+
+        let items = vec![
+            MigrateItem::new("a", [&src_a], app.root().join("a.json")),
+            MigrateItem::new("b", [&src_b], app.root().join("b.json")),
+            MigrateItem::new("bad", [&src_bad], app.root().join("bad.json")),
+        ];
+
+        let r1 = migrate_files(&app, &items).unwrap();
+        assert!(!r1.completed);
+        assert_eq!(r1.items.len(), 1);
+        assert_eq!(r1.items[0].id, "bad");
+        assert!(matches!(r1.items[0].outcome, ItemOutcome::Failed { .. }));
+        assert!(!app.root().join("a.json").exists());
+        assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"b-preexisting");
+        assert!(collect_backup_contents(app.root(), "b.json").is_empty());
+        assert!(!app.migration_state_json().exists());
+
+        // No temp files remain after the failed run.
+        let leftover_temps: Vec<_> = fs::read_dir(app.root())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(MIGRATE_TEMP_PREFIX))
+            .collect();
+        assert!(leftover_temps.is_empty());
+
+        // User deletes legacy a.json and fixes bad.json before retrying.
+        fs::remove_file(&src_a).unwrap();
+        fs::remove_dir(&src_bad).unwrap();
+        fs::write(&src_bad, b"bad-v1").unwrap();
+
+        let r2 = migrate_files(&app, &items).unwrap();
+        assert!(r2.completed);
+        assert!(!app.root().join("a.json").exists(), "deleted legacy file must not reappear");
+        assert_eq!(r2.items[0].outcome, ItemOutcome::SkippedMissingSource);
+        assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"b-v1");
         assert_eq!(
-            collect_backup_contents(app.root(), "ok.json"),
-            vec![b"ok-v1".to_vec()]
+            collect_backup_contents(app.root(), "b.json"),
+            vec![b"b-preexisting".to_vec()]
         );
+        assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"bad-v1");
     }
 
     #[test]
@@ -1080,6 +1278,49 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
+    #[test]
+    fn rejects_duplicate_destinations() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
+        let src_a = dir.path().join("a");
+        let src_b = dir.path().join("b");
+
+        let exact = migrate_files(
+            &app,
+            &[
+                MigrateItem::new("one", [&src_a], app.settings_jsonc()),
+                MigrateItem::new("two", [&src_b], app.settings_jsonc()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(exact.kind(), io::ErrorKind::InvalidInput);
+
+        let lexical_alt = app.root().join("sub").join("..").join("settings.jsonc");
+        let lexical = migrate_files(
+            &app,
+            &[
+                MigrateItem::new("one", [&src_a], app.settings_jsonc()),
+                MigrateItem::new("two", [&src_b], lexical_alt),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(lexical.kind(), io::ErrorKind::InvalidInput);
+
+        #[cfg(windows)]
+        {
+            let case_alt = app.root().join("SETTINGS.JSONC");
+            let case_err = migrate_files(
+                &app,
+                &[
+                    MigrateItem::new("one", [&src_a], app.settings_jsonc()),
+                    MigrateItem::new("two", [&src_b], case_alt),
+                ],
+            )
+            .unwrap_err();
+            assert_eq!(case_err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn broken_source_root_symlink_fails_instead_of_completing() {
@@ -1184,16 +1425,30 @@ mod tests {
             let (_legacy, app, items, _bad) = setup(probe.path());
             let mut total_steps = 0usize;
             let mut seen_backup = false;
+            let mut seen_persist = false;
+            let mut seen_write_state = false;
             migrate_files_inner(&app, &items, &mut |step| {
                 total_steps += 1;
-                if matches!(step, Step::AfterBackupExisting(_)) {
-                    seen_backup = true;
+                match step {
+                    Step::AfterBackupExisting(_) => seen_backup = true,
+                    Step::AfterPersist(_) => seen_persist = true,
+                    Step::AfterWriteState => seen_write_state = true,
+                    _ => {}
                 }
                 Ok(())
             })
             .unwrap();
-            assert!(seen_backup, "probe must exercise backup step");
-            assert!(total_steps >= 10);
+            if include_failing {
+                assert!(!seen_backup, "failing preparation must not enter commit phase");
+                assert!(!seen_persist, "failing preparation must not persist any item");
+                assert!(!seen_write_state, "failing preparation must not write state");
+                assert!(total_steps >= 8);
+            } else {
+                assert!(seen_backup, "probe must exercise backup step");
+                assert!(seen_persist, "probe must exercise persist step");
+                assert!(seen_write_state, "probe must exercise state write step");
+                assert!(total_steps >= 10);
+            }
 
             for fail_at in 0..total_steps {
                 let dir = tempfile::tempdir().unwrap();
@@ -1210,6 +1465,12 @@ mod tests {
                     Ok(())
                 });
                 assert!(res.is_err(), "step {fail_at} (failing={include_failing}) should abort");
+
+                if include_failing {
+                    assert!(!app.root().join("a.json").exists());
+                    assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"b-preexisting");
+                    assert!(collect_backup_contents(app.root(), "b.json").is_empty());
+                }
 
                 if state_already_written {
                     // Once migration-state.json is written, the app is already on the new side.
