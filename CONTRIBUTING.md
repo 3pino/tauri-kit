@@ -8,6 +8,8 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 - `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）
 - `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/pinohub/`: Tauri のプラグイン（Rust と Kotlin）
+- `crates/dev-ipc/`: 開発者 CLI のローカル IPC プロトコルと通信（Tauri 非依存）
+- `crates/tauri-plugin-dev/`: デスクトップ向けの開発者 CLI プラグイン（Rust と、eval 用の JS）
 - `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）
 
 ## テスト・検査
@@ -17,6 +19,7 @@ git config core.hooksPath .githooks                         # 一度だけ。com
 npx --yes -p github:3pino/works#v0.22.0 check-docs
 npx --yes -p github:3pino/works#v0.22.0 check-typos
 npx --yes -p github:3pino/works#v0.22.0 check-pins
+node --test crates/tauri-plugin-dev/js/*.test.mjs
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```

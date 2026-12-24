@@ -1,0 +1,5 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow the webview to claim and answer developer CLI requests"
+permissions = ["allow-claim-request", "allow-submit-result"]
