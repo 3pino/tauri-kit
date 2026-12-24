@@ -1,6 +1,6 @@
 # 開発の手引き
 
-最終更新: v0.10.1
+最終更新: v0.11.0
 
 tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開発とリリースの手順です。使い方は [README.md](README.md) にあります。共通のルール・リリースの手順は [3pino/works](https://github.com/3pino/works) に従います。
 
