@@ -11,6 +11,8 @@
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスを尋ねる（Android は Pinohub に、PC は設定ファイル）。Android では、Pinohub が渡す通知を受ける |
+| [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
+| [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -234,6 +236,33 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 - Pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
 - `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
 - 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
+
+## dev-ipc と tauri-plugin-dev の使い方
+
+デスクトップの Tauri アプリで、開発者 CLI からのローカル IPC 要求（`screenshot`・`mobile`・`dom`・`eval`）を受けます。`dev-ipc` は Tauri に依存しません。
+
+`src-tauri/Cargo.toml`:
+
+```toml
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tauri-plugin-dev = { git = "https://github.com/3pino/tauri-kit", tag = "v0.8.0" }
+```
+
+`src-tauri/src/lib.rs`:
+
+```rust
+#[cfg(any(windows, target_os = "linux"))]
+let builder = builder.plugin(tauri_plugin_dev::init("myapp"));
+```
+
+`src-tauri/capabilities/*.json`: 権限 `dev:default` を足します。Web 側では `@3pino/app-kit-web/dev` の `startDevCliBridge` を呼びます。
+
+JS から呼ぶコマンド（`plugin:dev|…`）:
+
+| コマンド | 引数 | 返り値 |
+| --- | --- | --- |
+| `claim_request` | `{ requestId, nonce }` | `boolean`（要求の処理を始めてよいか） |
+| `submit_result` | `{ requestId, nonce, payload }` | なし |
 
 ## 開発
 

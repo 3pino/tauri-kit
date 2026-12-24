@@ -22,6 +22,10 @@ jobs:
       - run: npx --yes -p github:3pino/works#v0.22.0 check-docs
       - run: npx --yes -p github:3pino/works#v0.22.0 check-typos
       - run: npx --yes -p github:3pino/works#v0.22.0 check-pins
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node --test crates/tauri-plugin-dev/js/*.test.mjs
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -30,6 +34,17 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libsoup-3.0-dev
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
