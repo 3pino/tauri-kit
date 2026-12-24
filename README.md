@@ -12,6 +12,7 @@
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスを尋ねる（Android は Pinohub に、PC は設定ファイル）。Android では、Pinohub が渡す通知を受ける |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
+| [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -45,6 +46,8 @@ tauri::Builder::default()
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
 - `with_window_state()`: デスクトップで、`main` ウィンドウが、前に終わったときの大きさ・位置・最大化で開く（Android は何もしない）。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
+- `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定したパスへ原子的に保存する（親フォルダも作成し、従来の設定フォルダは作らない）。アプリが明示的に呼ばない限り、既存の保存先は変わらない
+- `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダを監視して外部編集を検出し、自己書き込み（`record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 
 ## apk-updater の使い方
@@ -180,7 +183,7 @@ JS から呼ぶコマンド（`plugin:pinohub|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は Pinohub に尋ねる。PC は Pinohub の設定ファイル（`<設定のフォルダ>/pinohub/config.json`）を読む（`url` だけ。`state` は `unknown`） |
+| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は Pinohub に尋ねる。PC は Pinohub の設定ファイル（`PINOHUB_CONFIG_DIR`、無ければ `~/.3pino-works/pinohub/`、さらに無ければ従来の `<設定のフォルダ>/pinohub/`。各フォルダ内は `settings.jsonc` の次に `config.json`）を読む（`url` だけ。`state` は `unknown`） |
 | `open` | なし | なし（Android: Pinohub を開く。無ければダウンロードのページ） |
 | `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを Pinohub に渡す。Pinohub が、利用者に尋ねてから使う） |
 
