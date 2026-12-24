@@ -294,7 +294,7 @@ pub mod window_state {
                     let mut guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                         let entry = guard.entry(MAIN_WINDOW.to_owned()).or_default();
-                        update_main(window.as_ref().window(), entry);
+                        update_main(&window.as_ref().window(), entry);
                     }
                     let _ = save_states(&save_path, &guard);
                 }
