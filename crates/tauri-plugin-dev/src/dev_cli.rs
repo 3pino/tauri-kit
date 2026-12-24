@@ -337,8 +337,66 @@ impl DevCliState {
     }
 }
 
+/// Returns whether the current Windows process token is elevated.
+#[cfg(windows)]
+fn is_process_elevated() -> Result<bool, windows::core::Error> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    struct TokenGuard(HANDLE);
+    impl Drop for TokenGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned handle returned by `OpenProcessToken`.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for this process; `token` and
+    // `elevation` point to valid initialized stack storage of the declared sizes.
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+        let _guard = TokenGuard(token);
+
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut return_length = 0u32;
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut elevation).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut return_length,
+        )?;
+        Ok(elevation.TokenIsElevated != 0)
+    }
+}
+
+/// Only listen when elevation is known to be false (fail closed when elevated or unknown).
+#[cfg(windows)]
+fn should_start_for_elevation(elevation: &Result<bool, impl std::fmt::Display>) -> bool {
+    matches!(elevation, Ok(false))
+}
+
 /// Called from plugin `setup`: starts listening. A failure is only logged.
 pub fn start<R: Runtime>(app: &AppHandle<R>, app_id: String) {
+    #[cfg(windows)]
+    {
+        let elevation = is_process_elevated();
+        if !should_start_for_elevation(&elevation) {
+            match elevation {
+                Ok(true) => eprintln!("dev cli: not started because the process is elevated"),
+                Ok(false) => unreachable!(),
+                Err(e) => eprintln!("dev cli: not started because elevation check failed: {e}"),
+            }
+            return;
+        }
+    }
+
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let handler_app = app.clone();
@@ -517,5 +575,19 @@ mod tests {
             .contains("dummy secret"));
         let bad = mobile_response(serde_json::json!({"ok": false, "code": "other"}));
         assert_eq!(bad.code.as_deref(), Some("internal_error"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevation_gate_fails_closed() {
+        assert!(should_start_for_elevation(&Ok::<bool, &str>(false)));
+        assert!(!should_start_for_elevation(&Ok::<bool, &str>(true)));
+        assert!(!should_start_for_elevation(&Err::<bool, &str>("denied")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_current_process_elevation() {
+        assert!(is_process_elevated().is_ok());
     }
 }
