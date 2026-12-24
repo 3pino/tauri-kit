@@ -8,6 +8,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 - `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）
 - `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/pinohub/`: Tauri のプラグイン（Rust と Kotlin）
+- `crates/app-paths/`: 統一保存フォルダのパス解決・権限付き作成・原子的書き込み・移行の補助・JSONC（Tauri 非依存）
 - `crates/dev-ipc/`: 開発者 CLI のローカル IPC プロトコルと通信（Tauri 非依存）
 - `crates/tauri-plugin-dev/`: デスクトップ向けの開発者 CLI プラグイン（Rust と、eval 用の JS）
 - `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）

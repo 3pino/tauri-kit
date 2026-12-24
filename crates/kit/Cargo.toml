@@ -11,6 +11,7 @@ default = ["devtools"]
 devtools = ["tauri/devtools"]
 
 [dependencies]
+app-paths = { path = "../app-paths" }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -18,7 +19,11 @@ serde_json = "1"
 # The desktop-only plugins. The apps keep their own direct dependency on tauri-plugin-updater and
 # tauri-plugin-process too: tauri-build only finds a plugin's permissions through a direct dependency.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+notify = "8.2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-window-state = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,55 +1,232 @@
-//! pinohub's config file on a PC: `<config dir>/pinohub/config.json`,
-//! `{"schema_version":1,"server_url":"http://…"}`. The config dir is `$XDG_CONFIG_HOME` (or `~/.config`)
-//! on Linux, `%APPDATA%` on Windows, `~/Library/Application Support` on macOS;
-//! `PINOHUB_CONFIG_DIR` (an absolute path) replaces `<config dir>/pinohub`.
-//! Readable without pinohub running.
+//! pinohub's config file on a PC.
+//!
+//! Resolution order:
+//! 1. `PINOHUB_CONFIG_DIR` (if set; must be an absolute path).
+//! 2. Unified folder `~/.3pino-works/pinohub/` (or `$THREEPINO_WORKS_HOME/pinohub/`).
+//! 3. Legacy folder `<config dir>/pinohub/` (`$XDG_CONFIG_HOME` / `~/.config` on Linux,
+//!    `%APPDATA%` on Windows, `~/Library/Application Support` on macOS).
+//!
+//! Inside a folder, `settings.jsonc` is checked before `config.json`. Readable without pinohub running.
 
 use std::path::{Path, PathBuf};
 
-/// The folder pinohub keeps its config in.
+/// The folder pinohub keeps its config in (new unified folder if populated, else legacy).
 pub fn config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PINOHUB_CONFIG_DIR").map(PathBuf::from) {
-        return dir.is_absolute().then_some(dir);
+    let dirs = candidate_config_dirs();
+    if dirs.is_empty() {
+        return None;
     }
-    dirs::config_dir().map(|d| d.join("pinohub"))
+    for dir in &dirs {
+        if has_config_file(dir) {
+            return Some(dir.clone());
+        }
+    }
+    // Preserve previous behavior when no file exists yet: return override if set, else legacy.
+    dirs.last().cloned()
 }
 
-/// The server's address in the config file of `dir`: `http` or `https`, no trailing slash.
-/// None when the file is missing, unreadable, of another shape or holds something else.
-pub fn server_in(dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(dir.join("config.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    let url = v.get("server_url")?.as_str()?.trim().trim_end_matches('/');
+/// Candidate config folders in priority order (override only, or `[new, legacy]`).
+pub(crate) fn candidate_config_dirs() -> Vec<PathBuf> {
+    let override_val = std::env::var_os("PINOHUB_CONFIG_DIR");
+    let unified = app_paths::WorksHome::resolve()
+        .ok()
+        .and_then(|home| home.app("pinohub").ok())
+        .map(|app| app.root().to_path_buf());
+    let legacy = dirs::config_dir().map(|d| d.join("pinohub"));
+    candidate_dirs_from(override_val, unified, legacy)
+}
+
+fn candidate_dirs_from(
+    override_val: Option<std::ffi::OsString>,
+    unified: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    if let Some(raw) = override_val {
+        let dir = PathBuf::from(raw);
+        return if dir.is_absolute() {
+            vec![dir]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut out = Vec::new();
+    if let Some(dir) = unified {
+        out.push(dir);
+    }
+    if let Some(dir) = legacy {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+fn has_config_file(dir: &Path) -> bool {
+    dir.join("settings.jsonc").exists() || dir.join("config.json").exists()
+}
+
+fn normalize_http_url(value: Option<&serde_json::Value>) -> Option<String> {
+    let url = value?.as_str()?.trim().trim_end_matches('/');
     (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string())
 }
 
-/// The server pinohub holds on this PC. On Android there is no file: ask the plugin (`server`).
+enum ServerLookup {
+    /// File existed and authoritatively defines (or breaks) `server_url`.
+    Found(Option<String>),
+    /// No file in this directory defines `server_url`; caller may check the next fallback.
+    NotFound,
+}
+
+fn read_server_entry(dir: &Path) -> ServerLookup {
+    let settings_path = dir.join("settings.jsonc");
+    if settings_path.exists() {
+        let Ok(bytes) = std::fs::read(&settings_path) else {
+            return ServerLookup::Found(None);
+        };
+        let Ok(v) = app_paths::jsonc::parse_value(&bytes) else {
+            return ServerLookup::Found(None);
+        };
+        let Some(obj) = v.as_object() else {
+            return ServerLookup::Found(None);
+        };
+        if let Some(val) = obj.get("server_url") {
+            return ServerLookup::Found(normalize_http_url(Some(val)));
+        }
+    }
+
+    let config_path = dir.join("config.json");
+    if config_path.exists() {
+        let Ok(bytes) = std::fs::read(&config_path) else {
+            return ServerLookup::Found(None);
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return ServerLookup::Found(None);
+        };
+        return ServerLookup::Found(normalize_http_url(v.get("server_url")));
+    }
+
+    ServerLookup::NotFound
+}
+
+/// The server's address in the config file of `dir` (`settings.jsonc` first, then `config.json`):
+/// `http` or `https`, no trailing slash.
+/// None when the file is missing, unreadable, of another shape or holds something else.
+pub fn server_in(dir: &Path) -> Option<String> {
+    match read_server_entry(dir) {
+        ServerLookup::Found(url) => url,
+        ServerLookup::NotFound => None,
+    }
+}
+
+fn server_in_candidates(dirs: &[PathBuf]) -> Option<String> {
+    for dir in dirs {
+        match read_server_entry(dir) {
+            ServerLookup::Found(url) => return url,
+            ServerLookup::NotFound => continue,
+        }
+    }
+    None
+}
+
+/// The server pinohub holds on this PC (new unified folder first, then legacy folder).
+/// On Android there is no file: ask the plugin (`server`).
 pub fn server_url() -> Option<String> {
-    server_in(&config_dir()?)
+    server_in_candidates(&candidate_config_dirs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tauri-kit-pinohub-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn temp(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("tauri-kit-pinohub-{name}-"))
+            .tempdir()
+            .unwrap()
     }
 
     #[test]
     fn reads_the_address_and_ignores_broken_or_missing_files() {
         let dir = temp("read");
-        assert_eq!(server_in(&dir), None);
-        std::fs::write(dir.join("config.json"), r#"{"schema_version":1,"server_url":"http://100.1.2.3:8100/"}"#).unwrap();
-        assert_eq!(server_in(&dir).as_deref(), Some("http://100.1.2.3:8100"));
-        std::fs::write(dir.join("config.json"), r#"{"schema_version":1,"server_url":null}"#).unwrap();
-        assert_eq!(server_in(&dir), None);
-        std::fs::write(dir.join("config.json"), r#"{"schema_version":1,"server_url":"file:///etc"}"#).unwrap();
-        assert_eq!(server_in(&dir), None);
-        std::fs::write(dir.join("config.json"), "not json").unwrap();
-        assert_eq!(server_in(&dir), None);
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(server_in(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"schema_version":1,"server_url":"http://100.1.2.3:8100/"}"#,
+        )
+        .unwrap();
+        assert_eq!(server_in(dir.path()).as_deref(), Some("http://100.1.2.3:8100"));
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"schema_version":1,"server_url":null}"#,
+        )
+        .unwrap();
+        assert_eq!(server_in(dir.path()), None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"schema_version":1,"server_url":"file:///etc"}"#,
+        )
+        .unwrap();
+        assert_eq!(server_in(dir.path()), None);
+        std::fs::write(dir.path().join("config.json"), "not json").unwrap();
+        assert_eq!(server_in(dir.path()), None);
+    }
+
+    #[test]
+    fn reads_settings_jsonc_before_config_json_and_falls_back_to_legacy() {
+        let unified = temp("unified");
+        let legacy = temp("legacy");
+        let dirs = candidate_dirs_from(
+            None,
+            Some(unified.path().to_path_buf()),
+            Some(legacy.path().to_path_buf()),
+        );
+        assert_eq!(dirs, vec![unified.path().to_path_buf(), legacy.path().to_path_buf()]);
+
+        // Legacy only -> reads legacy config.json.
+        std::fs::write(
+            legacy.path().join("config.json"),
+            r#"{"schema_version":1,"server_url":"http://legacy:8100/"}"#,
+        )
+        .unwrap();
+        assert_eq!(server_in_candidates(&dirs).as_deref(), Some("http://legacy:8100"));
+
+        // Unified settings.jsonc without server_url -> still falls back to legacy.
+        std::fs::write(
+            unified.path().join("settings.jsonc"),
+            "// comment\n{ \"schemaVersion\": 1 }\n",
+        )
+        .unwrap();
+        assert_eq!(server_in_candidates(&dirs).as_deref(), Some("http://legacy:8100"));
+
+        // Unified settings.jsonc explicitly sets server_url: null -> stops fallback.
+        std::fs::write(
+            unified.path().join("settings.jsonc"),
+            "// cleared\n{ \"server_url\": null }\n",
+        )
+        .unwrap();
+        assert_eq!(server_in_candidates(&dirs), None);
+
+        // Unified settings.jsonc sets a valid URL -> overrides legacy.
+        std::fs::write(
+            unified.path().join("settings.jsonc"),
+            "// new\n{ \"server_url\": \"https://new.example:8100/\", }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            server_in_candidates(&dirs).as_deref(),
+            Some("https://new.example:8100")
+        );
+
+        // Broken unified settings.jsonc -> does not silently revert to legacy.
+        std::fs::write(unified.path().join("settings.jsonc"), "{ broken").unwrap();
+        assert_eq!(server_in_candidates(&dirs), None);
+
+        // Relative override yields empty candidates (matches prior behavior).
+        assert!(candidate_dirs_from(
+            Some(std::ffi::OsString::from("relative/pinohub")),
+            Some(unified.path().to_path_buf()),
+            Some(legacy.path().to_path_buf()),
+        )
+        .is_empty());
     }
 }

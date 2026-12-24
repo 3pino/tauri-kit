@@ -16,7 +16,12 @@
 //! through a direct dependency, so the app keeps them in its own `Cargo.toml` (and the config under
 //! `plugins.updater` in `tauri.conf.json`).
 
+pub use app_paths;
+#[cfg(desktop)]
+pub mod config_watch;
 pub mod platform;
+
+use std::path::PathBuf;
 
 use serde::Serialize;
 use tauri::{AppHandle, Runtime};
@@ -91,6 +96,14 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// had when the app last ended. Other windows (an app that opens more of them) start as they are made.
     /// No-op on Android. See [`window_state`]
     fn with_window_state(self) -> Self;
+
+    /// Desktop: like [`with_window_state`](Self::with_window_state), but saves to an explicit
+    /// absolute path (e.g. `app_paths.window_state_json()`) instead of
+    /// `app_config_dir()/.window-state.json`. Ensures `path.parent()` exists first.
+    ///
+    /// Note: `tauri-plugin-window-state` writes non-atomically and may still create an empty
+    /// `app_config_dir()`. No-op on Android.
+    fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
@@ -137,11 +150,25 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
             self
         }
     }
+
+    fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self {
+        #[cfg(desktop)]
+        {
+            self.plugin(window_state::plugin_at(path.into()))
+        }
+        #[cfg(not(desktop))]
+        {
+            let _ = path;
+            self
+        }
+    }
 }
 
 /// The window state that comes back at the next start (desktop only).
 #[cfg(desktop)]
 pub mod window_state {
+    use std::path::PathBuf;
+
     use tauri::{plugin::TauriPlugin, Runtime};
     use tauri_plugin_window_state::{Builder, StateFlags};
 
@@ -158,8 +185,38 @@ pub mod window_state {
         label == MAIN_WINDOW
     }
 
+    /// Default plugin using `tauri-plugin-window-state` (`<app_config_dir>/.window-state.json`).
+    /// Existing apps keep the exact same storage path when upgrading `tauri-kit`.
     pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
         Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
+    }
+
+    fn prepare_state_path(path: &std::path::Path) -> String {
+        assert!(
+            path.is_absolute(),
+            "window-state path must be absolute: {}",
+            path.display()
+        );
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = app_paths::fs::ensure_dir(parent);
+        }
+        path.to_str()
+            .expect("window-state path must be valid UTF-8")
+            .to_owned()
+    }
+
+    /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
+    ///
+    /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
+    /// `with_filename`. Note: `tauri-plugin-window-state` writes non-atomically and may still
+    /// create an empty `app_config_dir()`.
+    pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
+        let filename = prepare_state_path(&path);
+        Builder::new()
+            .with_state_flags(FLAGS)
+            .with_filter(tracked)
+            .with_filename(filename)
+            .build()
     }
 
     #[cfg(test)]
@@ -177,6 +234,15 @@ pub mod window_state {
         fn size_position_and_maximized_are_kept_and_nothing_else() {
             assert!(FLAGS.contains(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED));
             assert!(!FLAGS.intersects(StateFlags::VISIBLE | StateFlags::DECORATIONS | StateFlags::FULLSCREEN));
+        }
+
+        #[test]
+        fn plugin_at_creates_parent_dir_for_absolute_path() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("local").join("window-state.json");
+            let prepared = prepare_state_path(&target);
+            assert_eq!(prepared, target.to_str().unwrap());
+            assert!(target.parent().unwrap().is_dir());
         }
     }
 }
