@@ -132,9 +132,9 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
         download(args.url, part, args.onProgress)
         if (!looksLikeApk(part)) {
           part.delete()
-          throw Exception("取った APK が壊れています")
+          throw Exception("ダウンロードした APK が壊れています")
         }
-        if (!part.renameTo(file)) throw Exception("取った APK を置けませんでした")
+        if (!part.renameTo(file)) throw Exception("ダウンロードした APK を保存できませんでした")
         install(file)
         invoke.resolve(JSObject().put("via", "installer"))
       } catch (ex: Exception) {
