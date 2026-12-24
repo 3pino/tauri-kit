@@ -410,7 +410,7 @@ mod tests {
         assert!(file_out.status.success(), "icacls file failed: {file_out:?}");
         let file_acl = String::from_utf8_lossy(&file_out.stdout);
 
-        let principals = |path: &Path, text: &str| -> std::collections::BTreeSet<String> {
+        let principals = |path: &Path, text: &str, only_oi: bool| -> std::collections::BTreeSet<String> {
             let prefix = path.display().to_string();
             text.lines()
                 .filter_map(|line| {
@@ -419,15 +419,18 @@ mod tests {
                         return None;
                     }
                     let rest = trimmed.strip_prefix(&prefix).unwrap_or(trimmed).trim();
-                    let (principal, _) = rest.split_once(':')?;
+                    let (principal, rights) = rest.split_once(':')?;
+                    if only_oi && !rights.contains("(OI)") {
+                        return None;
+                    }
                     Some(principal.trim().to_ascii_lowercase())
                 })
                 .filter(|p| p != "creator owner")
                 .collect()
         };
 
-        let base_principals = principals(&base, &base_acl);
-        let file_principals = principals(&secret_file, &file_acl);
+        let base_principals = principals(&base, &base_acl, true);
+        let file_principals = principals(&secret_file, &file_acl, false);
         assert_eq!(
             file_principals, base_principals,
             "secret file principals differ from user folder\nbase:\n{base_acl}\nfile:\n{file_acl}"
