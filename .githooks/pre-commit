@@ -10,6 +10,6 @@ if [ -n "${GIT_INDEX_FILE:-}" ]; then
   CHECK_TYPOS_INDEX=$GIT_INDEX_FILE
   export CHECK_TYPOS_INDEX
   unset GIT_INDEX_FILE
-  exec npx --yes -p github:3pino/works#v0.23.1 -c 'GIT_INDEX_FILE="$CHECK_TYPOS_INDEX" check-typos --staged'
+  exec npx --yes -p github:3pino/works#v0.24.0 -c 'GIT_INDEX_FILE="$CHECK_TYPOS_INDEX" check-typos --staged'
 fi
-exec npx --yes -p github:3pino/works#v0.23.1 check-typos --staged
+exec npx --yes -p github:3pino/works#v0.24.0 check-typos --staged
