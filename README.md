@@ -257,6 +257,8 @@ let builder = builder.plugin(tauri_plugin_dev::init("myapp"));
 
 `src-tauri/capabilities/*.json`: 権限 `dev:default` を足します。Web 側では `@3pino/app-kit-web/dev` の `startDevCliBridge` を呼びます。
 
+Windows で、アプリが管理者として（昇格して）動作しているとき、または昇格状態を判定できないときは、ローカル IPC を開きません（UAC が無効なコンピュータでも同様です）。
+
 JS から呼ぶコマンド（`plugin:dev|…`）:
 
 | コマンド | 引数 | 返り値 |
