@@ -111,7 +111,7 @@ fn rgba(surface: gdk::cairo::Surface) -> Result<(Vec<u8>, u32, u32), String> {
             pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
         }
     }
-    if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+    if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
         return Err("the snapshot is transparent".to_owned());
     }
     Ok((pixels, width as u32, height as u32))
