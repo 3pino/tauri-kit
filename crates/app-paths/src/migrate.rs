@@ -1,22 +1,28 @@
 //! Safe, idempotent, non-destructive migration helper for moving app data to the unified folder.
 //!
-//! Guarantees:
-//! - **Use the legacy side until `completed`:** call [`MigrationReport::active_side`] and do NOT
-//!   read from or write to the new folder unless `migrate_files` returned `Ok` with `completed == true`.
-//! - **Per-item tracking:** once an item `id` is recorded as `copied` or `skipped_existing`, it is
-//!   never copied again even if deleted later or if a later app version adds new items.
-//! - **All-or-nothing per run:** if any item fails or conflicts in a run, every file newly copied
-//!   during that run is rolled back so the legacy side stays the single source of truth.
-//! - **Conflict detection:** if an item previously failed and a destination file now exists, it
-//!   reports [`ItemOutcome::Conflict`] and never marks the migration completed.
-//! - **Unreachable roots fail loudly:** broken ancestor symlinks and missing drives/UNC roots
-//!   report [`ItemOutcome::Failed`] instead of silently completing as missing sources.
-//! - **State safety:** only `NotFound` means "not run yet"; unreadable or corrupt
-//!   `migration-state.json` returns `Err` without copying anything. A newer `schemaVersion` is
-//!   left untouched and treated as completed.
-//! - Original (source) files are never modified or deleted.
+//! Single source of truth:
+//! - `local/migration-state.json` stores only `{ "schemaVersion": 1, "migratedIds": [...] }`.
+//! - An item uses the new path if and only if its `id` is in `migratedIds`. Check with
+//!   [`active_side`] or [`MigrationReport::active_side`].
+//! - For each run, pending (unrecorded) items are copied from legacy candidates in order.
+//!   The updated `migratedIds` list is written atomically **once** only after every pending item
+//!   in the run succeeds. If any pending item fails, nothing is written to `migration-state.json`
+//!   so previously recorded `id`s stay on the new side and pending `id`s stay on the legacy side.
+//! - If an unrecorded `id` already has a destination file:
+//!   - Symlink (including dangling): kept intact and `id` is recorded.
+//!   - No candidate source exists: destination is kept intact and `id` is recorded.
+//!   - Regular file with identical contents: left untouched and `id` is recorded.
+//!   - Regular file with different contents: moved to `<name>.before-migration-<timestamp>` in the
+//!     same directory before copying the source, and reported via [`ItemOutcome::Copied::backed_up_to`].
+//! - Only `NotFound` means "not run yet"; unreadable or corrupt `migration-state.json` returns
+//!   `Err` without copying anything so the app never silently reverts to legacy.
+//! - A newer `schemaVersion` is left untouched and treated as migrated for all `id`s.
+//! - Source files are never modified or deleted.
+//!
+//! Caller contract: every process should pass the same full list of items. If listing items
+//! (e.g. reading a directory) fails, abort before calling [`migrate_files`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -33,111 +39,112 @@ use crate::AppPaths;
 /// Current schema version of `local/migration-state.json`.
 pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
 
-const STATUS_COMPLETED: &str = "completed";
-const STATUS_INCOMPLETE: &str = "incomplete";
-
-/// Which side the app should use after running [`migrate_files`].
+/// Which side the app should use for a given item `id`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSide {
-    /// Migration is complete for all requested items; use the new unified folder.
+    /// The item's `id` is recorded in `migration-state.json`; use the new unified path.
     New,
-    /// Migration is incomplete (or conflicted); continue using legacy paths and do not write to new.
+    /// The item's `id` is not recorded yet; continue using legacy paths and do not write to new.
     Legacy,
 }
 
-/// One file to copy during migration.
+/// One logical file to migrate, with candidate legacy source paths in priority order.
 #[derive(Debug, Clone)]
 pub struct MigrateItem {
     /// Stable identifier recorded in `migration-state.json` (e.g. `"settings"`).
     pub id: String,
-    /// Legacy source path. Never modified or deleted.
-    pub src: PathBuf,
+    /// Legacy source candidates in priority order (first existing file is used).
+    /// If an existing candidate is unreadable or invalid, migration fails without trying later ones.
+    /// Never modified or deleted.
+    pub sources: Vec<PathBuf>,
     /// New destination path under `~/.3pino-works/<app>/`.
     pub dst: PathBuf,
-    /// When true, the destination parent directory is created with `0700` and the file with `0600` on Unix.
+    /// When true, the destination directory is ensured with `0700` and the file with `0600` on Unix.
     pub secret: bool,
 }
 
 impl MigrateItem {
-    pub fn new(id: impl Into<String>, src: impl Into<PathBuf>, dst: impl Into<PathBuf>) -> Self {
+    pub fn new<I, P>(id: impl Into<String>, sources: I, dst: impl Into<PathBuf>) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
         Self {
             id: id.into(),
-            src: src.into(),
+            sources: sources.into_iter().map(Into::into).collect(),
             dst: dst.into(),
             secret: false,
         }
     }
 
-    pub fn secret(id: impl Into<String>, src: impl Into<PathBuf>, dst: impl Into<PathBuf>) -> Self {
+    pub fn secret<I, P>(id: impl Into<String>, sources: I, dst: impl Into<PathBuf>) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
         Self {
             id: id.into(),
-            src: src.into(),
+            sources: sources.into_iter().map(Into::into).collect(),
             dst: dst.into(),
             secret: true,
         }
     }
 }
 
-/// Outcome of migrating a single [`MigrateItem`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+/// Outcome of processing one pending [`MigrateItem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemOutcome {
-    /// File contents were copied to the destination.
-    Copied,
-    /// Destination already existed (regular file or symlink); left untouched.
+    /// Source contents were copied to the destination.
+    /// When a differing regular file already existed, it was moved to `backed_up_to` first.
+    Copied { backed_up_to: Option<PathBuf> },
+    /// Destination already existed with identical contents, or no candidate source existed.
     SkippedExisting,
-    /// Legacy source file did not exist (and its root/ancestors were reachable).
+    /// Destination was a symlink (including a dangling symlink) and was left intact.
+    KeptLink,
+    /// No candidate source existed (and all candidate ancestors/roots were reachable).
     SkippedMissingSource,
-    /// File was copied during this run, then removed because another item failed or conflicted.
-    RolledBack,
-    /// Item previously failed and a destination now exists; manual check required (never completes).
-    Conflict { message: String },
-    /// Source could not be read, root was unreachable, source changed during copy, or write failed.
+    /// Processing failed; nothing was recorded for any pending item in this run.
     Failed { message: String },
 }
 
-/// Recorded result for one item inside `migration-state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// Per-item result returned by [`migrate_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemReport {
     pub id: String,
-    pub src: String,
-    pub dst: String,
-    #[serde(flatten)]
+    pub src: Option<PathBuf>,
+    pub dst: PathBuf,
     pub outcome: ItemOutcome,
-    /// True when the source path itself was a symlink whose target file contents were copied.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// True when the chosen source path itself was a symlink whose target file contents were copied.
     pub from_symlink: bool,
 }
 
-/// Persisted `local/migration-state.json` record.
+/// Persisted `local/migration-state.json` record (minimal format shared with Kotlin).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MigrationState {
-    pub schema_version: u32,
-    pub status: String,
-    pub app_version: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_root: Option<String>,
-    pub updated_at: String,
-    pub items: Vec<ItemReport>,
+struct MigrationState {
+    schema_version: u32,
+    migrated_ids: BTreeSet<String>,
 }
 
 /// Result returned by [`migrate_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
-    /// True when all requested items were already recorded as completed (or a newer schema exists).
+    /// True when no pending items needed to run (all requested `id`s were already recorded,
+    /// or a newer `schemaVersion` was found).
     pub already_completed: bool,
-    /// True when every requested item succeeded or was safely skipped (`migration-state.json` is `completed`).
+    /// True when every requested item is now recorded in `migration-state.json` (or a newer
+    /// `schemaVersion` was found).
     pub completed: bool,
-    /// Per-item outcomes from this run (empty when `already_completed` is true).
+    future_schema: bool,
+    migrated_ids: BTreeSet<String>,
+    /// Outcomes for pending items processed in this run (empty when `already_completed` is true).
     pub items: Vec<ItemReport>,
 }
 
 impl MigrationReport {
-    /// Returns the single side the app should use based on this migration result.
-    pub fn active_side(&self) -> ActiveSide {
-        if self.completed {
+    /// Returns the side the app should use for `id`.
+    pub fn active_side(&self, id: &str) -> ActiveSide {
+        if self.future_schema || self.migrated_ids.contains(id) {
             ActiveSide::New
         } else {
             ActiveSide::Legacy
@@ -145,34 +152,31 @@ impl MigrationReport {
     }
 }
 
-/// Returns true when `local/migration-state.json` is readable and reports `status == "completed"`
-/// for the current or a newer schema version.
+/// Reads `local/migration-state.json` and returns which side to use for `id`.
 ///
-/// Note: when adding new items in a later app version, call [`migrate_files`] directly instead of
-/// guarding it with `is_completed`, because `migrate_files` tracks completion per item `id`.
-pub fn is_completed(app: &AppPaths) -> bool {
-    matches!(
-        read_state(&app.migration_state_json()),
-        Ok(Some(s)) if s.schema_version >= MIGRATION_SCHEMA_VERSION && s.status == STATUS_COMPLETED
-    )
+/// - Missing state file (`NotFound`) returns `Ok(ActiveSide::Legacy)`.
+/// - Unreadable or corrupt state file returns `Err` so callers never silently revert to legacy.
+/// - A newer `schemaVersion` returns `Ok(ActiveSide::New)`.
+pub fn active_side(app: &AppPaths, id: &str) -> io::Result<ActiveSide> {
+    match read_state(&app.migration_state_json())? {
+        None => Ok(ActiveSide::Legacy),
+        Some(state) if state.schema_version > MIGRATION_SCHEMA_VERSION => Ok(ActiveSide::New),
+        Some(state) if state.migrated_ids.contains(id) => Ok(ActiveSide::New),
+        Some(_) => Ok(ActiveSide::Legacy),
+    }
 }
 
 /// Runs an idempotent, locked, non-destructive migration of `items`.
 ///
-/// - Until this returns `Ok` with `report.completed == true` (`ActiveSide::New`), the caller must
-///   keep using the legacy paths and must not write defaults to the new folder.
 /// - Acquires `app.migration_lock()` before reading `app.migration_state_json()`.
 /// - Returns `Err` without copying anything if `migration-state.json` exists but cannot be read
-///   or parsed.
-/// - If any item fails or conflicts, all copies created during this run are rolled back and
-///   `migration-state.json` is recorded as `incomplete`.
-pub fn migrate_files(
-    app: &AppPaths,
-    app_version: &str,
-    source_root: Option<&Path>,
-    items: &[MigrateItem],
-) -> io::Result<MigrationReport> {
-    migrate_files_inner(app, app_version, source_root, items, &mut |_| Ok(()))
+///   or parsed, or if `items` contains duplicate `id`s.
+/// - Copies only items whose `id` is not yet in `migratedIds`.
+/// - Writes `migration-state.json` once, atomically, only when all pending items succeed.
+///   If any pending item fails, `migration-state.json` is left untouched.
+/// - Pass the same full item list from every process; abort before calling if listing items fails.
+pub fn migrate_files(app: &AppPaths, items: &[MigrateItem]) -> io::Result<MigrationReport> {
+    migrate_files_inner(app, items, &mut |_| Ok(()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,31 +186,29 @@ enum Step<'a> {
     AfterOpenSource(&'a str),
     AfterStreamCopy(&'a str),
     AfterSyncTemp(&'a str),
+    AfterBackupExisting(&'a str),
     AfterPersist(&'a str),
-    BeforeRollback(&'a str),
-    AfterRollback(&'a str),
     BeforeWriteState,
     AfterWriteState,
 }
 
-fn is_settled(outcome: &ItemOutcome) -> bool {
-    matches!(outcome, ItemOutcome::Copied | ItemOutcome::SkippedExisting)
-}
-
-fn is_done_when_completed(outcome: &ItemOutcome) -> bool {
-    matches!(
-        outcome,
-        ItemOutcome::Copied | ItemOutcome::SkippedExisting | ItemOutcome::SkippedMissingSource
-    )
-}
+const HOOK_ABORT_PREFIX: &str = "injected-crash:";
 
 fn migrate_files_inner(
     app: &AppPaths,
-    app_version: &str,
-    source_root: Option<&Path>,
     items: &[MigrateItem],
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
 ) -> io::Result<MigrationReport> {
+    let mut seen_ids = HashSet::with_capacity(items.len());
+    for item in items {
+        if !seen_ids.insert(item.id.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("duplicate migration item id: {}", item.id),
+            ));
+        }
+    }
+
     let _lock = FileLock::acquire(&app.migration_lock())?;
     let prev_state = read_state(&app.migration_state_json())?;
 
@@ -217,67 +219,34 @@ fn migrate_files_inner(
         return Ok(MigrationReport {
             already_completed: true,
             completed: true,
+            future_schema: true,
+            migrated_ids: BTreeSet::new(),
             items: Vec::new(),
         });
     }
 
-    let prev_completed = prev_state
-        .as_ref()
-        .is_some_and(|s| s.status == STATUS_COMPLETED);
-    let prev_by_id: HashMap<&str, &ItemReport> = prev_state
-        .as_ref()
-        .map(|s| s.items.iter().map(|r| (r.id.as_str(), r)).collect())
-        .unwrap_or_default();
+    let prev_ids: BTreeSet<String> = prev_state.map(|s| s.migrated_ids).unwrap_or_default();
+    let pending: Vec<&MigrateItem> = items
+        .iter()
+        .filter(|item| !prev_ids.contains(&item.id))
+        .collect();
 
-    if prev_completed
-        && !items.is_empty()
-        && items.iter().all(|item| {
-            prev_by_id
-                .get(item.id.as_str())
-                .is_some_and(|r| is_done_when_completed(&r.outcome))
-        })
-    {
+    if pending.is_empty() {
         return Ok(MigrationReport {
             already_completed: true,
             completed: true,
+            future_schema: false,
+            migrated_ids: prev_ids,
             items: Vec::new(),
         });
     }
 
-    let mut reports = Vec::with_capacity(items.len());
-    let mut created_this_run: Vec<(usize, PathBuf)> = Vec::new();
-    let mut failed_dsts: HashSet<String> = HashSet::new();
+    let mut reports = Vec::with_capacity(pending.len());
     let mut cleaned_dirs = Vec::<PathBuf>::new();
     let mut any_failed = false;
 
-    for item in items {
+    for item in &pending {
         hook(Step::BeforeItem(&item.id))?;
-
-        if let Some(prev) = prev_by_id.get(item.id.as_str()) {
-            // Once settled (copied or skipped_existing), never resurrect from legacy even if deleted.
-            if is_settled(&prev.outcome)
-                || (prev_completed && matches!(prev.outcome, ItemOutcome::SkippedMissingSource))
-            {
-                reports.push((*prev).clone());
-                continue;
-            }
-        }
-
-        let key = dst_key(&item.dst);
-        if failed_dsts.contains(&key) {
-            any_failed = true;
-            reports.push(ItemReport {
-                id: item.id.clone(),
-                src: item.src.display().to_string(),
-                dst: item.dst.display().to_string(),
-                outcome: ItemOutcome::Failed {
-                    message: "skipped because an earlier item for the same destination failed"
-                        .to_owned(),
-                },
-                from_symlink: false,
-            });
-            continue;
-        }
 
         // Under migration.lock no other migrator is active, so leftover migration temps are stale.
         if let Ok(dst_parent) = parent_dir(&item.dst) {
@@ -287,83 +256,30 @@ fn migrate_files_inner(
             }
         }
 
-        let prev_failed = prev_by_id.get(item.id.as_str()).is_some_and(|p| {
-            matches!(
-                p.outcome,
-                ItemOutcome::Failed { .. } | ItemOutcome::Conflict { .. }
-            )
-        });
-
-        let mut from_symlink = false;
-        let outcome = copy_item_inner(item, source_root, prev_failed, &mut from_symlink, hook)?;
-        let report = ItemReport {
-            id: item.id.clone(),
-            src: item.src.display().to_string(),
-            dst: item.dst.display().to_string(),
-            outcome,
-            from_symlink,
-        };
-        match &report.outcome {
-            ItemOutcome::Copied => {
-                created_this_run.push((reports.len(), item.dst.clone()));
-            }
-            ItemOutcome::Failed { .. } | ItemOutcome::Conflict { .. } => {
-                any_failed = true;
-                failed_dsts.insert(key);
-            }
-            _ => {}
+        let report = migrate_one_item(item, hook)?;
+        if matches!(report.outcome, ItemOutcome::Failed { .. }) {
+            any_failed = true;
         }
         reports.push(report);
     }
 
     if any_failed {
-        for (idx, dst) in created_this_run {
-            hook(Step::BeforeRollback(&reports[idx].id))?;
-            match fs::remove_file(&dst) {
-                Ok(()) => {
-                    reports[idx].outcome = ItemOutcome::RolledBack;
-                    if let Ok(parent) = parent_dir(&dst) {
-                        let _ = sync_parent_dir(parent);
-                    }
-                    hook(Step::AfterRollback(&reports[idx].id))?;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    reports[idx].outcome = ItemOutcome::RolledBack;
-                    hook(Step::AfterRollback(&reports[idx].id))?;
-                }
-                Err(e) => {
-                    reports[idx].outcome = ItemOutcome::Failed {
-                        message: format!("rollback failed: {e}"),
-                    };
-                }
-            }
-        }
+        return Ok(MigrationReport {
+            already_completed: false,
+            completed: false,
+            future_schema: false,
+            migrated_ids: prev_ids,
+            items: reports,
+        });
     }
 
-    // Preserve previously recorded items not present in this call so settled records are never lost.
-    let current_ids: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
-    let mut state_items: Vec<ItemReport> = prev_state
-        .map(|s| {
-            s.items
-                .into_iter()
-                .filter(|r| !current_ids.contains(r.id.as_str()))
-                .collect()
-        })
-        .unwrap_or_default();
-    state_items.extend(reports.clone());
-
-    let completed = !any_failed;
+    let mut new_ids = prev_ids;
+    for item in &pending {
+        new_ids.insert(item.id.clone());
+    }
     let state = MigrationState {
         schema_version: MIGRATION_SCHEMA_VERSION,
-        status: if completed {
-            STATUS_COMPLETED.to_owned()
-        } else {
-            STATUS_INCOMPLETE.to_owned()
-        },
-        app_version: app_version.to_owned(),
-        source_root: source_root.map(|p| p.display().to_string()),
-        updated_at: now_rfc3339_utc(),
-        items: state_items,
+        migrated_ids: new_ids.clone(),
     };
     let bytes = serde_json::to_vec_pretty(&state)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -373,7 +289,9 @@ fn migrate_files_inner(
 
     Ok(MigrationReport {
         already_completed: false,
-        completed,
+        completed: true,
+        future_schema: false,
+        migrated_ids: new_ids,
         items: reports,
     })
 }
@@ -384,29 +302,66 @@ fn read_state(path: &Path) -> io::Result<Option<MigrationState>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let state = serde_json::from_slice(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid migration state: {e}")))?;
+    let state = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid migration state: {e}"),
+        )
+    })?;
     Ok(Some(state))
 }
 
-fn dst_key(path: &Path) -> String {
-    let s = path.display().to_string();
-    if cfg!(windows) {
-        s.replace('/', "\\").to_ascii_lowercase()
-    } else {
-        s
-    }
+struct ChosenSource {
+    path: PathBuf,
+    from_symlink: bool,
 }
 
-/// Checks whether a `NotFound` source is genuinely missing vs unreachable (e.g. broken ancestor
-/// symlink to an unmounted disk, non-directory parent, or disconnected Windows drive/UNC root).
-fn check_missing_source_reachability(src: &Path, source_root: Option<&Path>) -> io::Result<()> {
-    if let Some(root) = source_root {
-        check_path_reachability(root)?;
+fn resolve_source(sources: &[PathBuf]) -> io::Result<Option<ChosenSource>> {
+    if sources.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "migration item has no source candidates",
+        ));
     }
-    check_path_reachability(src)
+    for src in sources {
+        match fs::symlink_metadata(src) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                // Verify target exists and is a regular file (dangling symlinks fail loudly).
+                let target_meta = fs::metadata(src)?;
+                if !target_meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("symlink source is not a regular file: {}", src.display()),
+                    ));
+                }
+                return Ok(Some(ChosenSource {
+                    path: src.clone(),
+                    from_symlink: true,
+                }));
+            }
+            Ok(meta) if meta.is_file() => {
+                return Ok(Some(ChosenSource {
+                    path: src.clone(),
+                    from_symlink: false,
+                }));
+            }
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("source path is not a regular file: {}", src.display()),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                check_path_reachability(src)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
 }
 
+/// Checks whether a `NotFound` source is genuinely missing vs unreachable (broken ancestor symlink
+/// to an unmounted disk, non-directory parent, or disconnected Windows drive/UNC root).
 fn check_path_reachability(path: &Path) -> io::Result<()> {
     for anc in path.ancestors() {
         match fs::symlink_metadata(anc) {
@@ -452,97 +407,211 @@ fn check_path_reachability(path: &Path) -> io::Result<()> {
     ))
 }
 
-fn copy_item_inner(
+fn migrate_one_item(
     item: &MigrateItem,
-    source_root: Option<&Path>,
-    prev_failed: bool,
-    from_symlink: &mut bool,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
-) -> io::Result<ItemOutcome> {
-    match copy_item_fallible(item, source_root, prev_failed, from_symlink, hook) {
-        Ok(outcome) => Ok(outcome),
+) -> io::Result<ItemReport> {
+    let mut chosen_src: Option<PathBuf> = None;
+    let mut from_symlink = false;
+    match migrate_one_fallible(item, &mut chosen_src, &mut from_symlink, hook) {
+        Ok(outcome) => Ok(ItemReport {
+            id: item.id.clone(),
+            src: chosen_src,
+            dst: item.dst.clone(),
+            outcome,
+            from_symlink,
+        }),
         Err(err) => {
-            if err.kind() == io::ErrorKind::Other && err.to_string().starts_with(HOOK_ABORT_PREFIX) {
+            if err.kind() == io::ErrorKind::Other && err.to_string().starts_with(HOOK_ABORT_PREFIX)
+            {
                 return Err(err);
             }
-            Ok(ItemOutcome::Failed {
-                message: err.to_string(),
+            Ok(ItemReport {
+                id: item.id.clone(),
+                src: chosen_src,
+                dst: item.dst.clone(),
+                outcome: ItemOutcome::Failed {
+                    message: err.to_string(),
+                },
+                from_symlink,
             })
         }
     }
 }
 
-const HOOK_ABORT_PREFIX: &str = "injected-crash:";
-
-fn copy_item_fallible(
+fn migrate_one_fallible(
     item: &MigrateItem,
-    source_root: Option<&Path>,
-    prev_failed: bool,
+    chosen_src: &mut Option<PathBuf>,
     from_symlink: &mut bool,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
 ) -> io::Result<ItemOutcome> {
-    // 1. Never overwrite an existing destination (including a dangling symlink).
-    match fs::symlink_metadata(&item.dst) {
-        Ok(_) => {
-            if prev_failed {
-                return Ok(ItemOutcome::Conflict {
-                    message: format!(
-                        "destination appeared after a previous failure: {}",
-                        item.dst.display()
-                    ),
-                });
+    // 1. Always preserve an existing destination symlink (including dangling links).
+    let dst_lmeta = match fs::symlink_metadata(&item.dst) {
+        Ok(meta) if meta.file_type().is_symlink() => return Ok(ItemOutcome::KeptLink),
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("destination is not a regular file: {}", item.dst.display()),
+            ));
+        }
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+
+    // 2. Resolve the first existing candidate source.
+    let source = resolve_source(&item.sources)?;
+    let Some(source) = source else {
+        return match dst_lmeta {
+            Some(_) => {
+                if item.secret {
+                    ensure_secret_file_mode(&item.dst)?;
+                }
+                Ok(ItemOutcome::SkippedExisting)
+            }
+            None => Ok(ItemOutcome::SkippedMissingSource),
+        };
+    };
+    *chosen_src = Some(source.path.clone());
+    *from_symlink = source.from_symlink;
+
+    // 3. If destination already exists, keep it when identical; otherwise back it up first.
+    let backup_path = if let Some(dst_meta) = dst_lmeta {
+        if files_equal_verified(&source.path, &item.dst, &dst_meta)? {
+            if item.secret {
+                ensure_secret_file_mode(&item.dst)?;
             }
             return Ok(ItemOutcome::SkippedExisting);
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
+        if item.secret {
+            ensure_secret_file_mode(&item.dst)?;
+        }
+        let backup = unique_backup_path(&item.dst)?;
+        let dst_parent = parent_dir(&item.dst)?;
+        fs::rename(&item.dst, &backup)?;
+        sync_parent_dir(dst_parent)?;
+        hook(Step::AfterBackupExisting(&item.id))?;
+        match temp.persist_noclobber(&item.dst) {
+            Ok(_) => {
+                sync_parent_dir(dst_parent)?;
+                hook(Step::AfterPersist(&item.id))?;
+                Some(backup)
+            }
+            Err(err) => {
+                // Best-effort restore so the original file is back at dst; backup stays untouched if this fails.
+                let restore_note = if err.error.kind() != io::ErrorKind::AlreadyExists {
+                    match fs::rename(&backup, &item.dst) {
+                        Ok(()) => {
+                            let _ = sync_parent_dir(dst_parent);
+                            String::new()
+                        }
+                        Err(re) => format!(" (original preserved at {}; restore failed: {re})", backup.display()),
+                    }
+                } else {
+                    format!(" (original preserved at {})", backup.display())
+                };
+                return Err(io::Error::new(
+                    err.error.kind(),
+                    format!("{}{restore_note}", err.error),
+                ));
+            }
+        }
+    } else {
+        let temp = copy_to_temp_verified(&source.path, &item.dst, item.secret, &item.id, hook)?;
+        let dst_parent = parent_dir(&item.dst)?;
+        match temp.persist_noclobber(&item.dst) {
+            Ok(_) => {
+                sync_parent_dir(dst_parent)?;
+                hook(Step::AfterPersist(&item.id))?;
+                None
+            }
+            Err(err) => return Err(err.error),
+        }
+    };
+
+    Ok(ItemOutcome::Copied {
+        backed_up_to: backup_path,
+    })
+}
+
+fn ensure_secret_file_mode(path: &Path) -> io::Result<()> {
+    let parent = parent_dir(path)?;
+    ensure_secret_dir(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+fn files_equal_verified(src: &Path, dst: &Path, dst_meta: &fs::Metadata) -> io::Result<bool> {
+    let src_meta = fs::metadata(src)?;
+    let before_len = src_meta.len();
+    let before_mtime = src_meta.modified().ok();
+    if before_len != dst_meta.len() {
+        return Ok(false);
     }
 
-    // 2. Inspect source without following symlinks first.
-    let src_lmeta = match fs::symlink_metadata(&item.src) {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            check_missing_source_reachability(&item.src, source_root)?;
-            return Ok(ItemOutcome::SkippedMissingSource);
+    let mut src_file = File::open(src)?;
+    let mut dst_file = File::open(dst)?;
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    loop {
+        let n_a = src_file.read(&mut buf_a)?;
+        if n_a == 0 {
+            let mut extra = [0u8; 1];
+            if dst_file.read(&mut extra)? != 0 {
+                return Ok(false);
+            }
+            break;
         }
-        Err(e) => return Err(e),
-    };
+        let mut filled = 0usize;
+        while filled < n_a {
+            let n_b = dst_file.read(&mut buf_b[filled..n_a])?;
+            if n_b == 0 {
+                return Ok(false);
+            }
+            filled += n_b;
+        }
+        if buf_a[..n_a] != buf_b[..n_a] {
+            return Ok(false);
+        }
+    }
 
-    let target_meta = if src_lmeta.file_type().is_symlink() {
-        *from_symlink = true;
-        // Follow to verify the target exists and is a regular file (dangling symlinks fail loudly).
-        let meta = fs::metadata(&item.src)?;
-        if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "symlink source does not point to a regular file",
-            ));
-        }
-        meta
-    } else if !src_lmeta.is_file() {
+    let after_meta = fs::metadata(src)?;
+    if after_meta.len() != before_len || after_meta.modified().ok() != before_mtime {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "source path is not a regular file",
+            io::ErrorKind::Interrupted,
+            "source file changed while comparing",
         ));
-    } else {
-        src_lmeta
-    };
+    }
+    Ok(true)
+}
 
+fn copy_to_temp_verified(
+    src: &Path,
+    dst: &Path,
+    secret: bool,
+    item_id: &str,
+    hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
+) -> io::Result<tempfile::NamedTempFile> {
+    let target_meta = fs::metadata(src)?;
     let before_len = target_meta.len();
     let before_mtime = target_meta.modified().ok();
 
-    // 3. Open source for reading before creating destination directories/temps.
-    let mut reader = File::open(&item.src)?;
-    hook(Step::AfterOpenSource(&item.id))?;
+    let mut reader = File::open(src)?;
+    hook(Step::AfterOpenSource(item_id))?;
 
-    let dst_parent = parent_dir(&item.dst)?;
-    if item.secret {
+    let dst_parent = parent_dir(dst)?;
+    if secret {
         ensure_secret_dir(dst_parent)?;
     } else {
         ensure_dir(dst_parent)?;
     }
 
-    let unix_mode = if item.secret {
+    let unix_mode = if secret {
         0o600
     } else {
         #[cfg(unix)]
@@ -556,13 +625,11 @@ fn copy_item_fallible(
         }
     };
 
-    // 4. Stream into a temp file in the destination's directory, verify source stability, fsync,
-    //    and persist without clobbering.
     let mut temp = create_temp_file(dst_parent, MIGRATE_TEMP_PREFIX, unix_mode)?;
     stream_copy(&mut reader, &mut temp)?;
-    hook(Step::AfterStreamCopy(&item.id))?;
+    hook(Step::AfterStreamCopy(item_id))?;
 
-    let after_meta = fs::metadata(&item.src)?;
+    let after_meta = fs::metadata(src)?;
     if after_meta.len() != before_len || after_meta.modified().ok() != before_mtime {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
@@ -577,28 +644,34 @@ fn copy_item_fallible(
             .set_permissions(fs::Permissions::from_mode(unix_mode))?;
     }
     temp.as_file().sync_all()?;
-    hook(Step::AfterSyncTemp(&item.id))?;
+    hook(Step::AfterSyncTemp(item_id))?;
+    Ok(temp)
+}
 
-    match temp.persist_noclobber(&item.dst) {
-        Ok(_) => {
-            sync_parent_dir(dst_parent)?;
-            hook(Step::AfterPersist(&item.id))?;
-            Ok(ItemOutcome::Copied)
+fn unique_backup_path(dst: &Path) -> io::Result<PathBuf> {
+    let parent = parent_dir(dst)?;
+    let name = dst
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name"))?
+        .to_string_lossy();
+    let ts = now_compact_utc();
+    for n in 0u32..10_000 {
+        let candidate_name = if n == 0 {
+            format!("{name}.before-migration-{ts}")
+        } else {
+            format!("{name}.before-migration-{ts}-{n}")
+        };
+        let candidate = parent.join(candidate_name);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
         }
-        Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
-            if prev_failed {
-                Ok(ItemOutcome::Conflict {
-                    message: format!(
-                        "destination appeared after a previous failure: {}",
-                        item.dst.display()
-                    ),
-                })
-            } else {
-                Ok(ItemOutcome::SkippedExisting)
-            }
-        }
-        Err(err) => Err(err.error),
     }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup filename",
+    ))
 }
 
 fn stream_copy<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
@@ -613,8 +686,8 @@ fn stream_copy<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<
     Ok(())
 }
 
-/// Formats the current UTC time as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without extra crates.
-fn now_rfc3339_utc() -> String {
+/// Formats the current UTC time as compact ISO 8601 (`YYYYMMDDTHHMMSSZ`), safe in Windows filenames.
+fn now_compact_utc() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -636,7 +709,7 @@ fn now_rfc3339_utc() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!("{y:04}{m:02}{d:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
 #[cfg(test)]
@@ -644,6 +717,18 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
     use std::thread;
+
+    fn collect_backup_contents(dir: &Path, file_name: &str) -> Vec<Vec<u8>> {
+        let prefix = format!("{file_name}.before-migration-");
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| fs::read(e.path()).unwrap())
+            .collect()
+    }
 
     #[test]
     fn migrates_copies_without_touching_source_and_second_run_is_noop() {
@@ -658,18 +743,42 @@ mod tests {
         fs::write(&src_secret, br#"{"token":"t"}"#).unwrap();
 
         let items = vec![
-            MigrateItem::new("settings", &src_settings, app.settings_jsonc()),
-            MigrateItem::secret("session", &src_secret, app.secrets_dir().join("session.json")),
-            MigrateItem::new("missing", legacy.join("nope.json"), app.local_dir().join("nope.json")),
+            MigrateItem::new("settings", [&src_settings], app.settings_jsonc()),
+            MigrateItem::secret("session", [&src_secret], app.secrets_dir().join("session.json")),
+            MigrateItem::new(
+                "missing",
+                [legacy.join("nope.json")],
+                app.local_dir().join("nope.json"),
+            ),
         ];
 
-        let first = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
+        let first = migrate_files(&app, &items).unwrap();
         assert!(!first.already_completed);
         assert!(first.completed);
-        assert_eq!(first.active_side(), ActiveSide::New);
-        assert_eq!(first.items[0].outcome, ItemOutcome::Copied);
-        assert_eq!(first.items[1].outcome, ItemOutcome::Copied);
+        assert_eq!(first.active_side("settings"), ActiveSide::New);
+        assert_eq!(first.active_side("session"), ActiveSide::New);
+        assert_eq!(first.active_side("missing"), ActiveSide::New);
+        assert_eq!(
+            first.items[0].outcome,
+            ItemOutcome::Copied { backed_up_to: None }
+        );
+        assert_eq!(
+            first.items[1].outcome,
+            ItemOutcome::Copied { backed_up_to: None }
+        );
         assert_eq!(first.items[2].outcome, ItemOutcome::SkippedMissingSource);
+        assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::New);
+
+        // Persisted JSON has only schemaVersion and migratedIds.
+        let state_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(app.migration_state_json()).unwrap()).unwrap();
+        assert_eq!(
+            state_json,
+            serde_json::json!({
+                "schemaVersion": 1,
+                "migratedIds": ["missing", "session", "settings"]
+            })
+        );
 
         assert_eq!(fs::read(&src_settings).unwrap(), b"// comment\n{\"a\": 1}\n");
         assert_eq!(fs::read(&src_secret).unwrap(), br#"{"token":"t"}"#);
@@ -677,7 +786,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
-                fs::symlink_metadata(app.secrets_dir()).unwrap().permissions().mode() & 0o777,
+                fs::symlink_metadata(app.secrets_dir())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
                 0o700
             );
             assert_eq!(
@@ -690,94 +803,78 @@ mod tests {
             );
         }
 
-        // User edits destination, then deletes another destination; second run does NOT overwrite or resurrect.
+        // User edits destination and deletes another; second run never overwrites or resurrects.
         fs::write(app.settings_jsonc(), b"{\"user\":\"edited\"}").unwrap();
         fs::remove_file(app.secrets_dir().join("session.json")).unwrap();
-        let second = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
+        let second = migrate_files(&app, &items).unwrap();
         assert!(second.already_completed);
         assert!(second.completed);
-        assert_eq!(second.active_side(), ActiveSide::New);
-        assert_eq!(fs::read(app.settings_jsonc()).unwrap(), b"{\"user\":\"edited\"}");
+        assert_eq!(second.active_side("session"), ActiveSide::New);
+        assert_eq!(
+            fs::read(app.settings_jsonc()).unwrap(),
+            b"{\"user\":\"edited\"}"
+        );
         assert!(!app.secrets_dir().join("session.json").exists());
     }
 
     #[test]
-    fn preserves_user_edit_at_destination_when_no_completion_record_exists() {
+    fn unrecorded_existing_destination_is_backed_up_when_different_and_kept_when_same_or_missing_src()
+    {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("fixplor")).unwrap();
         fs::create_dir_all(&legacy).unwrap();
         fs::create_dir_all(app.root()).unwrap();
 
-        let src_a = legacy.join("a.json");
-        let src_b = legacy.join("b.json");
-        fs::write(&src_a, b"old-a").unwrap();
-        fs::write(&src_b, b"old-b").unwrap();
+        let src_diff = legacy.join("diff.json");
+        let src_same = legacy.join("same.json");
+        fs::write(&src_diff, b"legacy-diff").unwrap();
+        fs::write(&src_same, b"identical").unwrap();
 
-        fs::write(app.root().join("a.json"), b"user-new-a").unwrap();
+        fs::write(app.root().join("diff.json"), b"user-new-diff").unwrap();
+        fs::write(app.root().join("same.json"), b"identical").unwrap();
+        fs::write(app.root().join("only-new.json"), b"only-in-new").unwrap();
         let stale = app.root().join(format!("{MIGRATE_TEMP_PREFIX}crash.tmp"));
         fs::write(&stale, b"half-written").unwrap();
 
         let items = vec![
-            MigrateItem::new("a", &src_a, app.root().join("a.json")),
-            MigrateItem::new("b", &src_b, app.root().join("b.json")),
+            MigrateItem::new("diff", [&src_diff], app.root().join("diff.json")),
+            MigrateItem::new("same", [&src_same], app.root().join("same.json")),
+            MigrateItem::new(
+                "only-new",
+                [legacy.join("missing.json")],
+                app.root().join("only-new.json"),
+            ),
         ];
 
-        let report = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
+        let report = migrate_files(&app, &items).unwrap();
         assert!(report.completed);
-        assert_eq!(report.items[0].outcome, ItemOutcome::SkippedExisting);
-        assert_eq!(report.items[1].outcome, ItemOutcome::Copied);
-        assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"user-new-a");
-        assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"old-b");
-        assert_eq!(fs::read(&src_a).unwrap(), b"old-a");
+        match &report.items[0].outcome {
+            ItemOutcome::Copied {
+                backed_up_to: Some(backup),
+            } => {
+                assert_eq!(fs::read(backup).unwrap(), b"user-new-diff");
+                assert_eq!(backup.parent(), Some(app.root()));
+            }
+            other => panic!("expected backup + copy, got {other:?}"),
+        }
+        assert_eq!(fs::read(app.root().join("diff.json")).unwrap(), b"legacy-diff");
+        assert_eq!(fs::read(&src_diff).unwrap(), b"legacy-diff");
+
+        assert_eq!(report.items[1].outcome, ItemOutcome::SkippedExisting);
+        assert!(collect_backup_contents(app.root(), "same.json").is_empty());
+
+        assert_eq!(report.items[2].outcome, ItemOutcome::SkippedExisting);
+        assert_eq!(
+            fs::read(app.root().join("only-new.json")).unwrap(),
+            b"only-in-new"
+        );
         assert!(!stale.exists(), "stale migration temp should be cleaned up");
     }
 
     #[test]
-    fn rolls_back_new_copies_on_failure_and_keeps_settled_deletions_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join("legacy");
-        let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        fs::create_dir_all(app.root()).unwrap();
-
-        let src_existing = legacy.join("existing.json");
-        let src_ok = legacy.join("ok.json");
-        let src_dir = legacy.join("is-a-dir");
-        fs::write(&src_existing, b"old-existing").unwrap();
-        fs::write(&src_ok, b"ok").unwrap();
-        fs::create_dir_all(&src_dir).unwrap();
-        // Pre-existing user file at destination -> settled as SkippedExisting (not rolled back).
-        fs::write(app.root().join("existing.json"), b"user-existing").unwrap();
-
-        let items = vec![
-            MigrateItem::new("existing", &src_existing, app.root().join("existing.json")),
-            MigrateItem::new("ok", &src_ok, app.root().join("ok.json")),
-            MigrateItem::new("dir", &src_dir, app.root().join("dir.json")),
-        ];
-        let report1 = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
-        assert!(!report1.completed);
-        assert_eq!(report1.active_side(), ActiveSide::Legacy);
-        assert!(!is_completed(&app));
-        assert_eq!(report1.items[0].outcome, ItemOutcome::SkippedExisting);
-        assert_eq!(report1.items[1].outcome, ItemOutcome::RolledBack);
-        assert!(matches!(report1.items[2].outcome, ItemOutcome::Failed { .. }));
-        // M2: newly copied ok.json was rolled back so legacy remains the single source of truth.
-        assert!(!app.root().join("ok.json").exists());
-        assert!(!app.root().join("dir.json").exists());
-        assert_eq!(fs::read(app.root().join("existing.json")).unwrap(), b"user-existing");
-
-        // M1 (Review test #1): user deletes the settled destination while another item still fails.
-        fs::remove_file(app.root().join("existing.json")).unwrap();
-        let report2 = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
-        assert!(!report2.completed);
-        assert_eq!(report2.items[0].outcome, ItemOutcome::SkippedExisting);
-        assert!(!app.root().join("existing.json").exists(), "settled deletion must not resurrect");
-    }
-
-    #[test]
-    fn failure_followed_by_destination_creation_reports_conflict_and_never_completes() {
-        // Review test #2.
+    fn first_failure_writes_no_state_and_retry_uses_latest_legacy() {
+        // Covers N2: failed run records nothing; updated legacy wins on retry while old copy is backed up.
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
@@ -785,36 +882,39 @@ mod tests {
 
         let src_ok = legacy.join("ok.json");
         let src_bad = legacy.join("bad.json");
-        fs::write(&src_ok, b"ok").unwrap();
+        fs::write(&src_ok, b"ok-v1").unwrap();
         fs::create_dir_all(&src_bad).unwrap();
 
         let items = vec![
-            MigrateItem::new("ok", &src_ok, app.root().join("ok.json")),
-            MigrateItem::new("bad", &src_bad, app.root().join("bad.json")),
+            MigrateItem::new("ok", [&src_ok], app.root().join("ok.json")),
+            MigrateItem::new("bad", [&src_bad], app.root().join("bad.json")),
         ];
-        let r1 = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
+        let r1 = migrate_files(&app, &items).unwrap();
         assert!(!r1.completed);
-        assert!(!app.root().join("ok.json").exists());
+        assert_eq!(r1.active_side("ok"), ActiveSide::Legacy);
+        assert_eq!(r1.active_side("bad"), ActiveSide::Legacy);
+        assert!(!app.migration_state_json().exists());
 
-        // Fix source, but something already wrote defaults/edits to bad.json at the new path.
+        // User edits legacy ok.json while still on legacy side, and bad.json becomes readable.
+        fs::write(&src_ok, b"ok-v2").unwrap();
         fs::remove_dir(&src_bad).unwrap();
-        fs::write(&src_bad, b"legacy-bad").unwrap();
-        fs::create_dir_all(app.root()).unwrap();
-        fs::write(app.root().join("bad.json"), b"app-default-bad").unwrap();
+        fs::write(&src_bad, b"bad-fixed").unwrap();
 
-        let r2 = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
-        assert!(!r2.completed);
-        assert_eq!(r2.active_side(), ActiveSide::Legacy);
-        assert!(!is_completed(&app));
-        assert_eq!(r2.items[0].outcome, ItemOutcome::RolledBack);
-        assert!(matches!(r2.items[1].outcome, ItemOutcome::Conflict { .. }));
-        assert!(!app.root().join("ok.json").exists());
-        assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"app-default-bad");
+        let r2 = migrate_files(&app, &items).unwrap();
+        assert!(r2.completed);
+        assert_eq!(r2.active_side("ok"), ActiveSide::New);
+        assert_eq!(r2.active_side("bad"), ActiveSide::New);
+        assert_eq!(fs::read(app.root().join("ok.json")).unwrap(), b"ok-v2");
+        assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"bad-fixed");
+        assert_eq!(
+            collect_backup_contents(app.root(), "ok.json"),
+            vec![b"ok-v1".to_vec()]
+        );
     }
 
     #[test]
-    fn adding_new_item_after_completion_migrates_only_the_new_item() {
-        // Review test #3.
+    fn failing_new_item_after_prior_migration_keeps_existing_ids_on_new_side() {
+        // Covers N1 & M3: previously recorded items stay New even if a newly added item fails.
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
@@ -823,49 +923,112 @@ mod tests {
         let src_a = legacy.join("a.json");
         let src_b = legacy.join("b.json");
         fs::write(&src_a, b"old-a").unwrap();
+        fs::create_dir_all(&src_b).unwrap();
+
+        let r1 = migrate_files(
+            &app,
+            &[MigrateItem::new("a", [&src_a], app.root().join("a.json"))],
+        )
+        .unwrap();
+        assert!(r1.completed);
+        assert_eq!(r1.active_side("a"), ActiveSide::New);
+
+        // User edits and deletes nothing, or edits a on new side and adds failing item b.
+        fs::write(app.root().join("a.json"), b"new-a").unwrap();
+        let r2 = migrate_files(
+            &app,
+            &[
+                MigrateItem::new("a", [&src_a], app.root().join("a.json")),
+                MigrateItem::new("b", [&src_b], app.root().join("b.json")),
+            ],
+        )
+        .unwrap();
+        assert!(!r2.completed);
+        assert_eq!(r2.active_side("a"), ActiveSide::New);
+        assert_eq!(r2.active_side("b"), ActiveSide::Legacy);
+        assert_eq!(active_side(&app, "a").unwrap(), ActiveSide::New);
+        assert_eq!(active_side(&app, "b").unwrap(), ActiveSide::Legacy);
+        assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"new-a");
+
+        // Deleting a after it was recorded must not resurrect it when retrying b.
+        fs::remove_file(app.root().join("a.json")).unwrap();
+        fs::remove_dir(&src_b).unwrap();
         fs::write(&src_b, b"old-b").unwrap();
 
-        let first = migrate_files(
+        let r3 = migrate_files(
             &app,
-            "1.0.0",
-            Some(&legacy),
-            &[MigrateItem::new("a", &src_a, app.root().join("a.json"))],
-        )
-        .unwrap();
-        assert!(first.completed);
-        assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"old-a");
-
-        // User deletes a.json after completion, then upgrades to 1.1.0 which adds item b.
-        fs::remove_file(app.root().join("a.json")).unwrap();
-        let second = migrate_files(
-            &app,
-            "1.1.0",
-            Some(&legacy),
             &[
-                MigrateItem::new("a", &src_a, app.root().join("a.json")),
-                MigrateItem::new("b", &src_b, app.root().join("b.json")),
+                MigrateItem::new("a", [&src_a], app.root().join("a.json")),
+                MigrateItem::new("b", [&src_b], app.root().join("b.json")),
             ],
         )
         .unwrap();
-        assert!(!second.already_completed);
-        assert!(second.completed);
-        assert!(!app.root().join("a.json").exists(), "old settled item must not resurrect");
+        assert!(r3.completed);
+        assert_eq!(r3.active_side("a"), ActiveSide::New);
+        assert_eq!(r3.active_side("b"), ActiveSide::New);
+        assert!(!app.root().join("a.json").exists());
         assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"old-b");
-        assert_eq!(second.items[1].outcome, ItemOutcome::Copied);
+    }
 
-        // Next launch with both items is a no-op.
-        let third = migrate_files(
+    #[test]
+    fn source_candidates_pick_first_existing_and_fail_on_unreadable_earlier_candidate() {
+        // Covers N3: Widfull-style widfull-config.json -> fullwid-config.json candidates.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy");
+        let app = AppPaths::from_root(dir.path().join("new").join("widfull")).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+
+        let primary = legacy.join("widfull-config.json");
+        let fallback = legacy.join("fullwid-config.json");
+        fs::write(&fallback, b"older").unwrap();
+
+        // Primary genuinely missing -> falls back to older candidate.
+        let r1 = migrate_files(
             &app,
-            "1.1.0",
-            Some(&legacy),
-            &[
-                MigrateItem::new("a", &src_a, app.root().join("a.json")),
-                MigrateItem::new("b", &src_b, app.root().join("b.json")),
-            ],
+            &[MigrateItem::new(
+                "config",
+                [&primary, &fallback],
+                app.settings_jsonc(),
+            )],
         )
         .unwrap();
-        assert!(third.already_completed);
-        assert!(third.completed);
+        assert!(r1.completed);
+        assert_eq!(r1.items[0].src.as_deref(), Some(fallback.as_path()));
+        assert_eq!(fs::read(app.settings_jsonc()).unwrap(), b"older");
+
+        // Primary exists but is invalid (directory) -> fails loudly, does NOT fall back.
+        let app2 = AppPaths::from_root(dir.path().join("new").join("widfull2")).unwrap();
+        fs::create_dir_all(&primary).unwrap();
+        let r2 = migrate_files(
+            &app2,
+            &[MigrateItem::new(
+                "config",
+                [&primary, &fallback],
+                app2.settings_jsonc(),
+            )],
+        )
+        .unwrap();
+        assert!(!r2.completed);
+        assert_eq!(r2.active_side("config"), ActiveSide::Legacy);
+        assert!(matches!(r2.items[0].outcome, ItemOutcome::Failed { .. }));
+        assert!(!app2.settings_jsonc().exists());
+
+        // Fixing primary succeeds cleanly on the very next run.
+        fs::remove_dir(&primary).unwrap();
+        fs::write(&primary, b"newer").unwrap();
+        let r3 = migrate_files(
+            &app2,
+            &[MigrateItem::new(
+                "config",
+                [&primary, &fallback],
+                app2.settings_jsonc(),
+            )],
+        )
+        .unwrap();
+        assert!(r3.completed);
+        assert_eq!(r3.active_side("config"), ActiveSide::New);
+        assert_eq!(r3.items[0].src.as_deref(), Some(primary.as_path()));
+        assert_eq!(fs::read(app2.settings_jsonc()).unwrap(), b"newer");
     }
 
     #[test]
@@ -878,34 +1041,48 @@ mod tests {
 
         let src = legacy.join("settings.jsonc");
         fs::write(&src, b"{\"a\":1}").unwrap();
-        let items = vec![MigrateItem::new("settings", &src, app.settings_jsonc())];
+        let items = vec![MigrateItem::new("settings", [&src], app.settings_jsonc())];
 
-        // Corrupt state -> Err, copies nothing.
+        // Corrupt state -> Err from both migrate_files and active_side, copies nothing.
         fs::write(app.migration_state_json(), b"{corrupt").unwrap();
-        assert!(migrate_files(&app, "1.0.0", Some(&legacy), &items).is_err());
+        assert!(migrate_files(&app, &items).is_err());
+        assert!(active_side(&app, "settings").is_err());
         assert!(!app.settings_jsonc().exists());
 
-        // Newer schemaVersion -> treated as completed, state file left untouched.
+        // Newer schemaVersion -> treated as migrated, state file left untouched.
         let future_state = serde_json::json!({
             "schemaVersion": MIGRATION_SCHEMA_VERSION + 1,
-            "status": "completed",
-            "appVersion": "9.9.9",
-            "updatedAt": "2030-01-01T00:00:00Z",
-            "items": []
+            "migratedIds": []
         });
         let future_bytes = serde_json::to_vec(&future_state).unwrap();
         fs::write(app.migration_state_json(), &future_bytes).unwrap();
-        let report = migrate_files(&app, "1.0.0", Some(&legacy), &items).unwrap();
+        let report = migrate_files(&app, &items).unwrap();
         assert!(report.already_completed);
         assert!(report.completed);
+        assert_eq!(report.active_side("settings"), ActiveSide::New);
+        assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::New);
         assert!(!app.settings_jsonc().exists());
         assert_eq!(fs::read(app.migration_state_json()).unwrap(), future_bytes);
+    }
+
+    #[test]
+    fn rejects_duplicate_item_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
+        let err = migrate_files(
+            &app,
+            &[
+                MigrateItem::new("dup", [dir.path().join("a")], app.root().join("a")),
+                MigrateItem::new("dup", [dir.path().join("b")], app.root().join("b")),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[cfg(unix)]
     #[test]
     fn broken_source_root_symlink_fails_instead_of_completing() {
-        // Review test #4.
         let dir = tempfile::tempdir().unwrap();
         let unmounted = dir.path().join("unmounted-disk");
         let legacy_link = dir.path().join("legacy");
@@ -914,18 +1091,16 @@ mod tests {
         let app = AppPaths::from_root(dir.path().join("new").join("kakiume")).unwrap();
         let report = migrate_files(
             &app,
-            "0.1.0",
-            Some(&legacy_link),
             &[MigrateItem::new(
                 "settings",
-                legacy_link.join("settings.jsonc"),
+                [legacy_link.join("settings.jsonc")],
                 app.settings_jsonc(),
             )],
         )
         .unwrap();
         assert!(!report.completed);
-        assert_eq!(report.active_side(), ActiveSide::Legacy);
-        assert!(!is_completed(&app));
+        assert_eq!(report.active_side("settings"), ActiveSide::Legacy);
+        assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::Legacy);
         assert!(matches!(report.items[0].outcome, ItemOutcome::Failed { .. }));
     }
 
@@ -944,42 +1119,16 @@ mod tests {
         let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
         let report = migrate_files(
             &app,
-            "0.1.0",
-            Some(&legacy),
-            &[MigrateItem::new("settings", legacy.join("settings.jsonc"), app.settings_jsonc())],
+            &[MigrateItem::new(
+                "settings",
+                [legacy.join("settings.jsonc")],
+                app.settings_jsonc(),
+            )],
         )
         .unwrap();
         assert!(!report.completed);
-        assert!(!is_completed(&app));
+        assert_eq!(report.active_side("settings"), ActiveSide::Legacy);
         assert!(matches!(report.items[0].outcome, ItemOutcome::Failed { .. }));
-    }
-
-    #[test]
-    fn duplicate_destination_does_not_fall_back_to_older_source_on_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy = dir.path().join("legacy");
-        let app = AppPaths::from_root(dir.path().join("new").join("widfull")).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-
-        let newer_bad = legacy.join("widfull-config.json");
-        let older_good = legacy.join("fullwid-config.json");
-        fs::create_dir_all(&newer_bad).unwrap();
-        fs::write(&older_good, b"older").unwrap();
-
-        let report = migrate_files(
-            &app,
-            "0.1.0",
-            Some(&legacy),
-            &[
-                MigrateItem::new("widfull-config", &newer_bad, app.settings_jsonc()),
-                MigrateItem::new("fullwid-config", &older_good, app.settings_jsonc()),
-            ],
-        )
-        .unwrap();
-        assert!(!report.completed);
-        assert!(matches!(report.items[0].outcome, ItemOutcome::Failed { .. }));
-        assert!(matches!(report.items[1].outcome, ItemOutcome::Failed { .. }));
-        assert!(!app.settings_jsonc().exists());
     }
 
     #[test]
@@ -995,9 +1144,7 @@ mod tests {
 
         let report = migrate_files(
             &app,
-            "0.1.0",
-            Some(&legacy),
-            &[MigrateItem::new("settings", &src, app.settings_jsonc())],
+            &[MigrateItem::new("settings", [&src], app.settings_jsonc())],
         )
         .unwrap();
         assert!(report.completed);
@@ -1006,55 +1153,93 @@ mod tests {
     }
 
     #[test]
-    fn crash_at_every_step_never_loses_source_data_and_recovers_cleanly() {
-        // First measure total hook calls on a clean run (including rollback path with a failing item).
-        let setup = |root: &Path| {
-            let legacy = root.join("legacy");
-            let app = AppPaths::from_root(root.join("new").join("app")).unwrap();
-            fs::create_dir_all(&legacy).unwrap();
-            let a = legacy.join("a.json");
-            let b = legacy.join("b.json");
-            fs::write(&a, b"data-a").unwrap();
-            fs::write(&b, b"data-b").unwrap();
-            let items = vec![
-                MigrateItem::new("a", &a, app.root().join("a.json")),
-                MigrateItem::new("b", &b, app.root().join("b.json")),
-            ];
-            (legacy, app, items)
-        };
+    fn crash_at_every_step_preserves_all_data_and_uses_latest_source() {
+        for include_failing in [false, true] {
+            let setup = |root: &Path| {
+                let legacy = root.join("legacy");
+                let app = AppPaths::from_root(root.join("new").join("app")).unwrap();
+                fs::create_dir_all(&legacy).unwrap();
+                fs::create_dir_all(app.root()).unwrap();
 
-        let probe = tempfile::tempdir().unwrap();
-        let (legacy, app, items) = setup(probe.path());
-        let mut total_steps = 0usize;
-        migrate_files_inner(&app, "1.0.0", Some(&legacy), &items, &mut |_| {
-            total_steps += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert!(total_steps >= 6);
+                let a = legacy.join("a.json");
+                let b = legacy.join("b.json");
+                fs::write(&a, b"a-v1").unwrap();
+                fs::write(&b, b"b-v1").unwrap();
+                // Pre-existing differing user file at b.json exercises the backup step.
+                fs::write(app.root().join("b.json"), b"b-preexisting").unwrap();
 
-        for fail_at in 0..total_steps {
-            let dir = tempfile::tempdir().unwrap();
-            let (legacy, app, items) = setup(dir.path());
-            let mut step = 0usize;
-            let res = migrate_files_inner(&app, "1.0.0", Some(&legacy), &items, &mut |_| {
-                let current = step;
-                step += 1;
-                if current == fail_at {
-                    return Err(io::Error::other(format!("{HOOK_ABORT_PREFIX}{fail_at}")));
+                let mut items = vec![
+                    MigrateItem::new("a", [&a], app.root().join("a.json")),
+                    MigrateItem::new("b", [&b], app.root().join("b.json")),
+                ];
+                let bad = legacy.join("bad.json");
+                if include_failing {
+                    fs::create_dir_all(&bad).unwrap();
+                    items.push(MigrateItem::new("bad", [&bad], app.root().join("bad.json")));
+                }
+                (legacy, app, items, bad)
+            };
+
+            let probe = tempfile::tempdir().unwrap();
+            let (_legacy, app, items, _bad) = setup(probe.path());
+            let mut total_steps = 0usize;
+            let mut seen_backup = false;
+            migrate_files_inner(&app, &items, &mut |step| {
+                total_steps += 1;
+                if matches!(step, Step::AfterBackupExisting(_)) {
+                    seen_backup = true;
                 }
                 Ok(())
-            });
-            assert!(res.is_err(), "step {fail_at} should have failed");
-            // Source files are always intact.
-            assert_eq!(fs::read(legacy.join("a.json")).unwrap(), b"data-a");
-            assert_eq!(fs::read(legacy.join("b.json")).unwrap(), b"data-b");
+            })
+            .unwrap();
+            assert!(seen_backup, "probe must exercise backup step");
+            assert!(total_steps >= 10);
 
-            // Re-running without failure always finishes with complete, intact data.
-            let recovered = migrate_files(&app, "1.0.0", Some(&legacy), &items).unwrap();
-            assert!(recovered.completed, "recovery failed after crash at step {fail_at}");
-            assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"data-a");
-            assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"data-b");
+            for fail_at in 0..total_steps {
+                let dir = tempfile::tempdir().unwrap();
+                let (legacy, app, items, bad) = setup(dir.path());
+                let mut step = 0usize;
+                let res = migrate_files_inner(&app, &items, &mut |_| {
+                    let current = step;
+                    step += 1;
+                    if current == fail_at {
+                        return Err(io::Error::other(format!("{HOOK_ABORT_PREFIX}{fail_at}")));
+                    }
+                    Ok(())
+                });
+                assert!(res.is_err(), "step {fail_at} (failing={include_failing}) should abort");
+
+                // Modify both sources before re-running, and fix the failing item if present.
+                fs::write(legacy.join("a.json"), b"a-v2").unwrap();
+                fs::write(legacy.join("b.json"), b"b-v2").unwrap();
+                if include_failing {
+                    fs::remove_dir(&bad).unwrap();
+                    fs::write(&bad, b"bad-v2").unwrap();
+                }
+
+                let recovered = migrate_files(&app, &items).unwrap();
+                assert!(
+                    recovered.completed,
+                    "recovery failed after crash at step {fail_at} (failing={include_failing})"
+                );
+                assert_eq!(recovered.active_side("a"), ActiveSide::New);
+                assert_eq!(recovered.active_side("b"), ActiveSide::New);
+                assert_eq!(fs::read(app.root().join("a.json")).unwrap(), b"a-v2");
+                assert_eq!(fs::read(app.root().join("b.json")).unwrap(), b"b-v2");
+                assert_eq!(fs::read(legacy.join("a.json")).unwrap(), b"a-v2");
+                assert_eq!(fs::read(legacy.join("b.json")).unwrap(), b"b-v2");
+                if include_failing {
+                    assert_eq!(recovered.active_side("bad"), ActiveSide::New);
+                    assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"bad-v2");
+                }
+
+                // The pre-existing user file at b.json must never be lost.
+                let b_backups = collect_backup_contents(app.root(), "b.json");
+                assert!(
+                    b_backups.iter().any(|c| c == b"b-preexisting"),
+                    "lost b-preexisting after crash at step {fail_at} (failing={include_failing}); backups={b_backups:?}"
+                );
+            }
         }
     }
 
@@ -1087,38 +1272,54 @@ mod tests {
         fs::write(&src_dangling, b"old-dangling").unwrap();
 
         let items = vec![
-            MigrateItem::new("settings", &link_src, app.settings_jsonc()),
-            MigrateItem::new("existing", &src_existing, &link_dst),
-            MigrateItem::new("dangling", &src_dangling, &dangling_dst),
+            MigrateItem::new("settings", [&link_src], app.settings_jsonc()),
+            MigrateItem::new("existing", [&src_existing], &link_dst),
+            MigrateItem::new("dangling", [&src_dangling], &dangling_dst),
         ];
 
-        let report = migrate_files(&app, "0.1.0", Some(&legacy), &items).unwrap();
+        let report = migrate_files(&app, &items).unwrap();
         assert!(report.completed);
-        assert_eq!(report.items[0].outcome, ItemOutcome::Copied);
+        assert_eq!(
+            report.items[0].outcome,
+            ItemOutcome::Copied { backed_up_to: None }
+        );
         assert!(report.items[0].from_symlink);
-        assert!(!fs::symlink_metadata(app.settings_jsonc()).unwrap().file_type().is_symlink());
-        assert_eq!(fs::read(app.settings_jsonc()).unwrap(), b"{\"from\":\"dotfiles\"}");
-        assert!(fs::symlink_metadata(&link_src).unwrap().file_type().is_symlink());
+        assert!(!fs::symlink_metadata(app.settings_jsonc())
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read(app.settings_jsonc()).unwrap(),
+            b"{\"from\":\"dotfiles\"}"
+        );
+        assert!(fs::symlink_metadata(&link_src)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read(&dot_src).unwrap(), b"{\"from\":\"dotfiles\"}");
 
-        assert_eq!(report.items[1].outcome, ItemOutcome::SkippedExisting);
+        assert_eq!(report.items[1].outcome, ItemOutcome::KeptLink);
         assert_eq!(fs::read(&dot_dst).unwrap(), b"{\"from\":\"new-dotfiles\"}");
-        assert_eq!(report.items[2].outcome, ItemOutcome::SkippedExisting);
-        assert!(fs::symlink_metadata(&dangling_dst).unwrap().file_type().is_symlink());
+        assert_eq!(report.items[2].outcome, ItemOutcome::KeptLink);
+        assert!(fs::symlink_metadata(&dangling_dst)
+            .unwrap()
+            .file_type()
+            .is_symlink());
 
         let app2 = AppPaths::from_root(dir.path().join("new").join("app2")).unwrap();
         let broken_src = legacy.join("broken.json");
         std::os::unix::fs::symlink(dotfiles.join("does-not-exist"), &broken_src).unwrap();
         let broken_report = migrate_files(
             &app2,
-            "0.1.0",
-            Some(&legacy),
-            &[MigrateItem::new("broken", &broken_src, app2.settings_jsonc())],
+            &[MigrateItem::new("broken", [&broken_src], app2.settings_jsonc())],
         )
         .unwrap();
         assert!(!broken_report.completed);
-        assert!(!is_completed(&app2));
-        assert!(matches!(broken_report.items[0].outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(broken_report.active_side("broken"), ActiveSide::Legacy);
+        assert!(matches!(
+            broken_report.items[0].outcome,
+            ItemOutcome::Failed { .. }
+        ));
     }
 
     #[cfg(unix)]
@@ -1143,15 +1344,16 @@ mod tests {
 
         let report = migrate_files(
             &app,
-            "0.1.0",
-            Some(&legacy),
-            &[MigrateItem::secret("secret", &src, app.secrets_dir().join("secret.json"))],
+            &[MigrateItem::secret(
+                "secret",
+                [&src],
+                app.secrets_dir().join("secret.json"),
+            )],
         )
         .unwrap();
         fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(!report.completed);
-        assert!(!is_completed(&app));
-        assert!(matches!(report.items[0].outcome, ItemOutcome::Failed { .. }));
+        assert_eq!(report.active_side("secret"), ActiveSide::Legacy);
         assert!(!app.secrets_dir().join("secret.json").exists());
     }
 
@@ -1169,15 +1371,16 @@ mod tests {
         for _ in 0..2 {
             let b = Arc::clone(&barrier);
             let app_clone = app.clone();
-            let legacy_clone = legacy.clone();
             let src_clone = src.clone();
             handles.push(thread::spawn(move || {
                 b.wait();
                 migrate_files(
                     &app_clone,
-                    "0.1.0",
-                    Some(&legacy_clone),
-                    &[MigrateItem::new("settings", src_clone, app_clone.settings_jsonc())],
+                    &[MigrateItem::new(
+                        "settings",
+                        [src_clone],
+                        app_clone.settings_jsonc(),
+                    )],
                 )
                 .unwrap()
             }));
@@ -1190,7 +1393,10 @@ mod tests {
             .filter(|x| *x)
             .count();
         assert_eq!(ran_count, 1, "exactly one migrator should execute the copy");
-        assert_eq!(fs::read(app.settings_jsonc()).unwrap(), b"{\"concurrent\":true}");
+        assert_eq!(
+            fs::read(app.settings_jsonc()).unwrap(),
+            b"{\"concurrent\":true}"
+        );
     }
 
     #[test]
@@ -1201,7 +1407,10 @@ mod tests {
         impl Write for FullWriter {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 if self.remaining == 0 {
-                    return Err(io::Error::new(io::ErrorKind::StorageFull, "no space left on device"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "no space left on device",
+                    ));
                 }
                 let take = buf.len().min(self.remaining);
                 self.remaining -= take;
@@ -1219,12 +1428,10 @@ mod tests {
     }
 
     #[test]
-    fn rfc3339_format_looks_valid() {
-        let ts = now_rfc3339_utc();
-        assert_eq!(ts.len(), 20, "unexpected timestamp: {ts}");
+    fn compact_utc_format_looks_valid() {
+        let ts = now_compact_utc();
+        assert_eq!(ts.len(), 16, "unexpected timestamp: {ts}");
         assert!(ts.ends_with('Z'));
-        assert_eq!(&ts[4..5], "-");
-        assert_eq!(&ts[7..8], "-");
-        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[8..9], "T");
     }
 }

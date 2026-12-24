@@ -125,8 +125,10 @@ impl ConfigWatcher {
     ///
     /// - `initial_bytes`: pass already-loaded bytes if available. When `None`, the watcher starts
     ///   first and then reads `target` so edits occurring right before startup are not missed.
-    /// - `on_change` runs when the file contents change externally (also called before
+    /// - `on_change` runs when the file contents change externally (also called after
     ///   [`Self::update_jsonc_field`] writes if an external change arrived inside the debounce window).
+    ///   Do not call [`Self::update_jsonc_field`] from inside `on_change` (it holds the watcher lock
+    ///   and will deadlock).
     /// - `on_error` runs when reading the file fails.
     pub fn start<F, E>(
         target: impl Into<PathBuf>,
@@ -165,10 +167,21 @@ impl ConfigWatcher {
         let (tx, rx) = mpsc::channel::<Signal>();
         let notify_tx = tx.clone();
         let match_entries = entries.clone();
+        let match_dirs = watch_dirs.clone();
         let mut raw_watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
             match res {
                 Ok(event) => {
                     if event.need_rescan() {
+                        let _ = notify_tx.send(Signal::Rescan);
+                        return;
+                    }
+                    if matches!(
+                        event.kind,
+                        EventKind::Remove(_)
+                            | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            | EventKind::Create(_)
+                    ) && event.paths.iter().any(|p| match_dirs.iter().any(|d| d == p))
+                    {
                         let _ = notify_tx.send(Signal::Rescan);
                         return;
                     }
@@ -237,42 +250,81 @@ impl ConfigWatcher {
 
     /// Updates a single top-level JSONC field through this watcher.
     ///
-    /// If the file on disk changed externally before this write (even within the debounce window),
-    /// `on_change` is called with those bytes first so the UI never misses the user's edit.
-    /// Writes atomically (preserving symlinks) and skips writing when the value is unchanged.
+    /// - If the file does not exist yet (`NotFound`), it is created with `field`.
+    /// - If the file is 0 bytes or whitespace-only, returns [`JsoncError::Syntax`] without writing.
+    /// - Re-reads immediately before rename to minimize races with external editors.
+    /// - If the file on disk changed externally before this write (even within the debounce window),
+    ///   `on_change` is called with the **written** bytes (containing both the user's edit and
+    ///   `field`) so the UI never reverts the newly written field.
+    /// - Writes atomically (preserving symlinks) and skips writing when the value is unchanged.
+    /// - **Deadlock warning:** do not call `update_jsonc_field` from inside the watcher's
+    ///   `on_change` callback.
     pub fn update_jsonc_field(&self, field: &str, value: &Value) -> Result<String, JsoncError> {
         let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = std::fs::read(&self.target)?;
-        let external_changed = {
-            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.as_deref() != Some(current.as_slice()) {
-                *guard = Some(current.clone());
-                true
-            } else {
-                false
+        let mut external_changed = false;
+        for _ in 0..3 {
+            let current = match std::fs::read(&self.target) {
+                Ok(b) => Some(b),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let saw_external = {
+                let guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                current.is_some() && guard.as_deref() != current.as_deref()
+            };
+            external_changed |= saw_external;
+
+            let text = match current.as_deref() {
+                Some(b) => std::str::from_utf8(b).map_err(|_| JsoncError::InvalidUtf8)?,
+                None => "{}\n",
+            };
+            let updated = app_paths::jsonc::set_field(text, field, value)?;
+            if current.is_some() && updated == text {
+                if external_changed {
+                    let bytes = current.expect("checked Some");
+                    {
+                        let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(bytes.clone());
+                    }
+                    let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
+                    cb(&bytes);
+                }
+                return Ok(updated);
             }
-        };
-        if external_changed {
-            let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
-            cb(&current);
-        }
 
-        let text = std::str::from_utf8(&current).map_err(|_| JsoncError::InvalidUtf8)?;
-        let updated = app_paths::jsonc::set_field(text, field, value)?;
-        if updated == text {
-            return Ok(updated);
+            let prev_last = {
+                let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *guard, Some(updated.as_bytes().to_vec()))
+            };
+            match app_paths::fs::atomic_write_if_unchanged(
+                &self.target,
+                current.as_deref(),
+                updated.as_bytes(),
+            ) {
+                Ok(app_paths::fs::WriteIfUnchanged::Written) => {
+                    if external_changed {
+                        let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
+                        cb(updated.as_bytes());
+                    }
+                    return Ok(updated);
+                }
+                Ok(app_paths::fs::WriteIfUnchanged::Changed) => {
+                    let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = prev_last;
+                    continue;
+                }
+                Err(err) => {
+                    let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = prev_last;
+                    return Err(err.into());
+                }
+            }
         }
-
-        {
-            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(updated.as_bytes().to_vec());
-        }
-        if let Err(err) = app_paths::fs::atomic_write(&self.target, updated.as_bytes()) {
-            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(current);
-            return Err(err.into());
-        }
-        Ok(updated)
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "file kept changing concurrently while updating",
+        )
+        .into())
     }
 }
 
@@ -300,33 +352,54 @@ fn run_debounce_loop<E>(
 ) where
     E: Fn(String),
 {
+    let mut pending_rewatch = false;
     loop {
-        let mut need_rescan = match rx.recv() {
-            Ok(Signal::Changed) => false,
-            Ok(Signal::Rescan) => true,
-            Ok(Signal::Stop) | Err(mpsc::RecvError) => return,
-        };
-        // Coalesce bursts of events within `debounce`.
-        loop {
-            match rx.recv_timeout(debounce) {
-                Ok(Signal::Changed) => continue,
-                Ok(Signal::Rescan) => {
-                    need_rescan = true;
-                    continue;
-                }
+        let (mut need_rescan, from_retry) = if pending_rewatch {
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Signal::Changed) => (false, false),
+                Ok(Signal::Rescan) => (true, false),
                 Ok(Signal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => (true, true),
+            }
+        } else {
+            match rx.recv() {
+                Ok(Signal::Changed) => (false, false),
+                Ok(Signal::Rescan) => (true, false),
+                Ok(Signal::Stop) | Err(mpsc::RecvError) => return,
+            }
+        };
+        if !from_retry {
+            // Coalesce bursts of events within `debounce`.
+            loop {
+                match rx.recv_timeout(debounce) {
+                    Ok(Signal::Changed) => continue,
+                    Ok(Signal::Rescan) => {
+                        need_rescan = true;
+                        continue;
+                    }
+                    Ok(Signal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
             }
         }
         if need_rescan {
+            let mut all_ok = true;
             let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(w) = guard.as_mut() {
                 for dir in watch_dirs {
                     if dir.is_dir() {
                         let _ = w.unwatch(dir);
-                        let _ = w.watch(dir, RecursiveMode::NonRecursive);
+                        if w.watch(dir, RecursiveMode::NonRecursive).is_err() {
+                            all_ok = false;
+                        }
+                    } else {
+                        all_ok = false;
                     }
                 }
+            }
+            pending_rewatch = !all_ok;
+            if from_retry && pending_rewatch {
+                continue;
             }
         }
         match std::fs::read(target) {
@@ -481,10 +554,62 @@ mod tests {
         assert_eq!(parsed["a"], json!(99));
         assert_eq!(parsed["b"], json!(2));
 
-        // The user's edit must have been emitted before our write hid it.
+        // The user's edit must be emitted with the written content (both a:99 and b:2).
         let seen = changed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let seen_parsed = app_paths::jsonc::parse_value(&seen).unwrap();
         assert_eq!(seen_parsed["a"], json!(99));
+        assert_eq!(seen_parsed["b"], json!(2));
+
+        // 0-byte file mid-save must return an error without overwriting.
+        std::fs::write(&target, b"").unwrap();
+        assert!(matches!(
+            watcher.update_jsonc_field("b", &json!(3)),
+            Err(JsoncError::Syntax(_))
+        ));
+        assert_eq!(std::fs::read(&target).unwrap(), b"");
+
+        // Missing file is created.
+        std::fs::remove_file(&target).unwrap();
+        let created = watcher.update_jsonc_field("fresh", &json!(true)).unwrap();
+        assert_eq!(
+            app_paths::jsonc::parse_value(created.as_bytes()).unwrap()["fresh"],
+            json!(true)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recreates_watch_after_watched_directory_is_removed_and_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("cfg");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = sub.join("settings.jsonc");
+        std::fs::write(&target, br#"{"v": 1}"#).unwrap();
+
+        let (changed_tx, changed_rx) = channel::<Vec<u8>>();
+        let _watcher = ConfigWatcher::start(
+            &target,
+            Duration::from_millis(80),
+            None,
+            move |bytes| {
+                let _ = changed_tx.send(bytes.to_vec());
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        std::fs::remove_dir_all(&sub).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        std::fs::create_dir_all(&sub).unwrap();
+        app_paths::fs::atomic_write(&target, br#"{"v": 2}"#).unwrap();
+
+        let got = changed_rx.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(got, br#"{"v": 2}"#);
+
+        // A subsequent edit must be delivered via the re-registered watch (not just the retry read).
+        app_paths::fs::atomic_write(&target, br#"{"v": 3}"#).unwrap();
+        let got2 = changed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got2, br#"{"v": 3}"#);
     }
 
     #[cfg(unix)]

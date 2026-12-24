@@ -92,14 +92,18 @@ pub fn ensure_secret_dir(path: &Path) -> io::Result<()> {
 }
 
 fn create_dir_all_mode(path: &Path, _mode: u32) -> io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    if fs::symlink_metadata(path).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("parent path is not a directory: {}", path.display()),
-        ));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() || (meta.file_type().is_symlink() && path.is_dir()) => {
+            return Ok(());
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("parent path is not a directory: {}", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -185,10 +189,67 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Result of [`atomic_write_if_unchanged`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteIfUnchanged {
+    /// Target matched `expected_old` right before rename and was replaced with the new bytes.
+    Written,
+    /// Target changed on disk before rename; temp file was discarded and target was left untouched.
+    Changed,
+}
+
+/// Atomically writes `bytes` to `path` only if its contents still match `expected_old` immediately
+/// before renaming the synced temp file into place (`None` expects the file not to exist yet).
+///
+/// Follows symlinks like [`atomic_write`].
+pub fn atomic_write_if_unchanged(
+    path: &Path,
+    expected_old: Option<&[u8]>,
+    bytes: &[u8],
+) -> io::Result<WriteIfUnchanged> {
+    let target = resolve_symlink_target(path)?;
+    let parent = parent_dir(&target)?;
+    ensure_dir(parent)?;
+    #[cfg(unix)]
+    let existing_mode = fs::symlink_metadata(&target)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o777
+        });
+
+    let mut temp = create_temp_file(parent, TEMP_PREFIX, 0o600)?;
+    temp.write_all(bytes)?;
+    #[cfg(unix)]
+    if let Some(mode) = existing_mode {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    temp.as_file().sync_all()?;
+
+    // Re-read immediately before rename to shrink the race window with external editors.
+    let matches = match fs::read(&target) {
+        Ok(latest) => expected_old == Some(latest.as_slice()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => expected_old.is_none(),
+        Err(e) => return Err(e),
+    };
+    if !matches {
+        return Ok(WriteIfUnchanged::Changed);
+    }
+
+    persist_with_retry(temp, &target)?;
+    sync_parent_dir(parent)?;
+    Ok(WriteIfUnchanged::Written)
+}
+
 /// Atomically writes a secret file so it is owner-only (`0600`) from the moment of creation on Unix.
 ///
 /// Ensures the parent directory is a real directory with `0700` on Unix (via [`ensure_secret_dir`]),
 /// cleans up stale temp files older than 1 hour, and refuses to write when `path` is a symlink.
+/// Apps should also call [`cleanup_stale_temps`] on `secrets/` at startup so leftover temp files
+/// from a crash are removed even if no secret is written again (e.g. after logout).
 /// On Windows, the file inherits the user folder's ACL.
 pub fn atomic_write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = parent_dir(path)?;
@@ -564,6 +625,38 @@ mod tests {
         assert_eq!(cleanup_stale_temps(dir.path(), Duration::ZERO).unwrap(), 1);
         assert!(!stale.exists());
         assert_eq!(fs::read(&user_file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_detects_concurrent_edit_and_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.jsonc");
+
+        // File does not exist yet: expect None succeeds, then expecting None fails.
+        assert_eq!(
+            atomic_write_if_unchanged(&target, None, b"v1").unwrap(),
+            WriteIfUnchanged::Written
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+        assert_eq!(
+            atomic_write_if_unchanged(&target, None, b"v2").unwrap(),
+            WriteIfUnchanged::Changed
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+
+        // Mismatched expected bytes leaves disk untouched.
+        assert_eq!(
+            atomic_write_if_unchanged(&target, Some(b"stale"), b"v2").unwrap(),
+            WriteIfUnchanged::Changed
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+
+        // Matching expected bytes writes through.
+        assert_eq!(
+            atomic_write_if_unchanged(&target, Some(b"v1"), b"v2").unwrap(),
+            WriteIfUnchanged::Written
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"v2");
     }
 
     #[test]
