@@ -279,22 +279,24 @@ impl ConfigWatcher {
                 None => "{}\n",
             };
             let updated = app_paths::jsonc::set_field(text, field, value)?;
-            if current.is_some() && updated == text {
-                if external_changed {
-                    let bytes = current.expect("checked Some");
-                    {
-                        let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-                        *guard = Some(bytes.clone());
+            if updated == text {
+                if let Some(bytes) = current {
+                    if external_changed {
+                        {
+                            let mut guard =
+                                self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                            *guard = Some(bytes.clone());
+                        }
+                        let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
+                        cb(&bytes);
                     }
-                    let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
-                    cb(&bytes);
+                    return Ok(updated);
                 }
-                return Ok(updated);
             }
 
             let prev_last = {
                 let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::replace(&mut *guard, Some(updated.as_bytes().to_vec()))
+                guard.replace(updated.as_bytes().to_vec())
             };
             match app_paths::fs::atomic_write_if_unchanged(
                 &self.target,
