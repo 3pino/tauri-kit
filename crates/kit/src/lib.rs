@@ -191,12 +191,7 @@ pub mod window_state {
         Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
     }
 
-    /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
-    ///
-    /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
-    /// `with_filename`. Note: `tauri-plugin-window-state` writes non-atomically and may still
-    /// create an empty `app_config_dir()`.
-    pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
+    fn prepare_state_path(path: &std::path::Path) -> String {
         assert!(
             path.is_absolute(),
             "window-state path must be absolute: {}",
@@ -205,10 +200,18 @@ pub mod window_state {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let _ = app_paths::fs::ensure_dir(parent);
         }
-        let filename = path
-            .to_str()
+        path.to_str()
             .expect("window-state path must be valid UTF-8")
-            .to_owned();
+            .to_owned()
+    }
+
+    /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
+    ///
+    /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
+    /// `with_filename`. Note: `tauri-plugin-window-state` writes non-atomically and may still
+    /// create an empty `app_config_dir()`.
+    pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
+        let filename = prepare_state_path(&path);
         Builder::new()
             .with_state_flags(FLAGS)
             .with_filter(tracked)
@@ -237,7 +240,8 @@ pub mod window_state {
         fn plugin_at_creates_parent_dir_for_absolute_path() {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("local").join("window-state.json");
-            let _plugin: TauriPlugin<tauri::Wry> = plugin_at(target.clone());
+            let prepared = prepare_state_path(&target);
+            assert_eq!(prepared, target.to_str().unwrap());
             assert!(target.parent().unwrap().is_dir());
         }
     }
