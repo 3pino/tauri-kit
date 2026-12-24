@@ -42,8 +42,6 @@ pub enum PathError {
     InvalidAppId(String),
     /// [`WorksHome::resolve`] was called on Android instead of [`WorksHome::from_android_files_dir`].
     AndroidRootRequired,
-    /// An underlying filesystem error.
-    Io(std::io::Error),
 }
 
 impl fmt::Display for PathError {
@@ -64,25 +62,11 @@ impl fmt::Display for PathError {
             Self::AndroidRootRequired => {
                 write!(f, "on Android, pass filesDir to WorksHome::from_android_files_dir")
             }
-            Self::Io(err) => write!(f, "{err}"),
         }
     }
 }
 
-impl std::error::Error for PathError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<std::io::Error> for PathError {
-    fn from(err: std::io::Error) -> Self {
-        Self::Io(err)
-    }
-}
+impl std::error::Error for PathError {}
 
 /// Validates a 3pino Works app id (`works/apps.json`): 1..=32 ASCII lowercase letters, digits, or `-`.
 pub fn is_valid_app_id(id: &str) -> bool {

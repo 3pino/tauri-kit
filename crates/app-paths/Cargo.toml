@@ -3,6 +3,7 @@ name = "app-paths"
 version = "0.1.0"
 description = "Unified data folder paths, private writes, safe migration and comment-preserving JSONC helpers for 3pino Works (no Tauri dependency)"
 edition = "2021"
+rust-version = "1.98"
 publish = false
 
 [dependencies]

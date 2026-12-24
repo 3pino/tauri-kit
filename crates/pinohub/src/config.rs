@@ -26,7 +26,7 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 /// Candidate config folders in priority order (override only, or `[new, legacy]`).
-pub fn candidate_config_dirs() -> Vec<PathBuf> {
+pub(crate) fn candidate_config_dirs() -> Vec<PathBuf> {
     let override_val = std::env::var_os("PINOHUB_CONFIG_DIR");
     let unified = app_paths::WorksHome::resolve()
         .ok()

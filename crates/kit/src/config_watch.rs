@@ -1,19 +1,26 @@
 //! Desktop config file watcher with parent-directory watching, debouncing, and self-write skip.
 //!
-//! Watching the parent directory with `RecursiveMode::NonRecursive` ensures editors that save via
-//! temp-file + rename (replacing the inode) keep delivering events.
-//!
-//! On syntax or read errors, the previous valid value is preserved and `on_error` is called.
+//! - Watches the parent directory with `RecursiveMode::NonRecursive` so editors saving via
+//!   temp-file + rename keep delivering events.
+//! - If the target is a symlink, watches both the symlink's parent and the resolved target's parent.
+//! - On `notify` errors or rescan flags, re-registers watches and re-reads the file.
+//! - Call [`ConfigWatcher::update_jsonc_field`] for app writes so concurrent external edits that
+//!   arrived within the debounce window are delivered before the write completes.
+//! - On syntax or read errors, the previous valid value is preserved and `on_error` is called.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use app_paths::jsonc::JsoncError;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
 /// Default debounce window for coalescing rapid saves (within the planned 150–300 ms range).
@@ -24,6 +31,10 @@ pub const EVENT_CONFIG_CHANGED: &str = "works-config-changed";
 
 /// Tauri event emitted when reading or parsing fails in [`watch_jsonc_file`].
 pub const EVENT_CONFIG_ERROR: &str = "works-config-error";
+
+/// Monotonic process-wide revision so recreating a watcher never resets revisions below what
+/// the webview has already seen.
+static NEXT_CONFIG_REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// Payload emitted with [`EVENT_CONFIG_CHANGED`].
 #[derive(Debug, Clone, Serialize)]
@@ -45,7 +56,7 @@ pub struct ConfigErrorEvent {
 /// Errors returned when starting a [`ConfigWatcher`].
 #[derive(Debug)]
 pub enum WatchError {
-    /// Target path has no parent directory or file name.
+    /// Target path has no parent directory or file name, or hits a symlink loop.
     InvalidPath(PathBuf),
     /// Underlying `notify` watcher error.
     Notify(notify::Error),
@@ -77,15 +88,34 @@ impl From<notify::Error> for WatchError {
 
 enum Signal {
     Changed,
+    Rescan,
     Stop,
 }
 
-/// Watches a single config file by watching its parent directory.
+type ChangeCallback = Arc<Mutex<dyn Fn(&[u8]) + Send + 'static>>;
+
+fn watch_entry(path: &Path) -> Result<(PathBuf, OsString), WatchError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| WatchError::InvalidPath(path.to_path_buf()))?
+        .to_path_buf();
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| WatchError::InvalidPath(path.to_path_buf()))?
+        .to_os_string();
+    Ok((parent, file_name))
+}
+
+/// Watches a single config file by watching its parent directory (and symlink target parent if linked).
 ///
 /// Dropping this handle stops the watcher and joins its debounce thread.
 pub struct ConfigWatcher {
+    target: PathBuf,
     last_bytes: Arc<Mutex<Option<Vec<u8>>>>,
-    watcher: Option<RecommendedWatcher>,
+    write_lock: Mutex<()>,
+    on_change: ChangeCallback,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     stop_tx: mpsc::Sender<Signal>,
     worker: Option<JoinHandle<()>>,
 }
@@ -93,9 +123,10 @@ pub struct ConfigWatcher {
 impl ConfigWatcher {
     /// Starts watching `target` with `debounce`.
     ///
-    /// - `initial_bytes` seeds self-write / duplicate-event deduplication (pass the bytes already
-    ///   loaded at startup, or `None` if the file did not exist yet).
-    /// - `on_change` runs on the watcher thread when the file contents change externally.
+    /// - `initial_bytes`: pass already-loaded bytes if available. When `None`, the watcher starts
+    ///   first and then reads `target` so edits occurring right before startup are not missed.
+    /// - `on_change` runs when the file contents change externally (also called before
+    ///   [`Self::update_jsonc_field`] writes if an external change arrived inside the debounce window).
     /// - `on_error` runs when reading the file fails.
     pub fn start<F, E>(
         target: impl Into<PathBuf>,
@@ -109,41 +140,88 @@ impl ConfigWatcher {
         E: Fn(String) + Send + 'static,
     {
         let target = target.into();
-        let parent = target
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| WatchError::InvalidPath(target.clone()))?
-            .to_path_buf();
-        let file_name = target
-            .file_name()
-            .ok_or_else(|| WatchError::InvalidPath(target.clone()))?
-            .to_os_string();
+        let primary = watch_entry(&target)?;
+        let mut entries = vec![primary];
+
+        let resolved = app_paths::fs::resolve_symlink_target(&target)
+            .map_err(|_| WatchError::InvalidPath(target.clone()))?;
+        if resolved != target {
+            let resolved_entry = watch_entry(&resolved)?;
+            if !entries.contains(&resolved_entry) {
+                entries.push(resolved_entry);
+            }
+        }
+
+        let mut watch_dirs = Vec::<PathBuf>::new();
+        for (dir, _) in &entries {
+            if !dir.exists() {
+                let _ = app_paths::fs::ensure_dir(dir);
+            }
+            if !watch_dirs.contains(dir) {
+                watch_dirs.push(dir.clone());
+            }
+        }
 
         let (tx, rx) = mpsc::channel::<Signal>();
         let notify_tx = tx.clone();
-        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if !matches!(event.kind, EventKind::Access(_))
-                    && event
-                        .paths
-                        .iter()
-                        .any(|p| p.file_name() == Some(file_name.as_os_str()))
-                {
-                    let _ = notify_tx.send(Signal::Changed);
+        let match_entries = entries.clone();
+        let mut raw_watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            match res {
+                Ok(event) => {
+                    if event.need_rescan() {
+                        let _ = notify_tx.send(Signal::Rescan);
+                        return;
+                    }
+                    if !matches!(event.kind, EventKind::Access(_))
+                        && event.paths.iter().any(|p| {
+                            let name = p.file_name();
+                            let parent = p.parent();
+                            match_entries
+                                .iter()
+                                .any(|(d, f)| name == Some(f.as_os_str()) && parent == Some(d.as_path()))
+                        })
+                    {
+                        let _ = notify_tx.send(Signal::Changed);
+                    }
+                }
+                Err(_) => {
+                    let _ = notify_tx.send(Signal::Rescan);
                 }
             }
         })?;
-        watcher.watch(&parent, RecursiveMode::NonRecursive)?;
+        for dir in &watch_dirs {
+            raw_watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        }
 
-        let last_bytes = Arc::new(Mutex::new(initial_bytes));
+        // Seed initial state *after* watches are active so edits between read and watch start are caught.
+        let seed = initial_bytes.or_else(|| std::fs::read(&target).ok());
+        let last_bytes = Arc::new(Mutex::new(seed));
+        let on_change: ChangeCallback = Arc::new(Mutex::new(on_change));
+        let watcher = Arc::new(Mutex::new(Some(raw_watcher)));
+
+        let worker_target = target.clone();
         let worker_bytes = Arc::clone(&last_bytes);
+        let worker_on_change = Arc::clone(&on_change);
+        let worker_watcher = Arc::clone(&watcher);
         let worker = thread::spawn(move || {
-            run_debounce_loop(&target, debounce, &rx, &worker_bytes, &on_change, &on_error);
+            run_debounce_loop(
+                &worker_target,
+                &watch_dirs,
+                debounce,
+                &rx,
+                &worker_bytes,
+                &worker_watcher,
+                &worker_on_change,
+                &on_error,
+            );
         });
 
         Ok(Self {
+            target,
             last_bytes,
-            watcher: Some(watcher),
+            write_lock: Mutex::new(()),
+            on_change,
+            watcher,
             stop_tx: tx,
             worker: Some(worker),
         })
@@ -156,65 +234,129 @@ impl ConfigWatcher {
         let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(bytes.into());
     }
+
+    /// Updates a single top-level JSONC field through this watcher.
+    ///
+    /// If the file on disk changed externally before this write (even within the debounce window),
+    /// `on_change` is called with those bytes first so the UI never misses the user's edit.
+    /// Writes atomically (preserving symlinks) and skips writing when the value is unchanged.
+    pub fn update_jsonc_field(&self, field: &str, value: &Value) -> Result<String, JsoncError> {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current = std::fs::read(&self.target)?;
+        let external_changed = {
+            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_deref() != Some(current.as_slice()) {
+                *guard = Some(current.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if external_changed {
+            let cb = self.on_change.lock().unwrap_or_else(|e| e.into_inner());
+            cb(&current);
+        }
+
+        let text = std::str::from_utf8(&current).map_err(|_| JsoncError::InvalidUtf8)?;
+        let updated = app_paths::jsonc::set_field(text, field, value)?;
+        if updated == text {
+            return Ok(updated);
+        }
+
+        {
+            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(updated.as_bytes().to_vec());
+        }
+        if let Err(err) = app_paths::fs::atomic_write(&self.target, updated.as_bytes()) {
+            let mut guard = self.last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(current);
+            return Err(err.into());
+        }
+        Ok(updated)
+    }
 }
 
 impl Drop for ConfigWatcher {
     fn drop(&mut self) {
         let _ = self.stop_tx.send(Signal::Stop);
-        drop(self.watcher.take());
+        let taken = self.watcher.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(taken);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
 }
 
-fn run_debounce_loop<F, E>(
+#[allow(clippy::too_many_arguments)]
+fn run_debounce_loop<E>(
     target: &Path,
+    watch_dirs: &[PathBuf],
     debounce: Duration,
     rx: &mpsc::Receiver<Signal>,
     last_bytes: &Mutex<Option<Vec<u8>>>,
-    on_change: &F,
+    watcher: &Mutex<Option<RecommendedWatcher>>,
+    on_change: &ChangeCallback,
     on_error: &E,
 ) where
-    F: Fn(&[u8]),
     E: Fn(String),
 {
     loop {
-        match rx.recv() {
-            Ok(Signal::Changed) => {
-                // Coalesce bursts of events within `debounce`.
-                loop {
-                    match rx.recv_timeout(debounce) {
-                        Ok(Signal::Changed) => continue,
-                        Ok(Signal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    }
+        let mut need_rescan = match rx.recv() {
+            Ok(Signal::Changed) => false,
+            Ok(Signal::Rescan) => true,
+            Ok(Signal::Stop) | Err(mpsc::RecvError) => return,
+        };
+        // Coalesce bursts of events within `debounce`.
+        loop {
+            match rx.recv_timeout(debounce) {
+                Ok(Signal::Changed) => continue,
+                Ok(Signal::Rescan) => {
+                    need_rescan = true;
+                    continue;
                 }
-                match std::fs::read(target) {
-                    Ok(bytes) => {
-                        let mut guard = last_bytes.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.as_deref() == Some(bytes.as_slice()) {
-                            continue;
-                        }
-                        *guard = Some(bytes.clone());
-                        drop(guard);
-                        on_change(&bytes);
-                    }
-                    Err(err) => {
-                        on_error(err.to_string());
+                Ok(Signal::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        if need_rescan {
+            let mut guard = watcher.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = guard.as_mut() {
+                for dir in watch_dirs {
+                    if dir.is_dir() {
+                        let _ = w.unwatch(dir);
+                        let _ = w.watch(dir, RecursiveMode::NonRecursive);
                     }
                 }
             }
-            Ok(Signal::Stop) | Err(mpsc::RecvError) => return,
+        }
+        match std::fs::read(target) {
+            Ok(bytes) => {
+                let changed = {
+                    let mut guard = last_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.as_deref() == Some(bytes.as_slice()) {
+                        false
+                    } else {
+                        *guard = Some(bytes.clone());
+                        true
+                    }
+                };
+                if changed {
+                    let cb = on_change.lock().unwrap_or_else(|e| e.into_inner());
+                    cb(&bytes);
+                }
+            }
+            Err(err) => {
+                on_error(err.to_string());
+            }
         }
     }
 }
 
 /// Watches a JSONC file and emits [`EVENT_CONFIG_CHANGED`] or [`EVENT_CONFIG_ERROR`] to Tauri.
 ///
-/// Invalid edits emit [`EVENT_CONFIG_ERROR`] without replacing `last_valid` (or changing any state
-/// in the webview). Duplicate events matching the initial content or [`ConfigWatcher::record_self_write`]
-/// are ignored.
+/// Starts watching before reading the initial file contents so startup edits are not missed.
+/// Invalid edits emit [`EVENT_CONFIG_ERROR`] without replacing the webview's previous valid value.
+/// Revisions increase monotonically across the process even if the watcher is recreated.
 pub fn watch_jsonc_file<R, T>(
     app: AppHandle<R>,
     path: PathBuf,
@@ -224,7 +366,6 @@ where
     R: Runtime,
     T: DeserializeOwned + Serialize + Clone + Send + 'static,
 {
-    let initial_bytes = std::fs::read(&path).ok();
     let path_str = path.display().to_string();
     let change_app = app.clone();
     let change_path = path_str.clone();
@@ -232,15 +373,14 @@ where
     let parse_err_path = path_str.clone();
     let error_app = app;
     let error_path = path_str;
-    let revision = std::sync::atomic::AtomicU64::new(0);
 
     ConfigWatcher::start(
         path,
         debounce,
-        initial_bytes,
+        None,
         move |bytes| match app_paths::jsonc::parse::<T>(bytes) {
             Ok(value) => {
-                let next_rev = revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let next_rev = NEXT_CONFIG_REVISION.fetch_add(1, Ordering::Relaxed);
                 let _ = change_app.emit(
                     EVENT_CONFIG_CHANGED,
                     ConfigChangedEvent {
@@ -275,6 +415,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::mpsc::channel;
 
     #[test]
@@ -288,7 +429,7 @@ mod tests {
         let watcher = ConfigWatcher::start(
             &target,
             Duration::from_millis(80),
-            Some(br#"{"count": 1}"#.to_vec()),
+            None,
             move |bytes| {
                 let _ = changed_tx.send(bytes.to_vec());
             },
@@ -312,6 +453,70 @@ mod tests {
         std::fs::remove_file(&target).unwrap();
         let err = err_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn update_jsonc_field_notifies_pending_external_edit_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.jsonc");
+        std::fs::write(&target, "{\n  \"a\": 1,\n  \"b\": 1\n}\n").unwrap();
+
+        let (changed_tx, changed_rx) = channel::<Vec<u8>>();
+        let watcher = ConfigWatcher::start(
+            &target,
+            Duration::from_secs(5),
+            None,
+            move |bytes| {
+                let _ = changed_tx.send(bytes.to_vec());
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        // User edits `a` externally; watcher debounce has NOT elapsed yet.
+        app_paths::fs::atomic_write(&target, "{\n  \"a\": 99,\n  \"b\": 1\n}\n").unwrap();
+        // App immediately updates `b` through the watcher.
+        let updated = watcher.update_jsonc_field("b", &json!(2)).unwrap();
+        let parsed = app_paths::jsonc::parse_value(updated.as_bytes()).unwrap();
+        assert_eq!(parsed["a"], json!(99));
+        assert_eq!(parsed["b"], json!(2));
+
+        // The user's edit must have been emitted before our write hid it.
+        let seen = changed_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let seen_parsed = app_paths::jsonc::parse_value(&seen).unwrap();
+        assert_eq!(seen_parsed["a"], json!(99));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watches_symlink_target_parent_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        let app_dir = dir.path().join("app");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let real = dotfiles.join("settings.jsonc");
+        std::fs::write(&real, br#"{"v": 1}"#).unwrap();
+        let link = app_dir.join("settings.jsonc");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let (changed_tx, changed_rx) = channel::<Vec<u8>>();
+        let _watcher = ConfigWatcher::start(
+            &link,
+            Duration::from_millis(80),
+            None,
+            move |bytes| {
+                let _ = changed_tx.send(bytes.to_vec());
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        // Editing the dotfiles target file directly must deliver an event.
+        app_paths::fs::atomic_write(&real, br#"{"v": 2}"#).unwrap();
+        let got = changed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got, br#"{"v": 2}"#);
     }
 
     #[test]

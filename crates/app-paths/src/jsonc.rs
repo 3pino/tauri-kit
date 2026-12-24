@@ -4,9 +4,13 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+
+/// Serializes concurrent `update_file` calls within the same process.
+static UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Errors returned by JSONC parsing and update helpers.
 #[derive(Debug)]
@@ -51,7 +55,7 @@ impl From<std::io::Error> for JsoncError {
 /// every line break (`\n`, `\r`) and every other byte at its original offset.
 ///
 /// Returns [`JsoncError::Syntax`] if a `/*` block comment is unterminated.
-pub fn blank_jsonc(text: &str) -> Result<String, JsoncError> {
+pub(crate) fn blank_jsonc(text: &str) -> Result<String, JsoncError> {
     let mut out = blank_comments(text)?.into_bytes();
     let mut at = 0usize;
     let mut last_comma: Option<usize> = None;
@@ -140,6 +144,8 @@ pub fn parse_value(bytes: &[u8]) -> Result<Value, JsoncError> {
 }
 
 /// Parses JSONC bytes into a typed value `T`.
+///
+/// Note: `serde` error messages may include field values on type mismatch; do not use on secret files.
 pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, JsoncError> {
     let value = parse_value(bytes)?;
     serde_json::from_value(value).map_err(|e| JsoncError::Syntax(e.to_string()))
@@ -148,20 +154,49 @@ pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, JsoncError> {
 /// Sets a single top-level field of a JSONC object while preserving comments, layout, BOM, and
 /// line endings of all other entries.
 ///
+/// - Empty or comment-only input is treated as `{}` (existing comments are preserved).
+/// - If the field already holds an equal JSON value, the input is returned unchanged byte-for-byte
+///   (preserving nested comments and key order).
+/// - When an object or array value changes, comments inside that replaced value are removed and
+///   nested keys may be reordered.
+///
 /// The returned text is re-parsed before returning so a partial update can never emit invalid JSONC.
 pub fn set_field(text: &str, field: &str, value: &Value) -> Result<String, JsoncError> {
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text),
     };
-    let parsed = parse_value(body.as_bytes())?;
-    if !parsed.is_object() {
-        return Err(JsoncError::NotAnObject);
-    }
-
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
     // Keep trailing commas in the scan view so appending does not emit a duplicate comma.
     let blank = blank_comments(body)?;
+
+    if blank.trim().is_empty() {
+        let key = serde_json::to_string(field).map_err(|e| JsoncError::Syntax(e.to_string()))?;
+        let raw_value = format_value(value, "  ", eol)?;
+        let mut out = String::from(body);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        out.push('{');
+        out.push_str(eol);
+        out.push_str("  ");
+        out.push_str(&key);
+        out.push_str(": ");
+        out.push_str(&raw_value);
+        out.push_str(eol);
+        out.push('}');
+        out.push_str(eol);
+        let result = format!("{bom}{out}");
+        let _ = parse_value(result.as_bytes())?;
+        return Ok(result);
+    }
+
+    let parsed = parse_value(body.as_bytes())?;
+    let obj = parsed.as_object().ok_or(JsoncError::NotAnObject)?;
+    if obj.get(field) == Some(value) {
+        return Ok(text.to_owned());
+    }
+
     let scan = scan_top_level(&blank, field)?;
     let indent = scan.indent.as_deref().unwrap_or("  ");
     let raw_value = format_value(value, indent, eol)?;
@@ -195,13 +230,32 @@ pub fn set_field(text: &str, field: &str, value: &Value) -> Result<String, Jsonc
 }
 
 /// Reads `path`, updates a single top-level field preserving comments, atomically writes the file
-/// back, and returns the updated text (so callers can record it with a file watcher).
+/// back if changed, and returns the updated text (so callers can record it with a file watcher).
+///
+/// Serialized in-process and re-checked immediately before writing to minimize races with
+/// external editors. Apps using `tauri_kit::config_watch::ConfigWatcher` should write through
+/// `ConfigWatcher::update_jsonc_field` instead so concurrent external edits are never swallowed.
 pub fn update_file(path: &Path, field: &str, value: &Value) -> Result<String, JsoncError> {
-    let bytes = std::fs::read(path)?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| JsoncError::InvalidUtf8)?;
-    let updated = set_field(text, field, value)?;
-    crate::fs::atomic_write(path, updated.as_bytes())?;
-    Ok(updated)
+    let _guard = UPDATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for attempt in 0..3 {
+        let bytes = std::fs::read(path)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| JsoncError::InvalidUtf8)?;
+        let updated = set_field(text, field, value)?;
+        if updated == text {
+            return Ok(updated);
+        }
+        // Re-read immediately before replacing to shrink the race window with external editors.
+        if attempt < 2 {
+            if let Ok(latest) = std::fs::read(path) {
+                if latest != bytes {
+                    continue;
+                }
+            }
+        }
+        crate::fs::atomic_write(path, updated.as_bytes())?;
+        return Ok(updated);
+    }
+    unreachable!("loop returns on final attempt")
 }
 
 struct TopLevelScan {
@@ -467,5 +521,57 @@ mod tests {
         let out = set_field(crlf, "b", &json!(2)).unwrap();
         assert!(out.contains("\r\n"));
         assert!(matches!(set_field("[1, 2]", "a", &json!(1)), Err(JsoncError::NotAnObject)));
+    }
+
+    #[test]
+    fn unchanged_value_preserves_exact_bytes_including_nested_comments() {
+        let raw = "\u{feff}{\n  \"nested\": {\n    // keep inner comment\n    \"z\": 2,\n    \"a\": 1, // trailing\n  },\n}\n";
+        let updated = set_field(raw, "nested", &json!({ "a": 1, "z": 2 })).unwrap();
+        assert_eq!(updated, raw);
+    }
+
+    #[test]
+    fn treats_empty_and_comment_only_files_as_empty_object() {
+        let from_empty = set_field("", "theme", &json!("dark")).unwrap();
+        assert_eq!(parse_value(from_empty.as_bytes()).unwrap()["theme"], json!("dark"));
+
+        let commented = "// header comment\n/* block */\n";
+        let from_commented = set_field(commented, "theme", &json!("light")).unwrap();
+        assert!(from_commented.contains("// header comment"));
+        assert!(from_commented.contains("/* block */"));
+        assert_eq!(parse_value(from_commented.as_bytes()).unwrap()["theme"], json!("light"));
+
+        let bom_comment = "\u{feff}// no newline";
+        let from_bom = set_field(bom_comment, "k", &json!(true)).unwrap();
+        assert!(from_bom.starts_with('\u{feff}'));
+        assert!(from_bom.contains("// no newline"));
+        assert_eq!(parse_value(from_bom.as_bytes()).unwrap()["k"], json!(true));
+    }
+
+    #[test]
+    fn concurrent_update_file_keeps_both_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.jsonc");
+        std::fs::write(&path, "{}\n").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let p1 = path.clone();
+        let b1 = std::sync::Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            update_file(&p1, "first", &json!(1)).unwrap();
+        });
+        let p2 = path.clone();
+        let b2 = std::sync::Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            update_file(&p2, "second", &json!(2)).unwrap();
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let parsed = parse_value(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed["first"], json!(1));
+        assert_eq!(parsed["second"], json!(2));
     }
 }

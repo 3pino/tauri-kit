@@ -97,9 +97,12 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// No-op on Android. See [`window_state`]
     fn with_window_state(self) -> Self;
 
-    /// Desktop: like [`with_window_state`](Self::with_window_state), but persists the state atomically
-    /// at an explicit path (e.g. `app_paths.window_state_json()`) instead of `app_config_dir()/.window-state.json`.
-    /// Creates missing parent directories on save and never creates `app_config_dir()`. No-op on Android.
+    /// Desktop: like [`with_window_state`](Self::with_window_state), but saves to an explicit
+    /// absolute path (e.g. `app_paths.window_state_json()`) instead of
+    /// `app_config_dir()/.window-state.json`. Ensures `path.parent()` exists first.
+    ///
+    /// Note: `tauri-plugin-window-state` writes non-atomically and may still create an empty
+    /// `app_config_dir()`. No-op on Android.
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
 }
 
@@ -164,15 +167,9 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
 /// The window state that comes back at the next start (desktop only).
 #[cfg(desktop)]
 pub mod window_state {
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::path::PathBuf;
 
-    use serde::{Deserialize, Serialize};
-    use tauri::{
-        plugin::{Builder as PluginBuilder, TauriPlugin},
-        Manager, Monitor, PhysicalPosition, PhysicalSize, RunEvent, Runtime, Window, WindowEvent,
-    };
+    use tauri::{plugin::TauriPlugin, Runtime};
     use tauri_plugin_window_state::{Builder, StateFlags};
 
     /// The label of the window whose state is kept.
@@ -194,220 +191,29 @@ pub mod window_state {
         Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
     }
 
-    /// JSON shape compatible with `tauri-plugin-window-state` so migrated files load unchanged.
-    #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    struct SavedWindowState {
-        width: u32,
-        height: u32,
-        x: i32,
-        y: i32,
-        prev_x: i32,
-        prev_y: i32,
-        maximized: bool,
-        #[serde(default = "default_true")]
-        visible: bool,
-        #[serde(default = "default_true")]
-        decorated: bool,
-        #[serde(default)]
-        fullscreen: bool,
-    }
-
-    fn default_true() -> bool {
-        true
-    }
-
-    struct StateCache(Arc<Mutex<HashMap<String, SavedWindowState>>>);
-    struct Restoring(Mutex<()>);
-
-    /// Window-state plugin storing atomically at an explicit path (e.g. `<app>/local/window-state.json`).
+    /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
     ///
-    /// Unlike `tauri-plugin-window-state::Builder::with_filename` (which creates `app_config_dir()`
-    /// rather than `path.parent()` and writes non-atomically), this wrapper creates `path.parent()`
-    /// and writes through `app_paths::fs::atomic_write`.
+    /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
+    /// `with_filename`. Note: `tauri-plugin-window-state` writes non-atomically and may still
+    /// create an empty `app_config_dir()`.
     pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
-        let save_path = path.clone();
-        PluginBuilder::<R>::new("works-window-state")
-            .setup(move |app, _api| {
-                let cache = load_states(&path);
-                app.manage(StateCache(Arc::new(Mutex::new(cache))));
-                app.manage(Restoring(Mutex::new(())));
-                Ok(())
-            })
-            .on_window_ready(move |window| {
-                let label = window.label().to_owned();
-                if !tracked(&label) {
-                    return;
-                }
-                restore_main(&window, &label);
-                let cache = Arc::clone(&window.state::<StateCache>().0);
-                let win = window.clone();
-                window.on_window_event(move |event| match event {
-                    WindowEvent::CloseRequested { .. } => {
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(state) = guard.get_mut(&label) {
-                            update_main(&win, state);
-                        }
-                    }
-                    WindowEvent::Moved(pos)
-                        if win.state::<Restoring>().0.try_lock().is_ok()
-                            && !win.is_minimized().unwrap_or_default() =>
-                    {
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(state) = guard.get_mut(&label) {
-                            state.prev_x = state.x;
-                            state.prev_y = state.y;
-                            state.x = pos.x;
-                            state.y = pos.y;
-                        }
-                    }
-                    WindowEvent::Resized(size)
-                        if win.state::<Restoring>().0.try_lock().is_ok() =>
-                    {
-                        let is_maximized = if cfg!(target_os = "macos")
-                            && (!win.is_decorated().unwrap_or_default()
-                                || !win.is_resizable().unwrap_or_default())
-                        {
-                            false
-                        } else {
-                            win.is_maximized().unwrap_or_default()
-                        };
-                        if !win.is_minimized().unwrap_or_default() && !is_maximized {
-                            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(state) = guard.get_mut(&label) {
-                                #[cfg(target_os = "macos")]
-                                let size = restorable_size(&win).unwrap_or(*size);
-                                #[cfg(not(target_os = "macos"))]
-                                let size = *size;
-                                if size.width > 0 && size.height > 0 {
-                                    state.width = size.width;
-                                    state.height = size.height;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                });
-            })
-            .on_event(move |app, event| {
-                if let RunEvent::Exit = event {
-                    let cache = app.state::<StateCache>();
-                    let mut guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                        let entry = guard.entry(MAIN_WINDOW.to_owned()).or_default();
-                        update_main(&window.as_ref().window(), entry);
-                    }
-                    let _ = save_states(&save_path, &guard);
-                }
-            })
+        assert!(
+            path.is_absolute(),
+            "window-state path must be absolute: {}",
+            path.display()
+        );
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = app_paths::fs::ensure_dir(parent);
+        }
+        let filename = path
+            .to_str()
+            .expect("window-state path must be valid UTF-8")
+            .to_owned();
+        Builder::new()
+            .with_state_flags(FLAGS)
+            .with_filter(tracked)
+            .with_filename(filename)
             .build()
-    }
-
-    fn load_states(path: &Path) -> HashMap<String, SavedWindowState> {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_states(path: &Path, states: &HashMap<String, SavedWindowState>) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(states)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        app_paths::fs::atomic_write(path, &bytes)
-    }
-
-    fn restore_main<R: Runtime>(window: &Window<R>, label: &str) {
-        let restoring = window.state::<Restoring>();
-        let _guard = restoring.0.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = window.state::<StateCache>();
-        let mut states = cache.0.lock().unwrap_or_else(|e| e.into_inner());
-
-        if let Some(state) = states.get(label).filter(|s| s != &&SavedWindowState::default()) {
-            let pos = if state.maximized {
-                PhysicalPosition::new(state.prev_x, state.prev_y)
-            } else {
-                PhysicalPosition::new(state.x, state.y)
-            };
-            let size = PhysicalSize::new(state.width, state.height);
-            if let Ok(monitors) = window.available_monitors() {
-                if monitors.iter().any(|m| monitor_intersects(m, pos, size)) {
-                    let _ = window.set_position(pos);
-                }
-            }
-            if state.width > 0 && state.height > 0 {
-                let _ = window.set_size(size);
-            }
-            if state.maximized {
-                let _ = window.maximize();
-            }
-        } else {
-            let mut state = SavedWindowState::default();
-            if let Ok(size) = restorable_size(window) {
-                state.width = size.width;
-                state.height = size.height;
-            }
-            if let Ok(pos) = window.outer_position() {
-                state.x = pos.x;
-                state.y = pos.y;
-            }
-            if let Ok(max) = window.is_maximized() {
-                state.maximized = max;
-            }
-            states.insert(label.to_owned(), state);
-        }
-    }
-
-    fn update_main<R: Runtime>(window: &Window<R>, state: &mut SavedWindowState) {
-        let is_maximized = window.is_maximized().unwrap_or_default();
-        let is_minimized = window.is_minimized().unwrap_or_default();
-        state.maximized = is_maximized;
-        if !is_maximized && !is_minimized {
-            if let Ok(size) = restorable_size(window) {
-                if size.width > 0 && size.height > 0 {
-                    state.width = size.width;
-                    state.height = size.height;
-                }
-            }
-            if let Ok(pos) = window.outer_position() {
-                state.x = pos.x;
-                state.y = pos.y;
-            }
-        }
-    }
-
-    fn restorable_size<R: Runtime>(window: &Window<R>) -> tauri::Result<PhysicalSize<u32>> {
-        #[cfg(target_os = "macos")]
-        {
-            let outer = window.outer_size()?;
-            let title_bar = window.inner_position()?.y - window.outer_position()?.y;
-            Ok(PhysicalSize::new(
-                outer.width,
-                outer.height.saturating_sub(title_bar.max(0) as u32),
-            ))
-        }
-        #[cfg(not(target_os = "macos"))]
-        window.inner_size()
-    }
-
-    fn monitor_intersects(
-        monitor: &Monitor,
-        position: PhysicalPosition<i32>,
-        size: PhysicalSize<u32>,
-    ) -> bool {
-        let PhysicalPosition { x, y } = *monitor.position();
-        let PhysicalSize { width, height } = *monitor.size();
-        let right = x + width as i32;
-        let bottom = y + height as i32;
-        [
-            (position.x, position.y),
-            (position.x + size.width as i32, position.y),
-            (position.x, position.y + size.height as i32),
-            (
-                position.x + size.width as i32,
-                position.y + size.height as i32,
-            ),
-        ]
-        .into_iter()
-        .any(|(cx, cy)| cx >= x && cx < right && cy >= y && cy < bottom)
     }
 
     #[cfg(test)]
@@ -428,28 +234,11 @@ pub mod window_state {
         }
 
         #[test]
-        fn plugin_at_saves_atomically_and_loads_tauri_plugin_window_state_json() {
+        fn plugin_at_creates_parent_dir_for_absolute_path() {
             let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("local").join("window-state.json");
-            let mut map = HashMap::new();
-            map.insert(
-                MAIN_WINDOW.to_owned(),
-                SavedWindowState {
-                    width: 1200,
-                    height: 800,
-                    x: 40,
-                    y: 60,
-                    prev_x: 40,
-                    prev_y: 60,
-                    maximized: true,
-                    visible: true,
-                    decorated: true,
-                    fullscreen: false,
-                },
-            );
-            save_states(&path, &map).unwrap();
-            assert!(path.exists());
-            assert_eq!(load_states(&path), map);
+            let target = dir.path().join("local").join("window-state.json");
+            let _plugin: TauriPlugin<tauri::Wry> = plugin_at(target.clone());
+            assert!(target.parent().unwrap().is_dir());
         }
     }
 }

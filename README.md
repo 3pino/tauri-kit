@@ -46,8 +46,8 @@ tauri::Builder::default()
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
 - `with_window_state()`: デスクトップで、`main` ウィンドウが、前に終わったときの大きさ・位置・最大化で開く（Android は何もしない）。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
-- `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定したパスへ原子的に保存する（親フォルダも作成し、従来の設定フォルダは作らない）。アプリが明示的に呼ばない限り、既存の保存先は変わらない
-- `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダを監視して外部編集を検出し、自己書き込み（`record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）
+- `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。非原子的な書き込みで、空の従来の設定フォルダが作られる場合がある
+- `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 
 ## apk-updater の使い方
