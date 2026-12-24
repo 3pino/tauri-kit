@@ -1,6 +1,6 @@
 # 開発の手引き
 
-最終更新: v0.10.0
+最終更新: v0.10.1
 
 tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開発とリリースの手順です。使い方は [README.md](README.md) にあります。共通のルール・リリースの手順は [3pino/works](https://github.com/3pino/works) に従います。
 
@@ -16,9 +16,9 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 ```sh
 git config core.hooksPath .githooks                         # 一度だけ。commit の前に check-typos --staged（誤字・画面の言葉）を動かす
-npx --yes -p github:3pino/works#v0.23.1 check-docs
-npx --yes -p github:3pino/works#v0.23.1 check-typos
-npx --yes -p github:3pino/works#v0.23.1 check-pins
+npx --yes -p github:3pino/works#v0.24.0 check-docs
+npx --yes -p github:3pino/works#v0.24.0 check-typos
+npx --yes -p github:3pino/works#v0.24.0 check-pins
 node --test crates/tauri-plugin-dev/js/*.test.mjs
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
