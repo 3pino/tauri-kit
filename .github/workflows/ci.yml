@@ -19,9 +19,9 @@ jobs:
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
-      - run: npx --yes -p github:3pino/works#v0.24.0 check-docs
-      - run: npx --yes -p github:3pino/works#v0.24.0 check-typos
-      - run: npx --yes -p github:3pino/works#v0.24.0 check-pins
+      - run: npx --yes -p github:3pino/works#v0.25.0 check-docs
+      - run: npx --yes -p github:3pino/works#v0.25.0 check-typos
+      - run: npx --yes -p github:3pino/works#v0.25.0 check-pins
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -73,6 +73,6 @@ jobs:
           test -n "$manifest" && test -f "$manifest"
           echo "TAURI_ANDROID_DIR=$(dirname "$manifest")/mobile/android" >> "$GITHUB_ENV"
       - name: Fetch retry-transient.sh
-        run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.24.0/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
+        run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.25.0/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
       # Retries only on transient failures such as Maven's 429 (Too Many Requests)
       - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
