@@ -52,26 +52,47 @@ impl From<std::io::Error> for JsoncError {
 ///
 /// Returns [`JsoncError::Syntax`] if a `/*` block comment is unterminated.
 pub fn blank_jsonc(text: &str) -> Result<String, JsoncError> {
+    let mut out = blank_comments(text)?.into_bytes();
+    let mut at = 0usize;
+    let mut last_comma: Option<usize> = None;
+
+    while at < out.len() {
+        match out[at] {
+            b'"' => {
+                last_comma = None;
+                at = skip_string(&out, at);
+            }
+            b',' => {
+                last_comma = Some(at);
+                at += 1;
+            }
+            b'}' | b']' => {
+                if let Some(pos) = last_comma.take() {
+                    out[pos] = b' ';
+                }
+                at += 1;
+            }
+            b if b.is_ascii_whitespace() => at += 1,
+            _ => {
+                last_comma = None;
+                at += 1;
+            }
+        }
+    }
+
+    String::from_utf8(out).map_err(|_| JsoncError::InvalidUtf8)
+}
+
+/// Replaces `//` and `/* */` comments with ASCII spaces while keeping trailing commas and line breaks.
+fn blank_comments(text: &str) -> Result<String, JsoncError> {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
     let mut at = 0usize;
-    let mut last_comma: Option<usize> = None;
 
     while at < bytes.len() {
         match bytes[at] {
             b'"' => {
-                last_comma = None;
-                at += 1;
-                while at < bytes.len() {
-                    match bytes[at] {
-                        b'\\' => at = (at + 2).min(bytes.len()),
-                        b'"' => {
-                            at += 1;
-                            break;
-                        }
-                        _ => at += 1,
-                    }
-                }
+                at = skip_string(bytes, at);
             }
             b'/' if bytes.get(at + 1) == Some(&b'/') => {
                 while at < bytes.len() && bytes[at] != b'\n' {
@@ -102,21 +123,7 @@ pub fn blank_jsonc(text: &str) -> Result<String, JsoncError> {
                     }
                 }
             }
-            b',' => {
-                last_comma = Some(at);
-                at += 1;
-            }
-            b'}' | b']' => {
-                if let Some(pos) = last_comma.take() {
-                    out[pos] = b' ';
-                }
-                at += 1;
-            }
-            b if b.is_ascii_whitespace() => at += 1,
-            _ => {
-                last_comma = None;
-                at += 1;
-            }
+            _ => at += 1,
         }
     }
 
@@ -153,7 +160,8 @@ pub fn set_field(text: &str, field: &str, value: &Value) -> Result<String, Jsonc
     }
 
     let eol = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let blank = blank_jsonc(body)?;
+    // Keep trailing commas in the scan view so appending does not emit a duplicate comma.
+    let blank = blank_comments(body)?;
     let scan = scan_top_level(&blank, field)?;
     let indent = scan.indent.as_deref().unwrap_or("  ");
     let raw_value = format_value(value, indent, eol)?;

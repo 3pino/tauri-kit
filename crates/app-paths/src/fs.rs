@@ -383,30 +383,61 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_secret_file_inherits_user_folder_permissions() {
-        // Confirm a secret dir/file created under a user-owned folder keeps inherited ACEs
-        // and does not grant Everyone or BUILTIN\Users access.
+        // Confirm a secret dir/file created under a user-owned folder has the same restricted
+        // principals as the user folder (no Everyone, BUILTIN\Users, or Authenticated Users).
         let base = std::env::var_os("USERPROFILE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let dir = tempfile::Builder::new()
             .prefix("3pino-acl-test-")
-            .tempdir_in(base)
+            .tempdir_in(&base)
             .unwrap();
         let secret_dir = dir.path().join("secrets");
         let secret_file = secret_dir.join("token.json");
         atomic_write_secret(&secret_file, br#"{"token":"secret"}"#).unwrap();
 
-        let output = std::process::Command::new("icacls")
+        let base_out = std::process::Command::new("icacls")
+            .arg(&base)
+            .output()
+            .expect("icacls must run on Windows");
+        assert!(base_out.status.success(), "icacls base failed: {base_out:?}");
+        let base_acl = String::from_utf8_lossy(&base_out.stdout);
+
+        let file_out = std::process::Command::new("icacls")
             .arg(&secret_file)
             .output()
             .expect("icacls must run on Windows");
-        assert!(output.status.success(), "icacls failed: {output:?}");
-        let acl = String::from_utf8_lossy(&output.stdout);
-        // Inherited ACE marker "(I)" must be present, and broad groups must not be present.
-        assert!(acl.contains("(I)"), "expected inherited ACEs in icacls output:\n{acl}");
-        let lower = acl.to_ascii_lowercase();
-        assert!(!lower.contains("everyone:"), "unexpected Everyone ACE:\n{acl}");
-        assert!(!lower.contains("builtin\\users:"), "unexpected Users ACE:\n{acl}");
+        assert!(file_out.status.success(), "icacls file failed: {file_out:?}");
+        let file_acl = String::from_utf8_lossy(&file_out.stdout);
+
+        let principals = |path: &Path, text: &str| -> std::collections::BTreeSet<String> {
+            let prefix = path.display().to_string();
+            text.lines()
+                .filter_map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("Successfully processed") {
+                        return None;
+                    }
+                    let rest = trimmed.strip_prefix(&prefix).unwrap_or(trimmed).trim();
+                    let (principal, _) = rest.split_once(':')?;
+                    Some(principal.trim().to_ascii_lowercase())
+                })
+                .filter(|p| p != "creator owner")
+                .collect()
+        };
+
+        let base_principals = principals(&base, &base_acl);
+        let file_principals = principals(&secret_file, &file_acl);
+        assert_eq!(
+            file_principals, base_principals,
+            "secret file principals differ from user folder\nbase:\n{base_acl}\nfile:\n{file_acl}"
+        );
+        for broad in ["everyone", "builtin\\users", "nt authority\\authenticated users"] {
+            assert!(
+                !file_principals.contains(broad),
+                "unexpected broad principal {broad} in icacls output:\n{file_acl}"
+            );
+        }
     }
 
     #[test]
