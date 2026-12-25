@@ -236,13 +236,13 @@ pub fn record_crash_with_limits(
 ) -> Result<(), DiagError> {
     reject_secrets_path(logs_dir, Some(logs_dir))?;
     let path = logs_dir.join(CRASH_LOG_FILE);
-    reject_symlink(&path)?;
     if max_bytes == 0 || max_entries == 0 {
-        return Ok(());
+        return reject_symlink(&path);
     }
 
     let lock_path = logs_dir.join("crash.lock");
     let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
+    reject_symlink(&path)?;
 
     let mut entries = match read_crash_log_unlocked(logs_dir) {
         Ok(existing) => split_entries(&existing),
@@ -307,9 +307,9 @@ pub fn clear_crash_log(logs_dir: &Path) -> Result<(), DiagError> {
         return Ok(());
     }
     let path = logs_dir.join(CRASH_LOG_FILE);
-    reject_symlink(&path)?;
     let lock_path = logs_dir.join("crash.lock");
     let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
+    reject_symlink(&path)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(DiagError::SymlinkForbidden(path)),
         Ok(meta) if meta.is_file() => match fs::remove_file(&path) {
