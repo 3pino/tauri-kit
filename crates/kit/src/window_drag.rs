@@ -1,10 +1,11 @@
 //! Workaround for [tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470): on Windows, a window can
 //! no longer be dragged after a quick click or tap on its drag region.
 //!
-//! tao 0.38 (Tauri 2.13) sets a `dragging` flag when `start_dragging` (which `data-tauri-drag-region` calls)
-//! posts `WM_NCLBUTTONDOWN`, drops further requests while the flag is set, and clears it only on
-//! `WM_EXITSIZEMOVE`. When the button is already released as the message is handled, Windows starts no
-//! move/size loop, so `WM_EXITSIZEMOVE` never comes and every later drag is dropped.
+//! In tao 0.37.3 and later (0.38, which Tauri 2.13 uses, included), `start_dragging` (which
+//! `data-tauri-drag-region` calls) sets a `dragging` flag when it posts `WM_NCLBUTTONDOWN`, drops further
+//! requests while the flag is set, and clears it only on `WM_EXITSIZEMOVE`. When the button is already released
+//! as the message is handled, Windows starts no move/size loop, so `WM_EXITSIZEMOVE` never comes and every later
+//! drag is dropped.
 //!
 //! The move/size loop runs inside the window procedure of `WM_NCLBUTTONDOWN`. The subclass here sees that call
 //! return, and when no loop has ended meanwhile, it sends `WM_EXITSIZEMOVE` itself, which makes tao clear the
@@ -12,6 +13,7 @@
 //!
 //! Remove this module and `BuilderExt::with_window_drag_fix` once the apps use a tao with the fix
 //! ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472), not merged when this was written).
+//! Remove its tests too: `tests/window_drag.rs`, their dev-dependencies and `rustc-link-arg-tests` in `build.rs`.
 
 use std::cell::Cell;
 
@@ -103,7 +105,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use tao::{
+    use tauri_runtime_wry::tao::{
         event_loop::{EventLoop, EventLoopBuilder},
         platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows},
         window::{Window, WindowBuilder},

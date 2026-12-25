@@ -109,9 +109,10 @@ pub trait BuilderExt<R: Runtime>: Sized {
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
 
     /// Windows: a quick click or tap on a drag region (`data-tauri-drag-region`, `startDragging`) no longer
-    /// stops later drags of that window ([tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470)).
-    /// No-op elsewhere. For every app that draws its own title bar with Tauri 2.13, until a tao with the fix
-    /// ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472)) is used; see `window_drag.rs`.
+    /// stops later drags of that window ([tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470), in
+    /// tao 0.37.3 and later, 0.38 included). No-op elsewhere. For every Tauri 2 app that draws its own title bar,
+    /// until a tao with the fix ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472)) is used; see
+    /// `window_drag.rs`.
     fn with_window_drag_fix(self) -> Self;
 }
 
