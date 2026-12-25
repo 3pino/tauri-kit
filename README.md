@@ -6,7 +6,7 @@
 
 | クレート | 役目 |
 | --- | --- |
-| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元・アイコンの件数のバッジ（Linux） |
+| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元 |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
