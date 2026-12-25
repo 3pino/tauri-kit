@@ -64,7 +64,7 @@ let builder = builder.plugin(tauri_kit::launcher_badge::plugin(&["disnans.deskto
 tauri_kit::launcher_badge::set(&app, count);
 ```
 
-- 名前には、`.deb` が入れる `.desktop` を両方渡します。`<productName>.desktop`（アプリのメニューからピン留めしたアイコン）と、`<実行ファイル名>.desktop`（起動中のウィンドウと、そこからピン留めしたアイコン）です
+- 名前には、`.deb` が入れる `.desktop` のうち、Tauri が作る `<productName>.desktop`（アプリのメニューからピン留めしたアイコン）と、ウィンドウの app_id と同じ名前のもの（起動中のウィンドウと、そこからピン留めしたアイコン）を渡します。2 つが同じ名前なら 1 つです
 - KDE Plasma のタスクマネージャーや Ubuntu の Dock など、Unity の LauncherEntry を読むタスクバーとドックに出ます。それ以外では何も出ません。`libunity` と権限の追加は要りません
 - アプリが終了すると（異常終了でも）消えます。plasmashell を再起動したときは、自動で送り直します
 - 件数は保存しないので、起動のたびに `set` します。ウィンドウを閉じても、アプリが動いている間は残ります
