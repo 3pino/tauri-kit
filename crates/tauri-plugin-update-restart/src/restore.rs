@@ -176,6 +176,20 @@ impl Store {
         Some(geometry)
     }
 
+    /// A window that has not been made by now is no longer minimized. Its size and position stay.
+    pub fn stop_minimizing(&self) {
+        let mut pending = self.lock();
+        let mut changed = false;
+        for window in pending.contents.windows.values_mut() {
+            if let Some(geometry) = &mut window.geometry {
+                changed |= std::mem::take(&mut geometry.minimized);
+            }
+        }
+        if changed {
+            self.persist_taken(&mut pending);
+        }
+    }
+
     /// From now on, until [`reopen`](Self::reopen), what is taken is also brought back by the next start: a window
     /// that loads while the app closes may take it after the save hooks were asked.
     pub fn start_closing(&self) {
@@ -387,6 +401,31 @@ mod tests {
         assert_eq!(store.take_geometry("main"), None);
         assert_eq!(store.take_window("main"), saved(None, Some("draft")));
         assert_eq!(store.take_rust("tunnel"), Saved::default());
+    }
+
+    #[test]
+    fn a_window_that_is_not_made_in_time_is_no_longer_minimized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restart.json");
+        let minimized = Geometry {
+            minimized: true,
+            ..geometry(true)
+        };
+        Store::load(Some(path.clone()), NOW)
+            .write(
+                NOW,
+                Some(BTreeMap::from([("main".to_owned(), minimized)])),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+
+        let store = Store::load(Some(path.clone()), NOW);
+        store.stop_minimizing();
+        // Also for a later start within 10 minutes
+        let next = Store::load(Some(path), NOW);
+        assert_eq!(next.take_geometry("main"), Some(geometry(true)));
+        assert_eq!(store.take_geometry("main"), Some(geometry(true)));
     }
 
     #[test]

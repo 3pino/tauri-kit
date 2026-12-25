@@ -21,6 +21,8 @@ use crate::work::{Phase, Purpose, Refusal, Snapshot, Works};
 pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long `status` waits for the event loop to tell whether a window is shown
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long after the app is up a window that is not made yet is still to be minimized as it was
+const MINIMIZE_FOR: Duration = Duration::from_secs(10);
 /// How often a replaced executable is looked for
 #[cfg(target_os = "linux")]
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
@@ -205,6 +207,15 @@ impl<R: Runtime> Shared<R> {
         drop(lock(&self.desktop.server).take());
     }
 
+    /// Called once the app is up: the windows of its start are made in a moment, also those of other threads. One made
+    /// later is opened by the user or to show something, so it is not minimized.
+    pub(crate) fn stop_minimizing_later(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(MINIMIZE_FOR).await;
+            self.store.stop_minimizing();
+        });
+    }
+
     /// Whether a window is shown. True if the event loop does not answer in a moment: a frozen app keeps its window on
     /// screen.
     fn window_visible(&self) -> bool {
@@ -342,6 +353,17 @@ impl<R: Runtime> Shared<R> {
             }
             Ok(())
         })
+    }
+
+    /// Saves once more and restarts. Also when what must not be lost cannot be saved: after `prepare` the installer has
+    /// hidden the windows and taken away the tray and single instance, and what `prepare` saved stays in the file.
+    fn restart_after_abort(self: Arc<Self>) {
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = self.save(Purpose::Restart).await {
+                self.log.warn(&e.to_string());
+            }
+            self.quit(Purpose::Restart).await;
+        });
     }
 
     /// What [`close`](Self::close) came to.
@@ -491,6 +513,11 @@ impl<R: Runtime> App for Shared<R> {
         self.status_now()
     }
 
+    fn restart_asked(&self) {
+        #[cfg(target_os = "linux")]
+        lock(&self.desktop.self_restart).asked();
+    }
+
     fn leave(self: Arc<Self>, purpose: Purpose) {
         self.close(purpose);
     }
@@ -521,17 +548,16 @@ impl<R: Runtime> UpdateRestart<R> {
 
     /// Saves again and restarts, after [`prepare`](Self::prepare) when the installer did not start. Without asking
     /// about work: the installer has hidden the windows and taken away the tray and single instance, which a restart
-    /// brings back.
+    /// brings back. Restarts also when this save fails.
     pub fn abort(&self) {
         if self.0.works.abort() {
-            self.0.clone().leave(Purpose::Restart);
+            self.0.clone().restart_after_abort();
         }
     }
 
     /// Saves and restarts. Fails, and the app goes on running, when what must not be lost cannot be saved.
     pub async fn restart(&self, confirmed: Option<&str>) -> Result<RestartOutcome, SaveError> {
-        #[cfg(target_os = "linux")]
-        lock(&self.0.desktop.self_restart).asked();
+        self.0.restart_asked();
         match self.0.works.close(Purpose::Restart, confirmed) {
             Ok(()) => {
                 let task = self.0.clone().close(Purpose::Restart);

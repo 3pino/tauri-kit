@@ -1,9 +1,9 @@
 //! An app that starts again after an update (the mock runtime, without a display): its windows take the places they
-//! had, and a later start does not come back from the same quit. The manifest that the executable needs on Windows comes
-//! from `build.rs`.
+//! had, one that is not made soon is no longer minimized, and a later start does not come back from the same quit. The
+//! manifest that the executable needs on Windows comes from `build.rs`.
 #![cfg(any(windows, target_os = "linux"))]
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tauri::{Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
@@ -29,7 +29,11 @@ fn an_app_that_starts_again_gets_its_windows_back_once() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let saved = json!({
         "savedAtMs": u64::try_from(now.as_millis()).unwrap(),
-        "launch": [{ "label": "main", "visible": true }, { "label": "tool", "visible": false }],
+        "launch": [
+            { "label": "main", "visible": true },
+            { "label": "tool", "visible": false },
+            { "label": "later", "visible": true }
+        ],
         "windows": {
             "main": {
                 "geometry": {
@@ -41,6 +45,12 @@ fn an_app_that_starts_again_gets_its_windows_back_once() {
                 "geometry": {
                     "visible": false, "maximized": false, "minimized": false, "size": [800, 600],
                     "position": [10, 20]
+                }
+            },
+            "later": {
+                "geometry": {
+                    "visible": true, "maximized": false, "minimized": true, "size": [640, 480],
+                    "position": [30, 40]
                 }
             }
         }
@@ -64,7 +74,11 @@ fn an_app_that_starts_again_gets_its_windows_back_once() {
         label: label.to_owned(),
         visible,
     };
-    let restored = [window("main", true), window("tool", false)];
+    let restored = [
+        window("main", true),
+        window("tool", false),
+        window("later", true),
+    ];
     assert_eq!(app.update_restart().restored().unwrap(), restored);
     for label in ["main", "tool"] {
         WebviewWindowBuilder::new(&app, label, WebviewUrl::default())
@@ -76,18 +90,44 @@ fn an_app_that_starts_again_gets_its_windows_back_once() {
     assert!(left["windows"]["main"].get("geometry").is_none(), "{left}");
     assert!(left["windows"].get("tool").is_none(), "{left}");
     assert!(left.get("launch").is_some(), "{left}");
+    assert_eq!(
+        left["windows"]["later"]["geometry"]["minimized"], true,
+        "{left}"
+    );
 
-    // Runs until the last window is destroyed
+    // Runs until the last window is destroyed: once the window that was never made is no longer to be minimized
     let handle = app.handle().clone();
-    app.run(|app, event| {
+    let saved_at = file.clone();
+    let started = Instant::now();
+    app.run(move |app, event| {
         if let RunEvent::Ready = event {
-            for window in app.webview_windows().values() {
-                window.destroy().unwrap();
-            }
+            let (app, file) = (app.clone(), saved_at.clone());
+            std::thread::spawn(move || {
+                let minimized = || {
+                    let saved: Value =
+                        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+                    saved["windows"]["later"]["geometry"]["minimized"] == true
+                };
+                while minimized() && started.elapsed() < Duration::from_secs(60) {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                for window in app.webview_windows().values() {
+                    window.destroy().unwrap();
+                }
+            });
         }
     });
+    // Not at once: the windows of the start are still made after the app is up
+    assert!(started.elapsed() >= Duration::from_secs(9));
     let left = read();
     assert!(left.get("launch").is_none(), "{left}");
+    assert_eq!(
+        left["windows"]["later"]["geometry"],
+        json!({
+            "visible": true, "maximized": false, "minimized": false, "size": [640, 480], "position": [30, 40]
+        }),
+        "{left}"
+    );
     assert_eq!(left["windows"]["main"]["keep"], "draft", "{left}");
     // This start still is the restored one
     assert_eq!(handle.update_restart().restored().unwrap(), restored);

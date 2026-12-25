@@ -105,7 +105,11 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
                     event: WindowEvent::Destroyed,
                     ..
                 } => update.0.forget_window(label),
-                RunEvent::Ready => update.0.store.started(),
+                RunEvent::Ready => {
+                    update.0.store.started();
+                    #[cfg(any(windows, target_os = "linux"))]
+                    update.0.clone().stop_minimizing_later();
+                }
                 #[cfg(any(windows, target_os = "linux"))]
                 RunEvent::Exit => update.0.stop(),
                 _ => {}
