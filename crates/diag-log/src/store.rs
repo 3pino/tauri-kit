@@ -234,12 +234,17 @@ pub(crate) fn retry_while_replaced<T>(call: impl FnMut() -> io::Result<T>) -> io
     retry_up_to(REPLACED_RETRIES, call)
 }
 
-/// [`retry_while_replaced`] for reading a log, which keeps trying for [`REPLACED_READ_WAIT`]: on a busy device,
-/// closing or removing a file can take longer than the quick retries, and a reader that gives up shows no log.
+/// [`retry_while_replaced`] for reading a log, which gives up only when the quick retries are used up and
+/// [`REPLACED_READ_WAIT`] has passed: on a busy device, closing or removing a file can take longer than the quick
+/// retries, and one refused call can itself take longer than that wait. A reader that gives up shows no log.
 /// Writers keep the quick retries, because one may be on a thread that handles key presses.
 fn retry_reading<T>(call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let started = Instant::now();
-    retry_denied(call, || started.elapsed() < REPLACED_READ_WAIT)
+    let mut tries = 0;
+    retry_denied(call, || {
+        tries += 1;
+        tries <= REPLACED_RETRIES || started.elapsed() < REPLACED_READ_WAIT
+    })
 }
 
 fn retry_up_to<T>(retries: u32, call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
@@ -1177,6 +1182,20 @@ mod tests {
             } else {
                 Ok(())
             }
+        });
+        assert_eq!(result.is_ok(), cfg!(windows));
+    }
+
+    #[test]
+    fn a_reader_tries_again_after_one_call_longer_than_its_wait_on_windows() {
+        let mut calls = 0;
+        let result = retry_reading(|| {
+            calls += 1;
+            if calls > 1 {
+                return Ok(());
+            }
+            std::thread::sleep(REPLACED_READ_WAIT + Duration::from_millis(50));
+            Err(io::ErrorKind::PermissionDenied.into())
         });
         assert_eq!(result.is_ok(), cfg!(windows));
     }

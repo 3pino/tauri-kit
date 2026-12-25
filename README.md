@@ -280,7 +280,9 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 - 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
 - `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
-- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は、記録を先に書き、記号化が終わってから同じ記録に足します。panic の後も動き続けるスレッド（tokio の task など）は、記号化を待ちません。プロセスが終わる panic（`install_panic_hook` を呼んだスレッドか main スレッド、`panic = "abort"`、巻き戻せない panic）は、最大 3 秒待ちます。アプリを動かすスレッドから呼びます（プラグインは `setup` で呼びます）。終了の前に `wait_for_backtraces` を呼ぶと、書き込み中の分を待ちます。
+- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は、記録を先に書き、記号化が終わってから同じ記録に足します。panic の後も動き続けるスレッド（tokio の task など）は、記号化を待ちません。プロセスが終わる panic（`install_panic_hook` を呼んだスレッドか main スレッド、`panic = "abort"`、巻き戻せない panic）は、元の panic 処理の前に最大 3 秒、後に最大 2 秒待ちます。アプリを動かすスレッドから呼びます（プラグインは `setup` で呼びます）。終了の前に `wait_for_backtraces` を呼ぶと、書き込み中の分を待ちます。
+  - 記号化が遅いと、上の時間を超えて、記号化の終わりまで待つことがあります。記号化の間に起きた別の panic も同じです。
+  - backtrace を足す前にプロセスが終わると（直後の終了や abort など）、記録は `backtrace: (not resolved)` のままです。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
 
 ## tauri-plugin-diag の使い方

@@ -426,10 +426,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
 
     // the record is on disk before the previous hook runs, and the symbols are resolved only after it
     let before = own_entry(&at_previous.lock().unwrap());
-    assert!(
-        before.contains("backtrace: (unavailable or timed out)"),
-        "{before}"
-    );
+    assert!(before.contains("backtrace: (not resolved)"), "{before}");
 
     assert!(diag_log::wait_for_backtraces(Duration::from_secs(60)));
     let crash = read_crash_log(&logs).unwrap();
@@ -438,7 +435,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     assert!(entry.contains("boom password=[REDACTED]"), "{crash}");
     assert!(entry.contains("backtrace:"), "{crash}");
     assert!(
-        !entry.contains("(unavailable"),
+        !entry.contains("(unavailable") && !entry.contains("(not resolved)"),
         "expected captured backtrace, got:\n{crash}"
     );
     assert!(!crash.contains("hunter2"));

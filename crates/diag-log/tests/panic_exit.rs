@@ -69,5 +69,6 @@ fn check(mode: &str, entries: usize) {
     assert_eq!(log.matches("--- crash ").count(), entries, "{context}");
     // the line that starts the section: symbol names contain the word too
     assert_eq!(log.matches("\nbacktrace:\n").count(), entries, "{context}");
-    assert!(!log.contains("(unavailable"), "{context}");
+    let missing = log.contains("(unavailable") || log.contains("(not resolved)");
+    assert!(!missing, "{context}");
 }

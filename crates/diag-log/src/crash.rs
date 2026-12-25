@@ -33,10 +33,15 @@ const BACKTRACE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
 // How long a panic that ends the process waits for backtraces, on the thread that panicked (often the one that
 // runs the app). The first symbol resolution in a process can take a few seconds on a slow or busy device.
 const BACKTRACE_BEFORE_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+// The wait of such a panic after the previous hook. std's hook waits for the symbols itself, however long they
+// take, so what can be left is the write.
+const BACKTRACE_AFTER_PREVIOUS_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 // adding a backtrace can wait longer for `crash.lock` than a caller's thread should
 const BACKTRACE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ENTRY_HEADER_PREFIX: &str = "--- crash ";
 const ENTRY_HEADER_SUFFIX: &str = " ---\n";
+// in the entry until its backtrace is added, and left there if the process ends first
+const PENDING_BACKTRACE_SECTION: &str = "backtrace: (not resolved)\n";
 
 /// Backtraces captured by the panic hook and not yet added to `crash.log`.
 static ADDING: Mutex<usize> = Mutex::new(0);
@@ -97,9 +102,20 @@ impl PanicHookOptions {
 ///
 /// The backtrace is added to the entry once its symbols are resolved, which can take seconds the first time.
 /// After a panic in a thread that goes on (a tokio task, a spawned thread), that thread does not wait: another
-/// one adds it. A panic that ends the process waits for it, for up to 3 s: one on the thread that called this
-/// function or on `main`, with `panic = "abort"`, or one that cannot unwind. So call this from the thread that
-/// runs the app, as a Tauri `setup` does.
+/// one adds it. A panic that ends the process waits for it, for up to 3 s before the previous hook and 2 s after
+/// it: one on the thread that called this function or on `main`, with `panic = "abort"`, or one that cannot
+/// unwind. So call this from the thread that runs the app, as a Tauri `setup` does.
+///
+/// These limits are not the longest a panic can take: std uses one lock to resolve symbols, to capture a
+/// backtrace and in its panic hook, so a panic on any thread can wait until the symbols are resolved.
+///
+/// The entry keeps `backtrace: (not resolved)` if the process ends before the backtrace is added. That happens when
+/// it exits or aborts right after without calling [`wait_for_backtraces`], and when a panic ends it that was not
+/// seen as doing so: one that `resume_unwind` (as rayon uses) carries to the app thread, or one of std's aborting
+/// panics other than a failure to unwind, such as a safety check in a debug build.
+///
+/// Do not call it in a DLL that other programs load: unloading it while a backtrace is still being added can
+/// crash them.
 ///
 /// Recording errors and re-entrant panics are silently ignored. Because Rust aborts if a panic
 /// hook itself panics, all internal operations are non-panicking.
@@ -115,6 +131,8 @@ pub fn install_panic_hook(options: PanicHookOptions) {
             }
             wait_for_backtraces(BACKTRACE_BEFORE_EXIT_TIMEOUT);
             prev(info);
+            // returns at once if the first wait saw them all added
+            wait_for_backtraces(BACKTRACE_AFTER_PREVIOUS_HOOK_TIMEOUT);
         } else {
             prev(info);
             // only now: resolving the symbols holds a lock that std's panic hook waits for
@@ -195,7 +213,7 @@ fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) -> Option<
     }
     let pending = write_entry(
         &options.logs_dir,
-        &format!("{summary}{}", backtrace_section(None)),
+        &format!("{summary}{PENDING_BACKTRACE_SECTION}"),
         None,
         DEFAULT_CRASH_MAX_BYTES,
         DEFAULT_CRASH_MAX_ENTRIES,
@@ -206,7 +224,8 @@ fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) -> Option<
         logs_dir: options.logs_dir.clone(),
         summary,
         pending,
-        // capturing is quick; resolving the symbols is not
+        // Resolving the symbols is slow. Capturing is quick, unless other symbols are being resolved (std takes
+        // one lock for both).
         backtrace: Backtrace::force_capture(),
     })
 }
@@ -457,8 +476,9 @@ fn write_entry(
 /// `header` and the redacted `entry`, cut to `max_bytes` and ending in a newline.
 fn format_entry(header: &str, entry: &str, max_bytes: usize) -> String {
     let bounded_entry = truncate_utf8_prefix(entry.trim_end(), max_bytes);
-    // LF only, so that the entry reads back as it was written
-    let redacted = redact::redact(bounded_entry).replace("\r\n", "\n");
+    // No CR, so that the entry reads back as it was written (`split_entries` drops one before a LF). Removed before
+    // redaction, which then sees the text as it is stored.
+    let redacted = redact::redact(&bounded_entry.replace('\r', ""));
     let mut formatted = format!("{header}{redacted}\n");
     if formatted.len() > max_bytes {
         formatted = truncate_utf8_prefix(&formatted, max_bytes).to_owned();
@@ -569,6 +589,25 @@ mod tests {
         assert!(rewritten.ends_with(tail), "{rewritten}");
         let log = read_crash_log(tmp.path()).unwrap();
         assert_eq!(log, join_entries(&[rewritten, newer]));
+    }
+
+    #[test]
+    fn carriage_returns_are_dropped_so_that_the_entry_can_be_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let entry = "message: one\r\r\ntwo\rthree pass\rword=hunter2";
+        let pending = write(tmp.path(), entry, None);
+        assert!(
+            !pending.contains('\r') && !pending.contains("hunter2"),
+            "{pending}"
+        );
+        let with_backtrace = format!("{entry}\nbacktrace:\n0: main");
+        let rewritten = write(tmp.path(), &with_backtrace, Some(&pending));
+
+        assert_eq!(read_crash_log(tmp.path()).unwrap(), rewritten);
+        assert!(
+            rewritten.ends_with("\nbacktrace:\n0: main\n"),
+            "{rewritten}"
+        );
     }
 
     #[test]
