@@ -1,0 +1,17 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow recording, previewing, saving, sharing, clearing, and uploading diagnostic logs"
+permissions = [
+    "allow-diag-write",
+    "allow-diag-write-batch",
+    "allow-diag-set-context",
+    "allow-diag-build",
+    "allow-diag-clear",
+    "allow-diag-save",
+    "allow-diag-share",
+    "allow-diag-open-saved",
+    "allow-diag-server-status",
+    "allow-diag-send",
+    "allow-diag-progress",
+]

@@ -64,14 +64,21 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - uses: android-actions/setup-android@v4
         with:
-          # Only the SDK to compile with (no emulator, no adb)
-          packages: 'platforms;android-37.0 build-tools;36.0.0'
+          # Only the SDK and pinned NDK to compile with (no emulator, no adb)
+          packages: 'platforms;android-37.0 build-tools;36.0.0 ndk;29.0.14206865'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Check diag-log for Android
-        run: cargo check -p diag-log --target aarch64-linux-android
+      - name: Check diag crates for Android (including server/ring via NDK)
+        run: |
+          toolchain="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+          cargo check -p diag-log --target aarch64-linux-android
+          cargo check -p tauri-plugin-diag --no-default-features --target aarch64-linux-android
+          cargo check -p tauri-plugin-diag --target aarch64-linux-android
       - name: The Android library of the tauri crate
         run: |
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
@@ -80,4 +87,4 @@ jobs:
       - name: Fetch retry-transient.sh
         run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.25.0/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
       # Retries only on transient failures such as Maven's 429 (Too Many Requests)
-      - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
+      - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest

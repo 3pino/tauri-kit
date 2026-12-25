@@ -44,10 +44,13 @@ pub struct PanicHookOptions {
     /// Symbolication runs on a helper thread with a 500 ms wait limit; if it times out, `diag-log`
     /// stops waiting, though Rust's standard panic handler may still wait on its internal lock.
     pub capture_backtrace: bool,
+    /// When `false`, omits panic message, source file location, and backtrace so apps with
+    /// strict privacy rules (such as Fixplor) never persist file paths or error text.
+    pub include_body: bool,
 }
 
 impl PanicHookOptions {
-    /// Creates options with `capture_backtrace = true`.
+    /// Creates options with `capture_backtrace = true` and `include_body = true`.
     pub fn new(
         logs_dir: impl Into<PathBuf>,
         app: impl Into<String>,
@@ -58,7 +61,17 @@ impl PanicHookOptions {
             app: app.into(),
             version: version.into(),
             capture_backtrace: true,
+            include_body: true,
         }
+    }
+
+    /// Sets whether panic location, message, and backtrace are recorded.
+    pub fn with_include_body(mut self, include: bool) -> Self {
+        self.include_body = include;
+        if !include {
+            self.capture_backtrace = false;
+        }
+        self
     }
 }
 
@@ -91,11 +104,12 @@ fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
         return;
     }
 
-    let formatted = format_panic_info(
+    let formatted = format_panic_info_with_options(
         info,
         &options.app,
         &options.version,
         options.capture_backtrace,
+        options.include_body,
     );
     let _ = record_crash(&options.logs_dir, &formatted);
 
@@ -114,6 +128,31 @@ pub fn format_panic_info(
     version: &str,
     capture_backtrace: bool,
 ) -> String {
+    format_panic_info_with_options(info, app, version, capture_backtrace, true)
+}
+
+/// Formats a [`PanicHookInfo`] with optional stripping of location, message, and backtrace.
+///
+/// When `include_body` is `false`, only app metadata and thread name are kept so file paths
+/// and panic text are never persisted.
+pub fn format_panic_info_with_options(
+    info: &PanicHookInfo<'_>,
+    app: &str,
+    version: &str,
+    capture_backtrace: bool,
+    include_body: bool,
+) -> String {
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_owned();
+
+    if !include_body {
+        return redact::redact(&format!(
+            "app: {app} {version}\nthread: {thread}\nbody: (omitted)\n"
+        ));
+    }
+
     let payload_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
         (*s).to_owned()
     } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -127,11 +166,6 @@ pub fn format_panic_info(
         .location()
         .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
         .unwrap_or_else(|| "<unknown>".to_owned());
-
-    let thread = std::thread::current()
-        .name()
-        .unwrap_or("<unnamed>")
-        .to_owned();
 
     let mut out = format!(
         "app: {app} {version}\nthread: {thread}\nlocation: {location}\nmessage: {payload}\n"

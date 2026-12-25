@@ -12,13 +12,15 @@ pub mod time;
 
 pub use app_paths::{AppPaths, PathError, WorksHome};
 pub use crash::{
-    clear_crash_log, format_panic_info, install_panic_hook, read_crash_log, record_crash,
-    record_crash_with_limits, PanicHookOptions, DEFAULT_CRASH_MAX_BYTES, DEFAULT_CRASH_MAX_ENTRIES,
+    clear_crash_log, format_panic_info, format_panic_info_with_options, install_panic_hook,
+    read_crash_log, record_crash, record_crash_with_limits, PanicHookOptions,
+    DEFAULT_CRASH_MAX_BYTES, DEFAULT_CRASH_MAX_ENTRIES,
 };
 pub use redact::{current_home_dir, is_secrets_path, redact, redact_home, redact_with_home, REDACTED};
 pub use report::{
     build_report, export_filename, BuiltReport, ExtraLog, LogSource, ReportInput, ReportMeta,
-    ReportSection, ServerReportPayload, MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION,
+    ReportSection, ServerReportPayload, CLIPBOARD_SAFE_REPORT_BYTES, MAX_REPORT_BYTES,
+    REPORT_SCHEMA_VERSION,
 };
 pub use store::{
     clear_logs_dir, clear_multi_dir, format_log_line, format_log_line_at, prune_multi_dir,

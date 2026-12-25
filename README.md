@@ -14,6 +14,7 @@
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
+| [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -280,6 +281,36 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
 - Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、別スレッドでの記号化待ちは 500 ms で打ち切ります（ただし元の標準 panic 処理が同じ内部ロックを待つ場合があります）。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
+
+## tauri-plugin-diag の使い方
+
+`diag-log` を使った診断ログの Tauri プラグインです。サーバー送信が不要なアプリは `default-features = false` で `reqwest` を外せます。
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "<タグ>" }
+```
+
+`src-tauri/src/lib.rs`:
+
+```rust
+use tauri_plugin_diag::DiagConfig;
+
+let diag = DiagConfig::new("myapp", "MyApp", env!("CARGO_PKG_VERSION"))
+    .server_url(|ctx| tauri_plugin_pinohub::get_server(ctx.app()).ok().map(|s| s.url).filter(|u| !u.is_empty()));
+let builder = builder.plugin(tauri_plugin_diag::init(diag));
+```
+
+`src-tauri/capabilities/*.json`: 権限 `diag:default` を追加します。Web 側は `@3pino/app-kit-web/diag` を使います。
+
+- `diag_build` で秘密を除去した本文を Rust 内に保持して `reportId` を返します。既定の上限は 384 KiB（UTF-16 で 40 万文字未満）で、主なログの最低量と異常終了の記録を優先して残します。`diag_send`・`diag_save`・`diag_share` は `reportId` のみを受け取り、引数として任意の本文やパスを渡せません。`device` と `summary` も `===== app =====` に入ります。
+- `diag_server_status` は `GET /pinohub/api/me` の `reports: true` を確認し、`diag_send` は Rust から `POST /pinohub/api/reports` へ送信します（リダイレクト不可、既定は `no_proxy`）。Pinohub のように SOCKS5 を通すアプリは `.proxy(|ctx| ...)` を渡します。
+- 書き込みは専用スレッドと上限付きのキューで行い、直近の複数キーの重複（最後の出現時刻を更新して抑止）と過剰なログを抑止し、抑制の記録も間隔を伸ばします。アプリの終了時（`RunEvent::Exit` / `ExitRequested`）に flush します。
+- `DiagConfig` の各コールバックには `DiagHookContext`（`app` と `logs_dir`）が渡ります。`multi_process`・`logs_dir_override`・`write_filter`・`strip_crash_body`・`context`・`extra_logs`・`extra_sections`・`crash_extra`・`clear_extra`・`open_saved`・`android_process_tag`・`android_notification_channels` を差し込めます。レポート作成中のコールバックの panic は個別に隔離します。
+- Fixplor のように本文やパスを残さないアプリは `.strip_crash_body(true)` と `.write_filter(...)` を併用します（panic・Android 異常終了・終了理由の説明から本文・位置・スタックを除きます）。Android で先に `CrashHandler.install(..., stripBody = false)` が呼ばれていても、後からの `stripBody = true` が反映されます。
+- Android では専用の `DiagFileProvider`（`${applicationId}.diag.fileprovider`）で共有し、未捕捉例外の記録（`CrashHandler.install`、プロセス内のフラグで二重登録を防止）・サービスや別プロセスから書ける `NativeLog`（`native.log`、スタック付き、重複抑止と期間上限あり）・アプリが独自セクションを登録する `DiagSections`（別スレッドで項目ごとに既定 5 秒の時間上限付き）・終了の理由（`ExitReasons`）・デバイスの状態（`DeviceState`）を提供します。裏のサービスのみで起動するプロセスでは `Application` で `CrashHandler.install` と `NativeLog.init` を呼びます。
+- **権限の範囲**: `diag:default` はウィンドウ単位で `diag_write`・`diag_write_batch`・`diag_set_context`・`diag_build`・`diag_clear`・`diag_send` を許可します。同じ画面で信頼できないスクリプトやプラグイン（Disnans のプラグインなど）を読み込むアプリでは、そのコードも利用者の操作なしで読み取り・削除・送信ができ、`diag_write` と組み合わせて任意の行を含むレポートを送れる点に注意してください。
 
 ## 開発
 

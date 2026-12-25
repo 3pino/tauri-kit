@@ -4,7 +4,7 @@ use diag_log::{
     read_crash_log, read_file_tail, read_multi_dir, record_crash_with_limits, redact_home,
     redact_with_home, DiagError, ExtraLog, Level, LogSource, MultiProcessConfig, MultiProcessLog,
     PanicHookOptions, ReportInput, ReportMeta, ReportSection, SingleProcessLog, WorksHome,
-    MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION,
+    CLIPBOARD_SAFE_REPORT_BYTES, MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION,
 };
 use std::fs::{self, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -347,6 +347,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         app: "pinohub".to_owned(),
         version: "0.1.0".to_owned(),
         capture_backtrace: true,
+        include_body: true,
     });
 
     let res = std::panic::catch_unwind(|| {
@@ -380,6 +381,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         app: "pinohub".to_owned(),
         version: "0.1.0".to_owned(),
         capture_backtrace: false,
+        include_body: true,
     });
     let res2 = std::panic::catch_unwind(|| {
         panic!("second boom");
@@ -629,6 +631,41 @@ fn redaction_does_not_bleed_into_next_log_line() {
             "next line was swallowed for input {prefix:?}:\n{out}"
         );
     }
+}
+
+#[test]
+fn clipboard_safe_limit_preserves_crash_and_primary_log_over_huge_extra_sections() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    record_crash_with_limits(&logs, "fatal-crash-sentinel", 64 * 1024, 5).unwrap();
+
+    let mut input = ReportInput::new(ReportMeta::new(
+        "pinohub",
+        "Pinohub",
+        "0.3.16",
+        "android",
+        "Android 16",
+    ));
+    input.logs_dir = Some(logs);
+    input.max_bytes = CLIPBOARD_SAFE_REPORT_BYTES;
+    input.log_source = LogSource::Inline(
+        (0..2000)
+            .map(|i| format!("2026-12-25T09:00:00.000+09:00 I [app] log-line-{i:04} {}\n", "x".repeat(120)))
+            .collect(),
+    );
+    input.extra_sections.push(ReportSection {
+        title: "huge_section".to_owned(),
+        body: "noise-line\n".repeat(30_000),
+    });
+
+    let built = build_report(input).unwrap();
+    assert!(built.truncated);
+    assert!(built.bytes <= CLIPBOARD_SAFE_REPORT_BYTES);
+    assert!(built.text.encode_utf16().count() < 400_000);
+    assert!(built.text.contains("fatal-crash-sentinel"), "crash record was dropped");
+    assert!(built.text.contains("log-line-1999"), "newest primary log line was dropped");
+    assert!(built.text.contains("log-line-1000"), "primary log floor was trimmed too aggressively");
 }
 
 #[test]
