@@ -19,7 +19,7 @@ const SAVE_RETRY_WAIT: Duration = Duration::from_secs(5 * 60);
 /// What keeps the app from restarting by itself.
 #[derive(Debug, Default)]
 pub struct SelfRestart {
-    /// dpkg failed: only the app's `restart` restarts it, as the new version may not start
+    /// dpkg failed: the app does not restart by itself until a restart is asked for, as the new version may not start
     install_failed: bool,
     not_before: Option<Instant>,
 }
@@ -38,7 +38,7 @@ impl SelfRestart {
         }
     }
 
-    /// The app asked to restart.
+    /// The app or Pinohub asked for a restart.
     pub fn asked(&mut self) {
         *self = Self::default();
     }
@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn after_dpkg_failed_only_the_app_restarts_it() {
+    fn after_dpkg_failed_it_restarts_only_once_asked() {
         let now = Instant::now();
         let later = now + Duration::from_secs(24 * 60 * 60);
         let mut restart = SelfRestart::default();

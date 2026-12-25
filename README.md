@@ -366,7 +366,7 @@ let saved = update.take("queue"); // 開き直した後
 - `Saved` の `state` は画面の状態で、10 分より後の起動では戻りません。`keep` は未送信・未保存の内容で、受け取るまで残ります。受け取った後も必要な間は、保存のたびに返します
 - `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
 - `keep` を書けないとき（空き容量の不足など）は、終了しません
-- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します
+- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません
 - `restored()` が `Some` の起動は、更新の後の開き直しです。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
 
 ### JS から呼ぶコマンド（`plugin:update-restart|…`）
@@ -378,7 +378,7 @@ let saved = update.take("queue"); // 開き直した後
 | `finish_hook` | `{ id, saved?: { state?, keep? }, error? }` | なし |
 | `status` | なし | `{ work: [{ kind, label }], mark, … }` |
 | `prepare` | `{ confirmed }` | `{ result: "ready" \| "confirm" \| "busy", status? }`。保存して中断します。`keep` を書けないときはエラーです |
-| `abort` | なし | なし。`prepare` の後にインストーラーが起動しなかったときに呼びます。保存して再起動し、元の状態に戻します |
+| `abort` | なし | なし。`prepare` の後にインストーラーが起動しなかったときに呼びます。保存して再起動し、元の状態に戻します。この保存に失敗しても再起動します（`prepare` で保存した内容が残ります） |
 | `restart` | `{ confirmed }` | `{ result: "restarting" \| "deferred" \| "confirm" \| "busy", status? }`。`deferred` は、作業が終わると自分で再起動します。`keep` を書けないときはエラーです |
 | `download_deb` | `{ rid, onEvent }` | deb の `rid`（Linux）。引数の `rid` は updater の `check()` の `Update` です |
 | `install_deb` | `{ rid, confirmed }` | `{ result: "installed" \| "cancelled" \| "confirm", status? }`（Linux。`pkexec dpkg -i`） |
@@ -388,7 +388,7 @@ let saved = update.take("queue"); // 開き直した後
 - `status` の `work` があれば、`label` を並べて確認します。`confirmed` には、その `status` の `mark` を渡します。確認の後に始まった作業があれば、`confirm` が返ります
 - Windows: 確認 → ダウンロード → `prepare` → updater の `install()`。失敗したら `abort` します
 - Linux: 確認 → `download_deb` → `install_deb` → アプリの後処理 → `restart`
-- Linux は、手で deb を入れた場合などに実行ファイルが置き換わると、パッケージの設定が済み、作業が無くなってから自分で再起動します。`install_deb` で dpkg が失敗した場合は、`restart` を呼ぶまで再起動しません
+- Linux は、手で deb を入れた場合などに実行ファイルが置き換わると、パッケージの設定が済み、作業が無くなってから自分で再起動します。`install_deb` で dpkg が失敗した場合は、`restart` を呼ぶか、Pinohub が再起動を依頼するまで再起動しません
 
 ### 他のアプリから終了させる（Pinohub）
 

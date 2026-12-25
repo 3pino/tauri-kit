@@ -279,7 +279,7 @@ fn wait_for_process(pid: u32, limit: Duration) -> bool {
 mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command as Process};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use tokio::sync::mpsc;
@@ -295,6 +295,8 @@ mod tests {
         works: Works,
         pid: u32,
         replaced: AtomicBool,
+        /// How often a restart was asked for
+        asked: AtomicUsize,
         /// The connections of the requests that close the app, dropped when it "quits"
         held: Arc<Mutex<Vec<local::ServerStream>>>,
         quits: bool,
@@ -324,6 +326,10 @@ mod tests {
             };
             self.works.snapshot().apply(&mut status);
             status
+        }
+
+        fn restart_asked(&self) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
         }
 
         fn leave(self: Arc<Self>, purpose: Purpose) {
@@ -396,6 +402,7 @@ mod tests {
             works: Works::new("test"),
             pid,
             replaced: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
             held: held.clone(),
             quits,
             left: sender,
@@ -498,12 +505,15 @@ mod tests {
             restart_at(&fixture.endpoint, None).await.unwrap(),
             Restart::NotReplaced(_)
         ));
+        assert_eq!(fixture.app.asked.load(Ordering::SeqCst), 0);
         fixture.app.replaced.store(true, Ordering::SeqCst);
         let guard = fixture.app.works.start(WorkKind::Files);
         assert!(matches!(
             restart_at(&fixture.endpoint, None).await.unwrap(),
             Restart::Confirm(_)
         ));
+        // Taken note of also when work has to end first
+        assert_eq!(fixture.app.asked.load(Ordering::SeqCst), 1);
         fixture.app.works.finish(guard, WorkKind::Files);
         assert!(matches!(
             restart_at(&fixture.endpoint, None).await.unwrap(),
@@ -528,6 +538,7 @@ mod tests {
             works: Works::new("test"),
             pid: std::process::id(),
             replaced: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
             held: Arc::default(),
             quits: true,
             left: sender,

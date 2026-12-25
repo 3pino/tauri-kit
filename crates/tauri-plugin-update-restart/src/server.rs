@@ -31,6 +31,8 @@ pub trait App: Send + Sync + 'static {
     fn replaced(&self) -> bool;
     /// Blocks while it asks the windows
     fn status(&self) -> Status;
+    /// A restart into the replaced executable was asked for: the app may restart by itself again
+    fn restart_asked(&self);
     /// Saves and interrupts, then quits or restarts. Returns at once
     fn leave(self: Arc<Self>, purpose: Purpose);
 }
@@ -67,6 +69,9 @@ async fn answer<A: App>(app: &Arc<A>, command: Command) -> (Reply, Next) {
             if !app.replaced() {
                 return (Reply::NotReplaced { status }, Next::Nothing);
             }
+            // Also when work has to end first: the app then restarts by itself, also after dpkg failed for its own
+            // update button
+            app.restart_asked();
             (Purpose::Restart, confirmed)
         }
     };
