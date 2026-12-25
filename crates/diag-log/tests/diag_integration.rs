@@ -220,6 +220,48 @@ fn concurrent_single_and_multi_logging_rotate_cleanly() {
     assert!(!read_multi_dir(&multi_logs, 64 * 1024).unwrap().is_empty());
 }
 
+/// Rotation on every few lines, with other writers and with readers that do not take the lock (as a report does):
+/// on Windows, a file being removed or renamed must not make an append or a read fail.
+#[test]
+fn rotation_does_not_fail_concurrent_appends_and_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = SingleProcessLog::with_limit(dir.path().join("logs"), 600)
+        .with_lock_timeout(Duration::from_secs(60));
+    let done = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        for path in [log.current_path(), log.previous_path()] {
+                            read_file_tail(&path, 4096).expect("read during rotation");
+                        }
+                    }
+                })
+            })
+            .collect();
+        let writers: Vec<_> = (0..8)
+            .map(|t| {
+                let log = &log;
+                scope.spawn(move || {
+                    for i in 0..500 {
+                        log.info("worker", &format!("t{t}-i{i}"))
+                            .expect("append during rotation");
+                    }
+                })
+            })
+            .collect();
+        // stop the readers before reporting a failed writer, or the scope never ends
+        let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        done.store(true, Ordering::Relaxed);
+        assert!(results.iter().all(Result::is_ok));
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+}
+
 #[test]
 fn single_process_lock_timeout_returns_error() {
     let dir = tempfile::tempdir().unwrap();
