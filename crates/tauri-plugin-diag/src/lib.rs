@@ -769,7 +769,7 @@ async fn diag_send<R: Runtime>(app: AppHandle<R>, report_id: u64) -> Result<Send
     }
     #[cfg(not(feature = "server"))]
     {
-        let _ = (state, proxy);
+        let _ = proxy;
         server::upload_report(&url, &payload).await
     }
 }
