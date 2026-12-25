@@ -224,9 +224,31 @@ pub(crate) fn reject_secrets_path(path: &Path, known_logs_dir: Option<&Path>) ->
     Ok(())
 }
 
+const REPLACED_RETRIES: u32 = 20;
+
+/// Windows refuses to open a file that is just being deleted or replaced by another handle (`Access is denied`),
+/// for example while another thread rotates the log. The state ends as soon as that handle closes, so the call
+/// is made again for a short while; a lasting permission error is still returned.
+fn retry_while_replaced<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    loop {
+        match call() {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && tries < REPLACED_RETRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Rejects `path` if it is a symbolic link.
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
-    match fs::symlink_metadata(path) {
+    match retry_while_replaced(|| fs::symlink_metadata(path)) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(DiagError::SymlinkForbidden(path.to_path_buf()))
         }
@@ -300,7 +322,7 @@ fn open_append(path: &Path) -> Result<File, DiagError> {
         const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    Ok(opts.open(path)?)
+    Ok(retry_while_replaced(|| opts.open(path))?)
 }
 
 fn open_read(path: &Path) -> Result<File, DiagError> {
@@ -313,7 +335,7 @@ fn open_read(path: &Path) -> Result<File, DiagError> {
         const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    Ok(opts.open(path)?)
+    Ok(retry_while_replaced(|| opts.open(path))?)
 }
 
 /// Truncates `text` from the start (keeping the newest tail) so it fits within `max_bytes`
@@ -510,10 +532,10 @@ impl SingleProcessLog {
         reject_secrets_path(&self.dir, Some(&self.dir))?;
         let current = self.current_path();
         let previous = self.previous_path();
+        let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
+        // under the lock: without it, another writer may be removing the backup at this moment
         reject_symlink(&current)?;
         reject_symlink(&previous)?;
-
-        let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         let current_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
         if current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_file_bytes {
             let _ = fs::remove_file(&previous);
