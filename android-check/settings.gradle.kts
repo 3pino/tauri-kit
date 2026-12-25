@@ -4,6 +4,7 @@ rootProject.name = "tauri-kit-android-check"
 
 val plugins = mapOf(
     ":tauri-plugin-apk-updater" to "../crates/apk-updater/android",
+    ":tauri-plugin-diag" to "../crates/tauri-plugin-diag/android",
     ":tauri-plugin-haptics" to "../crates/haptics/android",
     ":tauri-plugin-pinohub" to "../crates/pinohub/android",
     ":tauri-plugin-shizuku" to "../crates/shizuku/android",

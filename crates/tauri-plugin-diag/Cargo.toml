@@ -1,0 +1,26 @@
+[package]
+name = "tauri-plugin-diag"
+version = "0.1.0"
+description = "Unified diagnostic log capture, preview, save, share, and upload plugin for 3pino Works apps"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+links = "tauri-plugin-diag"
+
+[features]
+default = ["server"]
+server = ["dep:reqwest"]
+
+[dependencies]
+diag-log = { path = "../diag-log" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

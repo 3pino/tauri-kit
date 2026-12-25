@@ -14,6 +14,7 @@
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
+| [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -280,6 +281,34 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
 - Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、別スレッドでの記号化待ちは 500 ms で打ち切ります（ただし元の標準 panic 処理が同じ内部ロックを待つ場合があります）。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
+
+## tauri-plugin-diag の使い方
+
+`diag-log` を使った診断ログの Tauri プラグインです。サーバー送信が不要なアプリは `default-features = false` で `reqwest` を外せます。
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "<タグ>" }
+```
+
+`src-tauri/src/lib.rs`:
+
+```rust
+use tauri_plugin_diag::DiagConfig;
+
+let diag = DiagConfig::new("myapp", "MyApp", env!("CARGO_PKG_VERSION"))
+    .server_url(|| tauri_plugin_pinohub::config::server_url());
+let builder = builder.plugin(tauri_plugin_diag::init(diag));
+```
+
+`src-tauri/capabilities/*.json`: 権限 `diag:default` を追加します。Web 側は `@3pino/app-kit-web/diag` を使います。
+
+- `diag_build` で秘密を除去した本文を Rust 内に保持して `reportId` を返します。`diag_send`・`diag_save`・`diag_share` は `reportId` のみを受け取り、画面から任意の本文やパスを渡せません。
+- `diag_server_status` は `GET /pinohub/api/me` の `reports: true` を確認し、`diag_send` は Rust から `POST /pinohub/api/reports` へ送信します。
+- 書き込みは専用スレッドと上限付きのキューで行い、重複と過剰なログを抑制します。
+- `DiagConfig` で `multi_process`・`logs_dir_override`・`write_filter`・`context`・`extra_logs`・`extra_sections`・`crash_extra`・`clear_extra`・`open_saved`・`android_process_tag`・`android_notification_channels` を差し込めます。
+- Android では専用の `DiagFileProvider`（`${applicationId}.diag.fileprovider`）で共有し、未捕捉例外の記録（`CrashHandler.install`）・終了の理由（`ExitReasons`）・デバイスの状態（`DeviceState`）を提供します。2 回登録しても二重に記録しません。
 
 ## 開発
 
