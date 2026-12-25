@@ -27,7 +27,12 @@ pub const DEFAULT_CRASH_MAX_BYTES: usize = 64 * 1024;
 pub const DEFAULT_CRASH_MAX_ENTRIES: usize = 5;
 
 const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
+// how long the `format_panic_info` functions wait for the symbols of a backtrace
 const BACKTRACE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
+// How long the installed hook waits for them. It has written the record by then, and the first resolution in a
+// process can take more than 500 ms on a slow or busy device. std's own panic hook, usually the next one to
+// run, waits for the same lock anyway.
+const BACKTRACE_ADD_TIMEOUT: Duration = Duration::from_secs(10);
 const ENTRY_HEADER_PREFIX: &str = "--- crash ";
 const ENTRY_HEADER_SUFFIX: &str = " ---\n";
 
@@ -41,8 +46,8 @@ pub struct PanicHookOptions {
     /// App version string (e.g. `"0.3.16-beta.5"`).
     pub version: String,
     /// Whether to attach a forced backtrace (even in release builds without `RUST_BACKTRACE`).
-    /// Symbolication runs on a helper thread with a 500 ms wait limit; if it times out, `diag-log`
-    /// stops waiting, though Rust's standard panic handler may still wait on its internal lock.
+    /// The installed hook writes the record first and adds the backtrace once a helper thread has
+    /// resolved its symbols, waiting up to 10 s.
     pub capture_backtrace: bool,
     /// When `false`, omits panic message, source file location, and backtrace so apps with
     /// strict privacy rules (such as Fixplor) never persist file paths or error text.
@@ -104,16 +109,38 @@ fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
         return;
     }
 
-    let formatted = format_panic_info_with_options(
+    record_panic(options, info);
+
+    IN_PANIC_HOOK.with(|flag| flag.set(false));
+}
+
+/// Records one panic. A backtrace is added to an entry that is already on disk: resolving its symbols can take
+/// seconds, and the process may end meanwhile.
+fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
+    let summary = format_panic_info_with_options(
         info,
         &options.app,
         &options.version,
-        options.capture_backtrace,
+        false,
         options.include_body,
     );
-    let _ = record_crash(&options.logs_dir, &formatted);
-
-    IN_PANIC_HOOK.with(|flag| flag.set(false));
+    if !(options.capture_backtrace && options.include_body) {
+        let _ = record_crash(&options.logs_dir, &summary);
+        return;
+    }
+    let write = |backtrace: Option<&str>, replacing: Option<&str>| {
+        write_entry(
+            &options.logs_dir,
+            &format!("{summary}{}", backtrace_section(backtrace)),
+            replacing,
+            DEFAULT_CRASH_MAX_BYTES,
+            DEFAULT_CRASH_MAX_ENTRIES,
+        )
+    };
+    let pending = write(None, None).ok();
+    let backtrace = capture_backtrace_bounded(BACKTRACE_ADD_TIMEOUT, MAX_BACKTRACE_BYTES);
+    // rewrites the entry written above; if that write failed, this one appends it as a second chance
+    let _ = write(backtrace.as_deref(), pending.as_deref());
 }
 
 /// Formats a [`PanicHookInfo`] into a redacted crash entry string.
@@ -172,21 +199,18 @@ pub fn format_panic_info_with_options(
     );
 
     if capture_backtrace {
-        match capture_backtrace_bounded(BACKTRACE_FORMAT_TIMEOUT, MAX_BACKTRACE_BYTES) {
-            Some(bt_text) => {
-                out.push_str("backtrace:\n");
-                out.push_str(&bt_text);
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
-            }
-            None => {
-                out.push_str("backtrace: (unavailable or timed out)\n");
-            }
-        }
+        let backtrace = capture_backtrace_bounded(BACKTRACE_FORMAT_TIMEOUT, MAX_BACKTRACE_BYTES);
+        out.push_str(&backtrace_section(backtrace.as_deref()));
     }
 
     redact::redact(&out)
+}
+
+fn backtrace_section(backtrace: Option<&str>) -> String {
+    match backtrace {
+        Some(text) => format!("backtrace:\n{}\n", text.trim_end_matches('\n')),
+        None => "backtrace: (unavailable or timed out)\n".to_owned(),
+    }
 }
 
 fn capture_backtrace_bounded(timeout: Duration, max_bytes: usize) -> Option<String> {
@@ -234,10 +258,24 @@ pub fn record_crash_with_limits(
     max_bytes: usize,
     max_entries: usize,
 ) -> Result<(), DiagError> {
+    write_entry(logs_dir, entry, None, max_bytes, max_entries).map(drop)
+}
+
+/// Appends `entry`, or with `replacing` rewrites that entry in place under its header, and returns it as written.
+/// Nothing is rewritten if it is gone meanwhile (cleared, or pushed out by newer entries), or if the longer one
+/// would not fit beside the newer entries.
+fn write_entry(
+    logs_dir: &Path,
+    entry: &str,
+    replacing: Option<&str>,
+    max_bytes: usize,
+    max_entries: usize,
+) -> Result<String, DiagError> {
     reject_secrets_path(logs_dir, Some(logs_dir))?;
     let path = logs_dir.join(CRASH_LOG_FILE);
     if max_bytes == 0 || max_entries == 0 {
-        return reject_symlink(&path);
+        reject_symlink(&path)?;
+        return Ok(String::new());
     }
 
     let lock_path = logs_dir.join("crash.lock");
@@ -250,12 +288,46 @@ pub fn record_crash_with_limits(
         Err(_) => Vec::new(),
     };
 
-    let header = format!(
-        "{ENTRY_HEADER_PREFIX}{}{ENTRY_HEADER_SUFFIX}",
-        time::log_timestamp()
-    );
+    let header = match replacing.and_then(|old| old.split_inclusive('\n').next()) {
+        Some(header) => header.to_owned(),
+        None => format!(
+            "{ENTRY_HEADER_PREFIX}{}{ENTRY_HEADER_SUFFIX}",
+            time::log_timestamp()
+        ),
+    };
+    let formatted = format_entry(&header, entry, max_bytes);
+    match replacing {
+        None => entries.push(formatted.clone()),
+        Some(old) => {
+            let Some(at) = entries.iter().rposition(|e| e == old) else {
+                return Ok(formatted);
+            };
+            entries[at] = formatted.clone();
+            // the caps below drop the oldest first: the longer entry must not push itself out
+            if at + 1 < entries.len() && total_joined_len(&entries[at..]) > max_bytes {
+                return Ok(formatted);
+            }
+        }
+    }
+
+    while entries.len() > max_entries {
+        entries.remove(0);
+    }
+
+    while entries.len() > 1 && total_joined_len(&entries) > max_bytes {
+        entries.remove(0);
+    }
+
+    let joined = join_entries(&entries);
+    app_paths::fs::atomic_write(&path, joined.as_bytes())?;
+    Ok(formatted)
+}
+
+/// `header` and the redacted `entry`, cut to `max_bytes` and ending in a newline.
+fn format_entry(header: &str, entry: &str, max_bytes: usize) -> String {
     let bounded_entry = truncate_utf8_prefix(entry.trim_end(), max_bytes);
-    let redacted = redact::redact(bounded_entry);
+    // LF only, so that the entry reads back as it was written
+    let redacted = redact::redact(bounded_entry).replace("\r\n", "\n");
     let mut formatted = format!("{header}{redacted}\n");
     if formatted.len() > max_bytes {
         formatted = truncate_utf8_prefix(&formatted, max_bytes).to_owned();
@@ -268,19 +340,7 @@ pub fn record_crash_with_limits(
             formatted.push('\n');
         }
     }
-    entries.push(formatted);
-
-    while entries.len() > max_entries {
-        entries.remove(0);
-    }
-
-    while entries.len() > 1 && total_joined_len(&entries) > max_bytes {
-        entries.remove(0);
-    }
-
-    let joined = join_entries(&entries);
-    app_paths::fs::atomic_write(&path, joined.as_bytes())?;
-    Ok(())
+    formatted
 }
 
 /// Reads `<logs_dir>/crash.log` (empty string if missing).
@@ -347,4 +407,56 @@ fn total_joined_len(entries: &[String]) -> usize {
 
 fn join_entries(entries: &[String]) -> String {
     entries.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(logs: &Path, entry: &str, replacing: Option<&str>) -> String {
+        write_entry(
+            logs,
+            entry,
+            replacing,
+            DEFAULT_CRASH_MAX_BYTES,
+            DEFAULT_CRASH_MAX_ENTRIES,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_entry_is_rewritten_in_place_under_its_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = write(tmp.path(), "message: one\r\ntwo", None);
+        let newer = write(tmp.path(), "message: newer", None);
+        let rewritten = write(tmp.path(), "message: one\r\ntwo\nbacktrace:\n0: main", Some(&first));
+
+        assert_eq!(rewritten.lines().next(), first.lines().next());
+        assert!(rewritten.ends_with("two\nbacktrace:\n0: main\n"), "{rewritten}");
+        let log = read_crash_log(tmp.path()).unwrap();
+        assert_eq!(log, join_entries(&[rewritten, newer]));
+    }
+
+    #[test]
+    fn a_cleared_entry_stays_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pending = write(tmp.path(), "message: gone", None);
+        clear_crash_log(tmp.path()).unwrap();
+        write(tmp.path(), "message: gone\nbacktrace:\n0: main", Some(&pending));
+        assert_eq!(read_crash_log(tmp.path()).unwrap(), "");
+    }
+
+    #[test]
+    fn a_rewrite_that_would_push_the_entry_out_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let write = |entry: &str, replacing: Option<&str>| {
+            write_entry(tmp.path(), entry, replacing, 300, DEFAULT_CRASH_MAX_ENTRIES).unwrap()
+        };
+        let pending = write("message: old", None);
+        let newer = write(&"x ".repeat(50), None);
+        // fits on its own, but not beside `newer`
+        write(&"y ".repeat(100), Some(&pending));
+        let log = read_crash_log(tmp.path()).unwrap();
+        assert_eq!(log, join_entries(&[pending, newer]));
+    }
 }
