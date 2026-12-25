@@ -300,7 +300,9 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 - 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
 - `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
-- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、別スレッドでの記号化待ちは 500 ms で打ち切ります（ただし元の標準 panic 処理が同じ内部ロックを待つ場合があります）。
+- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は、記録を先に書き、記号化が終わってから同じ記録に足します。panic の後も動き続けるスレッド（tokio の task など）は、記号化を待ちません。プロセスが終わる panic（`install_panic_hook` を呼んだスレッドか main スレッド、`panic = "abort"`、巻き戻せない panic）は、元の panic 処理の前に最大 3 秒、後に最大 2 秒待ちます。アプリを動かすスレッドから呼びます（プラグインは `setup` で呼びます）。終了の前に `wait_for_backtraces` を呼ぶと、書き込み中の分を待ちます。
+  - 記号化が遅いと、上の時間を超えて、記号化の終わりまで待つことがあります。記号化の間に起きた別の panic も同じです。
+  - backtrace を足す前にプロセスが終わると（直後の終了や abort など）、記録は `backtrace: (not resolved)` のままです。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
 
 ## tauri-plugin-diag の使い方
@@ -327,7 +329,7 @@ let builder = builder.plugin(tauri_plugin_diag::init(diag));
 
 - `diag_build` で秘密を除去した本文を Rust 内に保持して `reportId` を返します。既定の上限は 384 KiB（UTF-16 で 40 万文字未満）で、主なログの最低量と異常終了の記録を優先して残します。`diag_send`・`diag_save`・`diag_share` は `reportId` のみを受け取り、引数として任意の本文やパスを渡せません。`device` と `summary` も `===== app =====` に入ります。
 - `diag_server_status` は `GET /pinohub/api/me` の `reports: true` を確認し、`diag_send` は Rust から `POST /pinohub/api/reports` へ送信します（リダイレクト不可、既定は `no_proxy`）。Pinohub のように SOCKS5 を通すアプリは `.proxy(|ctx| ...)` を渡します。
-- 書き込みは専用スレッドと上限付きのキューで行います。同じ行が繰り返すときは、書く間隔を10秒、1分、10分と伸ばして、省いた回数を書きます（5分間出なければ、新しい行として扱います）。過剰なログも抑止します。省いた回数のうち未書き込みのものは、プロセスが OS に終了されると失われます。UI 以外のプロセスの `NativeLog` の分は、レポートの作成時には書き込まれないので、サービスの停止時などに `NativeLog.flush()` を呼びます。アプリの終了時（`RunEvent::Exit` / `ExitRequested`）に flush します。
+- 書き込みは専用スレッドと上限付きのキューで行い、専用スレッドは `app.lock` を最大 5 秒待ちます。同じ行が繰り返すときは、書く間隔を10秒、1分、10分と伸ばして、省いた回数を書きます（5分間出なければ、新しい行として扱います）。過剰なログも抑止します。省いた回数のうち未書き込みのものは、プロセスが OS に終了されると失われます。UI 以外のプロセスの `NativeLog` の分は、レポートの作成時には書き込まれないので、サービスの停止時などに `NativeLog.flush()` を呼びます。アプリの終了時（`RunEvent::Exit` / `ExitRequested`）に flush し、書き込み中の backtrace を待ちます。
 - `DiagConfig` の各コールバックには `DiagHookContext`（`app` と `logs_dir`）が渡ります。`multi_process`・`logs_dir_override`・`write_filter`・`strip_crash_body`・`context`・`extra_logs`・`extra_sections`・`crash_extra`・`clear_extra`・`open_saved`・`android_process_tag`・`android_notification_channels` を差し込めます。レポート作成中のコールバックの panic は個別に隔離します。
 - Fixplor のように本文やパスを残さないアプリは `.strip_crash_body(true)` と `.write_filter(...)` を併用します（panic・Android 異常終了・終了理由の説明から本文・位置・スタックを除きます）。Android で先に `CrashHandler.install(..., stripBody = false)` が呼ばれていても、後からの `stripBody = true` が反映されます。
 - Android では専用の `DiagFileProvider`（`${applicationId}.diag.fileprovider`）で共有し、未捕捉例外の記録（`CrashHandler.install`、プロセス内のフラグで二重登録を防止）・サービスや別プロセスから書ける `NativeLog`（`native.log`、スタック付き、重複抑止と期間上限あり）・アプリが独自セクションを登録する `DiagSections`（別スレッドで項目ごとに既定 5 秒の時間上限付き）・終了の理由（`ExitReasons`）・デバイスの状態（`DeviceState`）を提供します。裏のサービスのみで起動するプロセスでは `Application` で `CrashHandler.install` と `NativeLog.init` を呼びます。
