@@ -14,7 +14,7 @@ use crate::protocol::{Command, MAX_LINE_BYTES, PROTOCOL_VERSION, Reply, Request,
 use crate::server::{CHANNEL, OPTIONS};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
-/// Saving and interrupting take at most 15 seconds
+/// The app ends at most 25 seconds after its reply (reading the windows, saving, interrupting, then forcing itself)
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]

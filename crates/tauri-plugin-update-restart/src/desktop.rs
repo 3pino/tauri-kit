@@ -14,8 +14,9 @@ use crate::server::{self, App};
 use crate::state::{Shared, UpdateRestart, lock, now_ms};
 use crate::work::{Phase, Purpose, Refusal, Snapshot, Works};
 
-/// How long the event loop has to quit or restart before the process is made to
-const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// How long the event loop has to quit or restart before the process is made to. With saving and interrupting, this
+/// stays within the 30 seconds that `client::exit` waits
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How often a replaced executable is looked for
 #[cfg(target_os = "linux")]
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);

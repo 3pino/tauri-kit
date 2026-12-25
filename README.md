@@ -382,7 +382,7 @@ let saved = update.take("queue"); // 開き直した後
 
 ### アプリ内の更新ボタン
 
-- `status` の `work` があれば、`label` を並べて確認します。`confirmed` には、そのときの `mark` を渡します（作業が無くても渡すと、後から始まった作業で `confirm` が返ります）
+- `status` の `work` があれば、`label` を並べて確認します。`confirmed` には、その `status` の `mark` を渡します。確認の後に始まった作業があれば、`confirm` が返ります
 - Windows: 確認 → ダウンロード → `prepare` → updater の `install()`。失敗したら `abort` します。`install()` はトレイのアイコンを消すので、トレイのあるアプリは `restart` します
 - Linux: 確認 → `download_deb` → `install_deb` → アプリの後処理 → `restart`
 
