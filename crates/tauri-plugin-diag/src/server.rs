@@ -7,6 +7,8 @@ use diag_log::ServerReportPayload;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "server")]
+use std::sync::Mutex;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
 #[cfg(feature = "server")]
@@ -134,6 +136,19 @@ pub fn normalize_base_url(raw: &str) -> Option<String> {
     Some(base.to_owned())
 }
 
+/// Normalizes an optional proxy URL (accepts `socks5://`, `socks5h://`, `http://`, `https://`).
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let ok = trimmed.starts_with("socks5h://")
+        || trimmed.starts_with("socks5://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://");
+    ok.then(|| trimmed.to_owned())
+}
+
 #[derive(Deserialize)]
 struct ApiMeResponse {
     #[serde(default)]
@@ -155,9 +170,46 @@ struct ApiErrorBody {
     message: Option<String>,
 }
 
+/// Lazily builds and caches the `reqwest::Client` for the active proxy route.
+///
+/// Always disables redirects and ignores environment proxy variables unless a proxy URL is
+/// explicitly supplied by the app callback (e.g. Pinohub's local SOCKS5 proxy).
 #[cfg(feature = "server")]
-pub fn build_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+#[derive(Default)]
+pub struct HttpClientCache {
+    cached: Mutex<Option<(Option<String>, reqwest::Client)>>,
+}
+
+#[cfg(feature = "server")]
+impl HttpClientCache {
+    pub fn client_for(&self, proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+        let key = proxy_url.and_then(normalize_proxy_url);
+        if let Ok(guard) = self.cached.lock() {
+            if let Some((cached_key, client)) = guard.as_ref() {
+                if *cached_key == key {
+                    return Ok(client.clone());
+                }
+            }
+        }
+        let client = build_http_client(key.as_deref())?;
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = Some((key, client.clone()));
+        }
+        Ok(client)
+    }
+}
+
+#[cfg(feature = "server")]
+pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_raw) = proxy_url.and_then(normalize_proxy_url) {
+        let proxy =
+            reqwest::Proxy::all(&proxy_raw).map_err(|e| format!("invalid proxy URL: {e}"))?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
 }
@@ -257,7 +309,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_server_base_urls() {
+    fn normalizes_server_and_proxy_urls() {
         assert_eq!(
             normalize_base_url("http://100.1.2.3:8100/").as_deref(),
             Some("http://100.1.2.3:8100")
@@ -268,7 +320,15 @@ mod tests {
         );
         assert_eq!(normalize_base_url("file:///etc/passwd"), None);
         assert_eq!(normalize_base_url("http://bad host:8100"), None);
+        assert_eq!(normalize_base_url("http://"), None);
         assert_eq!(normalize_base_url("   "), None);
+
+        assert_eq!(
+            normalize_proxy_url("socks5h://127.0.0.1:1080").as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert_eq!(normalize_proxy_url("file:///tmp"), None);
+        assert_eq!(normalize_proxy_url(""), None);
     }
 
     #[test]
@@ -296,7 +356,7 @@ mod tests {
     }
 
     #[cfg(feature = "server")]
-    async fn spawn_one_shot_server(status_line: &str, body: &str) -> String {
+    async fn spawn_one_shot_server(status_line: &str, body: &str, extra_headers: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
@@ -304,12 +364,13 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let status_line = status_line.to_owned();
         let body = body.to_owned();
+        let extra_headers = extra_headers.to_owned();
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 let mut buf = vec![0u8; 4096];
                 let _ = socket.read(&mut buf).await;
                 let resp = format!(
-                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_headers}Connection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(resp.as_bytes()).await;
@@ -320,10 +381,11 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[tokio::test]
-    async fn checks_me_reports_flag_and_uploads() {
-        let client = build_http_client().unwrap();
+    async fn checks_me_reports_flag_uploads_and_does_not_follow_redirects() {
+        let cache = HttpClientCache::default();
+        let client = cache.client_for(None).unwrap();
 
-        let url_ok = spawn_one_shot_server("200 OK", r#"{"login":"alice","reports":true}"#).await;
+        let url_ok = spawn_one_shot_server("200 OK", r#"{"login":"alice","reports":true}"#, "").await;
         assert_eq!(
             check_server_status(&client, &url_ok).await,
             ServerStatus {
@@ -333,7 +395,7 @@ mod tests {
             }
         );
 
-        let url_old = spawn_one_shot_server("200 OK", r#"{"login":"alice"}"#).await;
+        let url_old = spawn_one_shot_server("200 OK", r#"{"login":"alice"}"#, "").await;
         assert_eq!(
             check_server_status(&client, &url_old).await,
             ServerStatus {
@@ -346,6 +408,7 @@ mod tests {
         let url_upload = spawn_one_shot_server(
             "201 Created",
             r#"{"id":"01JK8WTEST","created_at":1000,"expires_at":2000}"#,
+            "",
         )
         .await;
         let payload = ServerReportPayload {
@@ -361,9 +424,27 @@ mod tests {
         let res = upload_report(&client, &url_upload, &payload).await.unwrap();
         assert_eq!(res.id, "01JK8WTEST");
 
-        let url_busy = spawn_one_shot_server("429 Too Many Requests", r#"{"code":"busy","message":"busy"}"#).await;
+        // Redirects must NOT be followed.
+        let url_redirect = spawn_one_shot_server(
+            "307 Temporary Redirect",
+            "{}",
+            "Location: http://127.0.0.1:1/steal\r\n",
+        )
+        .await;
+        let redir_err = upload_report(&client, &url_redirect, &payload).await.unwrap_err();
+        assert_eq!(redir_err.status, Some(307));
+
+        let url_busy = spawn_one_shot_server("429 Too Many Requests", r#"{"code":"busy","message":"busy"}"#, "").await;
         let err = upload_report(&client, &url_busy, &payload).await.unwrap_err();
         assert_eq!(err.kind, SendErrorKind::Busy);
         assert_eq!(err.status, Some(429));
+
+        // Offline port check.
+        let offline_status = check_server_status(&client, "http://127.0.0.1:1").await;
+        assert_eq!(offline_status, ServerStatus::offline());
+        let offline_err = upload_report(&client, "http://127.0.0.1:1", &payload)
+            .await
+            .unwrap_err();
+        assert_eq!(offline_err.kind, SendErrorKind::Offline);
     }
 }

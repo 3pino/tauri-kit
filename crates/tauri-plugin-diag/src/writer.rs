@@ -1,7 +1,9 @@
-//! Non-blocking background log writer with deduplication and rate limiting.
+//! Non-blocking background log writer with multi-key deduplication, window rate limiting,
+//! and exponential backoff for suppression summaries.
 
 use crate::config::{RateLimitConfig, WriteFilterFn};
 use diag_log::{Level, MultiProcessLog, SingleProcessLog};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -18,16 +20,18 @@ pub enum RateDecision {
     Suppress,
 }
 
-/// Pure deduplication and sliding-window rate limiter to avoid flash wear and battery drain
-/// during error loops.
+/// Deduplication and rate limiter remembering multiple recent keys (prevents A/B error loops)
+/// and backing off suppression summaries (10s -> 60s -> 10m) so repeated errors cannot rotate
+/// away the root cause.
 #[derive(Debug)]
 pub struct LogRateLimiter {
     config: RateLimitConfig,
     window_start: Instant,
     window_count: usize,
-    last_key: Option<(Level, String, String)>,
-    last_seen: Option<Instant>,
+    recent: VecDeque<((Level, String, String), Instant)>,
     suppressed: u64,
+    last_summary_at: Option<Instant>,
+    backoff_step: usize,
 }
 
 impl LogRateLimiter {
@@ -36,10 +40,38 @@ impl LogRateLimiter {
             config,
             window_start: now,
             window_count: 0,
-            last_key: None,
-            last_seen: None,
+            recent: VecDeque::with_capacity(config.recent_keys.max(1)),
             suppressed: 0,
+            last_summary_at: None,
+            backoff_step: 0,
         }
+    }
+
+    fn current_backoff(&self) -> Duration {
+        let idx = self
+            .backoff_step
+            .min(self.config.summary_backoff.len() - 1);
+        self.config.summary_backoff[idx]
+    }
+
+    fn should_emit_summary(&mut self, now: Instant) -> u64 {
+        if self.suppressed == 0 {
+            return 0;
+        }
+        let due = match self.last_summary_at {
+            None => true,
+            Some(prev) => now.duration_since(prev) >= self.current_backoff(),
+        };
+        if !due {
+            return 0;
+        }
+        let count = self.suppressed;
+        self.suppressed = 0;
+        self.last_summary_at = Some(now);
+        if self.backoff_step + 1 < self.config.summary_backoff.len() {
+            self.backoff_step += 1;
+        }
+        count
     }
 
     /// Evaluates whether `(level, scope, message)` should be written at `now`.
@@ -47,37 +79,45 @@ impl LogRateLimiter {
         if now.duration_since(self.window_start) >= self.config.window {
             self.window_start = now;
             self.window_count = 0;
-        }
-
-        let is_duplicate = match (&self.last_key, self.last_seen) {
-            (Some((l, s, m)), Some(ts)) => {
-                *l == level
-                    && s == scope
-                    && m == message
-                    && now.duration_since(ts) < self.config.dedup_window
+            // Reset backoff after a quiet window with no suppressions.
+            if self.suppressed == 0 {
+                if let Some(prev) = self.last_summary_at {
+                    if now.duration_since(prev) >= self.current_backoff() {
+                        self.backoff_step = 0;
+                        self.last_summary_at = None;
+                    }
+                }
             }
-            _ => false,
-        };
+        }
 
-        if is_duplicate {
+        // Prune expired dedup entries.
+        self.recent
+            .retain(|(_, ts)| now.duration_since(*ts) < self.config.dedup_window);
+
+        let is_duplicate = self
+            .recent
+            .iter()
+            .any(|((l, s, m), _)| *l == level && s == scope && m == message);
+
+        if is_duplicate || self.window_count >= self.config.max_lines_per_window {
             self.suppressed = self.suppressed.saturating_add(1);
             return RateDecision::Suppress;
         }
 
-        if self.window_count >= self.config.max_lines_per_window {
-            self.suppressed = self.suppressed.saturating_add(1);
-            return RateDecision::Suppress;
-        }
-
-        let suppressed_before = self.suppressed;
-        self.suppressed = 0;
+        let suppressed_before = self.should_emit_summary(now);
         self.window_count += 1;
-        self.last_key = Some((level, scope.to_owned(), message.to_owned()));
-        self.last_seen = Some(now);
+
+        let max_keys = self.config.recent_keys.max(1);
+        if self.recent.len() >= max_keys {
+            self.recent.pop_front();
+        }
+        self.recent
+            .push_back(((level, scope.to_owned(), message.to_owned()), now));
+
         RateDecision::Emit { suppressed_before }
     }
 
-    /// Consumes and returns any pending suppressed count (used before flush/clear).
+    /// Consumes and returns any pending suppressed count (used on explicit flush).
     pub fn take_suppressed(&mut self) -> u64 {
         let count = self.suppressed;
         self.suppressed = 0;
@@ -286,44 +326,96 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn rate_limiter_dedups_and_caps_window() {
+    fn rate_limiter_dedups_alternating_keys_and_backs_off_summaries() {
         let base = Instant::now();
         let cfg = RateLimitConfig {
             dedup_window: Duration::from_secs(2),
+            recent_keys: 4,
+            window: Duration::from_secs(10),
+            max_lines_per_window: 100,
+            summary_backoff: [
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            ],
+            queue_capacity: 16,
+        };
+        let mut limiter = LogRateLimiter::new(cfg, base);
+
+        let mut emitted = 0usize;
+        let mut summaries = 0usize;
+        // Simulate 10 minutes of alternating A/B errors every 500ms (1200 calls).
+        for step in 0..1200u64 {
+            let now = base + Duration::from_millis(step * 500);
+            let msg = if step % 2 == 0 { "error A" } else { "error B" };
+            if let RateDecision::Emit { suppressed_before } =
+                limiter.check(Level::Error, "ui", msg, now)
+            {
+                emitted += 1;
+                if suppressed_before > 0 {
+                    summaries += 1;
+                }
+            }
+        }
+        assert!(emitted < 620, "emitted too many lines: {emitted}");
+        assert!(summaries <= 4, "emitted too many summary lines: {summaries}");
+    }
+
+    #[test]
+    fn rate_limiter_caps_distinct_lines_within_window_and_backs_off_summary() {
+        let base = Instant::now();
+        let cfg = RateLimitConfig {
+            dedup_window: Duration::from_secs(2),
+            recent_keys: 8,
             window: Duration::from_secs(10),
             max_lines_per_window: 2,
+            summary_backoff: [
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            ],
             queue_capacity: 16,
         };
         let mut limiter = LogRateLimiter::new(cfg, base);
 
         assert_eq!(
-            limiter.check(Level::Error, "ui", "boom", base),
+            limiter.check(Level::Error, "ui", "a", base),
             RateDecision::Emit {
                 suppressed_before: 0
             }
         );
-        // Duplicate within dedup_window is suppressed.
         assert_eq!(
-            limiter.check(Level::Error, "ui", "boom", base + Duration::from_millis(500)),
+            limiter.check(Level::Error, "ui", "b", base + Duration::from_millis(100)),
+            RateDecision::Emit {
+                suppressed_before: 0
+            }
+        );
+        assert_eq!(
+            limiter.check(Level::Error, "ui", "c", base + Duration::from_millis(200)),
             RateDecision::Suppress
         );
-        // Distinct line allowed (2nd in window).
+        // After window expires, first summary fires.
         assert_eq!(
-            limiter.check(Level::Error, "ui", "other", base + Duration::from_millis(600)),
+            limiter.check(Level::Error, "ui", "c", base + Duration::from_secs(11)),
             RateDecision::Emit {
                 suppressed_before: 1
             }
         );
-        // Third distinct line exceeds window cap.
+        // Suppress again and verify backoff prevents emitting another summary after only 10s.
         assert_eq!(
-            limiter.check(Level::Error, "ui", "third", base + Duration::from_millis(700)),
+            limiter.check(Level::Error, "ui", "d", base + Duration::from_secs(11)),
+            RateDecision::Emit {
+                suppressed_before: 0
+            }
+        );
+        assert_eq!(
+            limiter.check(Level::Error, "ui", "e", base + Duration::from_secs(12)),
             RateDecision::Suppress
         );
-        // After window resets, line is emitted with suppressed count.
         assert_eq!(
-            limiter.check(Level::Error, "ui", "third", base + Duration::from_secs(11)),
+            limiter.check(Level::Error, "ui", "f", base + Duration::from_secs(22)),
             RateDecision::Emit {
-                suppressed_before: 1
+                suppressed_before: 0
             }
         );
     }

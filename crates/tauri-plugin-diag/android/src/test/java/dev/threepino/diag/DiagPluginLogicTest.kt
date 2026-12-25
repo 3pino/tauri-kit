@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.atomic.AtomicInteger
 
 class DiagPluginLogicTest {
     @Test
@@ -42,47 +43,131 @@ class DiagPluginLogicTest {
     }
 
     @Test
-    fun crashHandlerDoubleInstallIsIdempotentAndWritesFile() {
+    fun crashHandlerDoubleInstallWithInterposedHandlerInvokesPreviousOnce() {
         val tmp = Files.createTempDirectory("diag-crash-test").toFile()
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         try {
-            val dummyPrev = Thread.UncaughtExceptionHandler { _, _ -> }
-            Thread.setDefaultUncaughtExceptionHandler(dummyPrev)
+            CrashHandler.resetForTest()
+            val prevCalls = AtomicInteger(0)
+            val baseHandler = Thread.UncaughtExceptionHandler { _, _ -> prevCalls.incrementAndGet() }
+            Thread.setDefaultUncaughtExceptionHandler(baseHandler)
+
             assertTrue(CrashHandler.install(tmp, "disnans", "0.2.98", "ui"))
+            val firstInstalled = Thread.getDefaultUncaughtExceptionHandler()
+            assertNotNull(firstInstalled)
+
+            // Simulate another library (e.g. AppLog.init) wrapping over CrashHandler.
+            val interposedCalls = AtomicInteger(0)
+            Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                interposedCalls.incrementAndGet()
+                firstInstalled?.uncaughtException(t, e)
+            }
+
+            // Re-installing must return false even though CrashHandler is no longer on top.
             assertFalse(CrashHandler.install(tmp, "disnans", "0.2.98", "ui"))
 
-            val entry = CrashHandler.formatEntry("2026-12-25T09:00:00.000+09:00", "disnans", "0.2.98", "ui", "main", "java.lang.IllegalStateException: test")
-            val logsDir = CrashHandler.logsDirFor(tmp, "disnans")
-            assertNotNull(logsDir)
-            CrashHandler.appendCrashEntry(logsDir!!, entry)
+            val ex = IllegalStateException("crash-body-secret")
+            Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), ex)
+
+            assertEquals(1, interposedCalls.get())
+            assertEquals(1, prevCalls.get())
+            val logsDir = CrashHandler.logsDirFor(tmp, "disnans")!!
             val saved = File(logsDir, CrashHandler.CRASH_LOG_FILE).readText(Charsets.UTF_8)
-            assertTrue(saved.contains("IllegalStateException: test"))
+            assertEquals(1, saved.split("--- crash ").size - 1)
         } finally {
+            CrashHandler.resetForTest()
             Thread.setDefaultUncaughtExceptionHandler(prev)
             tmp.deleteRecursively()
         }
     }
 
     @Test
-    fun exitReasonsRenderIncludesProcessAndExitCode() {
+    fun crashHandlerStripBodyOmitsMessageAndStack() {
+        val tmp = Files.createTempDirectory("diag-crash-strip").toFile()
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            CrashHandler.resetForTest()
+            Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+            assertTrue(CrashHandler.install(tmp, "fixplor", "0.1.77", "ui", stripBody = true))
+            val ex = IllegalStateException("/home/user/private-file.txt")
+            Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), ex)
+            val logsDir = CrashHandler.logsDirFor(tmp, "fixplor")!!
+            val saved = File(logsDir, CrashHandler.CRASH_LOG_FILE).readText(Charsets.UTF_8)
+            assertTrue(saved.contains("exception: IllegalStateException"))
+            assertTrue(saved.contains("body: (omitted)"))
+            assertFalse(saved.contains("private-file.txt"))
+        } finally {
+            CrashHandler.resetForTest()
+            Thread.setDefaultUncaughtExceptionHandler(prev)
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeLogWritesDeduplicatesAndClears() {
+        val tmp = Files.createTempDirectory("diag-native-log").toFile()
+        try {
+            NativeLog.clear()
+            NativeLog.initDir(tmp, processTag = "core", maxBytes = 64 * 1024)
+            NativeLog.i("notify", "service started")
+            NativeLog.w("notify", "retrying")
+            NativeLog.w("notify", "retrying")
+            NativeLog.w("notify", "retrying")
+            val content = NativeLog.read()
+            assertTrue(content.contains("I [notify] [core] service started"))
+            assertEquals(1, content.split("retrying").size - 1)
+
+            NativeLog.clear()
+            assertEquals("", NativeLog.read())
+        } finally {
+            NativeLog.clear()
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun diagSectionsCollectsSortedAndIsolatesErrors() {
+        DiagSections.clearForTest()
+        try {
+            DiagSections.register("zebra") { "last section" }
+            DiagSections.register("alpha") { "first section" }
+            DiagSections.register("broken") { throw RuntimeException("boom") }
+            val collected = DiagSections.collectWith { provider ->
+                @Suppress("UNCHECKED_CAST")
+                (provider as Function1<Any?, String?>).invoke(null)
+            }
+            assertEquals(listOf("alpha", "broken", "zebra"), collected.map { it.title })
+            assertEquals("first section", collected[0].body)
+            assertTrue(collected[1].body.contains("read failed: RuntimeException"))
+            assertEquals("last section", collected[2].body)
+        } finally {
+            DiagSections.clearForTest()
+        }
+    }
+
+    @Test
+    fun exitReasonsRenderIncludesProcessAndSupportsStrippingDescription() {
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
         val entry = ExitReasons.Entry(
             timeMs = 0L,
             reason = 1,
-            description = "core fatal",
+            description = "core fatal /secret/path",
             importance = 125,
             pssKb = 20480L,
             rssKb = 40960L,
             status = 2,
             processName = "dev.pinohub.app:core",
         )
-        val line = ExitReasons.renderEntry(entry, fmt)
+        val line = ExitReasons.renderEntry(entry, fmt, includeDescription = true)
         assertTrue(line.contains("EXIT_SELF exit_code=2"))
         assertTrue(line.contains("process=dev.pinohub.app:core"))
         assertTrue(line.contains("pss=20MB rss=40MB"))
-        assertTrue(line.contains("desc=\"core fatal\""))
+        assertTrue(line.contains("desc=\"core fatal /secret/path\""))
+
+        val stripped = ExitReasons.renderEntry(entry, fmt, includeDescription = false)
+        assertFalse(stripped.contains("secret/path"))
         assertEquals("(none)", ExitReasons.formatEntries(emptyList()))
     }
 

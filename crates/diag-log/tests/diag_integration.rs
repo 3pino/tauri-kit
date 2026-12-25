@@ -347,6 +347,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         app: "pinohub".to_owned(),
         version: "0.1.0".to_owned(),
         capture_backtrace: true,
+        include_body: true,
     });
 
     let res = std::panic::catch_unwind(|| {
@@ -380,6 +381,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         app: "pinohub".to_owned(),
         version: "0.1.0".to_owned(),
         capture_backtrace: false,
+        include_body: true,
     });
     let res2 = std::panic::catch_unwind(|| {
         panic!("second boom");

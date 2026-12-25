@@ -64,14 +64,21 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
       - uses: android-actions/setup-android@v4
         with:
-          # Only the SDK to compile with (no emulator, no adb)
-          packages: 'platforms;android-37.0 build-tools;36.0.0'
+          # Only the SDK and pinned NDK to compile with (no emulator, no adb)
+          packages: 'platforms;android-37.0 build-tools;36.0.0 ndk;29.0.14206865'
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - name: Check diag crates for Android
-        run: cargo check -p diag-log --target aarch64-linux-android && cargo check -p tauri-plugin-diag --no-default-features --target aarch64-linux-android
+      - name: Check diag crates for Android (including server/ring via NDK)
+        run: |
+          toolchain="$ANDROID_HOME/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$toolchain/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$toolchain/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$toolchain/aarch64-linux-android24-clang"
+          cargo check -p diag-log --target aarch64-linux-android
+          cargo check -p tauri-plugin-diag --no-default-features --target aarch64-linux-android
+          cargo check -p tauri-plugin-diag --target aarch64-linux-android
       - name: The Android library of the tauri crate
         run: |
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')

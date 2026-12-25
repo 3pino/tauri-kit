@@ -15,7 +15,8 @@ import java.util.Locale
  * in the same entry format used by `diag-log::crash` (capped at 64 KiB and 5 entries).
  *
  * Safe to call multiple times or alongside existing handlers:
- * - Already-installed [DiagUncaughtHandler] instances are never wrapped twice.
+ * - Tracked with a process-wide flag so even if another handler wraps over us between two calls
+ *   (e.g. Pinohub `AppLog.init`), we never double-install or double-record.
  * - Multi-process apps (e.g. Pinohub `:core`) share `crash.log` using a bounded advisory lock
  *   and tag each entry with the process name.
  * - Recording errors are silently swallowed and the previous handler is always invoked.
@@ -36,19 +37,27 @@ object CrashHandler {
     private val APP_ID_REGEX = Regex("^[a-z0-9-]{1,32}$")
     private val inCrashHandler = ThreadLocal.withInitial { false }
 
+    @Volatile
+    private var installed = false
+
     private class DiagUncaughtHandler(
         private val previous: Thread.UncaughtExceptionHandler?,
         private val logsDir: File,
         private val appId: String,
         private val version: String,
         private val processTag: String?,
+        private val stripBody: Boolean,
     ) : Thread.UncaughtExceptionHandler {
         override fun uncaughtException(thread: Thread, throwable: Throwable) {
             if (inCrashHandler.get() != true) {
                 inCrashHandler.set(true)
                 try {
-                    val stackTrace = runCatching { Log.getStackTraceString(throwable) }
-                        .getOrElse { "${throwable.javaClass.name}: ${throwable.message}" }
+                    val body = if (stripBody) {
+                        "exception: ${throwable.javaClass.simpleName}\nbody: (omitted)"
+                    } else {
+                        runCatching { Log.getStackTraceString(throwable) }
+                            .getOrElse { "${throwable.javaClass.name}: ${throwable.message}" }
+                    }
                     val proc = processTag ?: currentProcessTag()
                     val entry = formatEntry(
                         timestamp = formatTimestamp(System.currentTimeMillis()),
@@ -56,7 +65,7 @@ object CrashHandler {
                         version = version,
                         processTag = proc,
                         threadName = thread.name,
-                        stackTrace = stackTrace,
+                        stackTrace = body,
                     )
                     appendCrashEntry(logsDir, entry)
                 } catch (_: Throwable) {
@@ -76,7 +85,7 @@ object CrashHandler {
     }
 
     /**
-     * Installs the uncaught exception handler if not already installed on the current chain.
+     * Installs the uncaught exception handler once per process.
      * Returns `true` if a new handler was installed, `false` if already installed or `appId` invalid.
      */
     @Synchronized
@@ -85,19 +94,28 @@ object CrashHandler {
         appId: String,
         version: String,
         processTag: String? = null,
+        stripBody: Boolean = false,
     ): Boolean {
+        if (installed) return false
         val dir = logsDirFor(filesDir, appId) ?: return false
         val current = Thread.getDefaultUncaughtExceptionHandler()
-        if (current is DiagUncaughtHandler) return false
         val wrapped = DiagUncaughtHandler(
             previous = current,
             logsDir = dir,
             appId = appId,
             version = version,
             processTag = processTag?.takeIf { it.isNotBlank() },
+            stripBody = stripBody,
         )
         Thread.setDefaultUncaughtExceptionHandler(wrapped)
+        installed = true
         return true
+    }
+
+    /** Resets the process-wide installed flag (for unit tests only). */
+    @Synchronized
+    internal fun resetForTest() {
+        installed = false
     }
 
     /** Detects a short process tag (e.g. `core` for `dev.pinohub.app:core`), or null for main. */

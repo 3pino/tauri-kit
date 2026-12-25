@@ -110,6 +110,12 @@ mod platform {
     }
 }
 
+/// Returns the server information from pinohub (Android: content provider via Kotlin;
+/// PC: pinohub's config file). Usable from Rust commands and plugins such as `tauri-plugin-diag`.
+pub fn get_server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+    platform::server(app)
+}
+
 #[tauri::command]
 async fn server<R: Runtime>(app: AppHandle<R>) -> Result<Server, String> {
     platform::server(&app)

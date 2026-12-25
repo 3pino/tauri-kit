@@ -5,6 +5,7 @@ description = "Allow recording, previewing, saving, sharing, clearing, and uploa
 permissions = [
     "allow-diag-write",
     "allow-diag-write-batch",
+    "allow-diag-set-context",
     "allow-diag-build",
     "allow-diag-clear",
     "allow-diag-save",

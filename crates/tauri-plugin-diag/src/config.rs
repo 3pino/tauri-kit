@@ -4,29 +4,41 @@ use diag_log::{ExtraLog, Level, ReportSection};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tauri::{AppHandle, Runtime};
 
-/// Callback supplying the server base URL (e.g. from `tauri-plugin-pinohub`).
-pub type ServerUrlFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Runtime context passed to `tauri-plugin-diag` callbacks so apps can access
+/// `AppHandle` (e.g. `tauri_plugin_pinohub::get_server(ctx.app())`) and the resolved `logs_dir`.
+pub struct DiagHookContext<'a, R: Runtime> {
+    pub app: &'a AppHandle<R>,
+    pub logs_dir: Option<&'a Path>,
+}
+
+/// Callback supplying the server base URL (e.g. from `tauri-plugin-pinohub::get_server`).
+pub type ServerUrlFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
+
+/// Callback supplying an optional proxy URL (e.g. `socks5h://127.0.0.1:1080` for Pinohub).
+pub type ProxyUrlFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
 /// Callback supplying app-specific lines for the `===== context =====` section.
-pub type ContextFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+pub type ContextFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
 /// Callback supplying additional log sources (e.g. Pinohub `core.log` / `display.log`).
 ///
 /// Paths returned here must be trusted app paths; never forward paths from WebView JS.
-pub type ExtraLogsFn = Arc<dyn Fn() -> Vec<ExtraLog> + Send + Sync>;
+pub type ExtraLogsFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Vec<ExtraLog> + Send + Sync>;
 
 /// Callback supplying additional named report sections.
-pub type ExtraSectionsFn = Arc<dyn Fn() -> Vec<ReportSection> + Send + Sync>;
+pub type ExtraSectionsFn<R> =
+    Arc<dyn Fn(&DiagHookContext<'_, R>) -> Vec<ReportSection> + Send + Sync>;
 
 /// Callback supplying additional crash entries (e.g. Go `crash_reports/`).
-pub type CrashExtraFn = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+pub type CrashExtraFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Vec<String> + Send + Sync>;
 
-/// Callback supplying an optional non-sensitive `device` label for server uploads.
-pub type DeviceLabelFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+/// Callback supplying an optional non-sensitive `device` label for `===== app =====` and upload.
+pub type DeviceLabelFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
-/// Callback supplying an optional non-sensitive `summary` for server uploads.
-pub type SummaryFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+/// Callback supplying an optional non-sensitive `summary` for `===== app =====` and upload.
+pub type SummaryFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>, &str) -> String + Send + Sync>;
 
 /// Callback invoked before writing a log line from WebView or Rust.
 ///
@@ -35,20 +47,24 @@ pub type SummaryFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
 pub type WriteFilterFn = Arc<dyn Fn(Level, &str, &str) -> Option<(String, String)> + Send + Sync>;
 
 /// Callback invoked when the user clears diagnostic logs, allowing apps to clear extra logs.
-pub type ClearExtraFn = Arc<dyn Fn() + Send + Sync>;
+pub type ClearExtraFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) + Send + Sync>;
 
 /// Callback used to reveal a saved report file on desktop.
 pub type OpenSavedFn = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 
-/// Rate limiting and deduplication parameters for log writes.
+/// Rate limiting, deduplication, and suppression backoff parameters for log writes.
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitConfig {
     /// Identical `(level, scope, message)` lines within this window are collapsed.
     pub dedup_window: Duration,
+    /// Number of distinct recent lines remembered for deduplication (prevents A/B loops).
+    pub recent_keys: usize,
     /// Sliding/tumbling window duration for `max_lines_per_window`.
     pub window: Duration,
     /// Maximum lines actually written to disk per `window`.
     pub max_lines_per_window: usize,
+    /// Minimum intervals between suppression summary lines during sustained storms (e.g. 10s, 1m, 10m).
+    pub summary_backoff: [Duration; 3],
     /// Maximum queued log entries before new entries are dropped without blocking.
     pub queue_capacity: usize,
 }
@@ -57,16 +73,21 @@ impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
             dedup_window: Duration::from_secs(2),
+            recent_keys: 8,
             window: Duration::from_secs(10),
             max_lines_per_window: 60,
+            summary_backoff: [
+                Duration::from_secs(10),
+                Duration::from_secs(60),
+                Duration::from_secs(600),
+            ],
             queue_capacity: 512,
         }
     }
 }
 
 /// Configuration passed to [`crate::init`].
-#[derive(Clone)]
-pub struct DiagConfig {
+pub struct DiagConfig<R: Runtime = tauri::Wry> {
     /// 3pino Works app identifier (`[a-z][a-z0-9-]{0,31}`, e.g. `"pinohub"`).
     pub app_id: String,
     /// Official display name (e.g. `"Pinohub"`).
@@ -83,6 +104,9 @@ pub struct DiagConfig {
     pub install_panic_hook: bool,
     /// Install the Android `UncaughtExceptionHandler` once per process.
     pub install_android_crash_handler: bool,
+    /// Strip message, file paths, and stack traces from panic, Android crash, and exit-reason
+    /// descriptions (for strict privacy apps such as Fixplor).
+    pub strip_crash_body: bool,
     /// Optional Android process tag (e.g. `"ui"` or `"core"`).
     pub android_process_tag: Option<String>,
     /// Notification channel IDs inspected in Android device state.
@@ -94,28 +118,62 @@ pub struct DiagConfig {
     /// Rate limit and queue settings for the background writer thread.
     pub rate_limit: RateLimitConfig,
     /// Server URL resolver. When `None`, server upload is disabled.
-    pub server_url: Option<ServerUrlFn>,
+    pub server_url: Option<ServerUrlFn<R>>,
+    /// Optional proxy URL resolver (e.g. `socks5h://127.0.0.1:<port>` for Pinohub).
+    pub proxy_url: Option<ProxyUrlFn<R>>,
     /// App-specific context section provider.
-    pub context: Option<ContextFn>,
+    pub context: Option<ContextFn<R>>,
     /// Additional trusted log files or inline logs.
-    pub extra_logs: Option<ExtraLogsFn>,
+    pub extra_logs: Option<ExtraLogsFn<R>>,
     /// Additional named report sections.
-    pub extra_sections: Option<ExtraSectionsFn>,
+    pub extra_sections: Option<ExtraSectionsFn<R>>,
     /// Additional crash records (e.g. Go crash dumps).
-    pub crash_extra: Option<CrashExtraFn>,
-    /// Optional non-sensitive device label sent to `/api/reports`.
-    pub device_label: Option<DeviceLabelFn>,
-    /// Optional non-sensitive summary builder sent to `/api/reports`.
-    pub summary_fn: Option<SummaryFn>,
+    pub crash_extra: Option<CrashExtraFn<R>>,
+    /// Optional non-sensitive device label printed in `===== app =====` and sent to `/api/reports`.
+    pub device_label: Option<DeviceLabelFn<R>>,
+    /// Optional non-sensitive summary builder printed in `===== app =====` and sent to `/api/reports`.
+    pub summary_fn: Option<SummaryFn<R>>,
     /// Optional write filter/allowlist applied before persisting entries.
     pub write_filter: Option<WriteFilterFn>,
     /// Optional hook to clear app-managed extra log files.
-    pub clear_extra: Option<ClearExtraFn>,
+    pub clear_extra: Option<ClearExtraFn<R>>,
     /// Optional hook to reveal a saved report file in the desktop file manager.
     pub open_saved: Option<OpenSavedFn>,
 }
 
-impl DiagConfig {
+impl<R: Runtime> Clone for DiagConfig<R> {
+    fn clone(&self) -> Self {
+        Self {
+            app_id: self.app_id.clone(),
+            app_name: self.app_name.clone(),
+            version: self.version.clone(),
+            multi_process: self.multi_process,
+            logs_dir_override: self.logs_dir_override.clone(),
+            home_override: self.home_override.clone(),
+            install_panic_hook: self.install_panic_hook,
+            install_android_crash_handler: self.install_android_crash_handler,
+            strip_crash_body: self.strip_crash_body,
+            android_process_tag: self.android_process_tag.clone(),
+            android_notification_channels: self.android_notification_channels.clone(),
+            max_report_bytes: self.max_report_bytes,
+            log_excerpt_bytes: self.log_excerpt_bytes,
+            rate_limit: self.rate_limit,
+            server_url: self.server_url.clone(),
+            proxy_url: self.proxy_url.clone(),
+            context: self.context.clone(),
+            extra_logs: self.extra_logs.clone(),
+            extra_sections: self.extra_sections.clone(),
+            crash_extra: self.crash_extra.clone(),
+            device_label: self.device_label.clone(),
+            summary_fn: self.summary_fn.clone(),
+            write_filter: self.write_filter.clone(),
+            clear_extra: self.clear_extra.clone(),
+            open_saved: self.open_saved.clone(),
+        }
+    }
+}
+
+impl<R: Runtime> DiagConfig<R> {
     /// Creates a configuration with standard defaults (single-process, panic hook enabled,
     /// Android crash handler enabled, no server URL).
     pub fn new(
@@ -132,12 +190,14 @@ impl DiagConfig {
             home_override: None,
             install_panic_hook: true,
             install_android_crash_handler: true,
+            strip_crash_body: false,
             android_process_tag: None,
             android_notification_channels: Vec::new(),
             max_report_bytes: diag_log::MAX_REPORT_BYTES,
             log_excerpt_bytes: diag_log::DEFAULT_LOG_EXCERPT_BYTES,
             rate_limit: RateLimitConfig::default(),
             server_url: None,
+            proxy_url: None,
             context: None,
             extra_logs: None,
             extra_sections: None,
@@ -175,6 +235,13 @@ impl DiagConfig {
         self
     }
 
+    /// Strips message bodies, source file locations, and stack traces from panic, Android crash,
+    /// and exit-reason descriptions (for apps such as Fixplor).
+    pub fn strip_crash_body(mut self, enabled: bool) -> Self {
+        self.strip_crash_body = enabled;
+        self
+    }
+
     pub fn android_process_tag(mut self, tag: impl Into<String>) -> Self {
         self.android_process_tag = Some(tag.into());
         self
@@ -202,15 +269,23 @@ impl DiagConfig {
 
     pub fn server_url<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Option<String> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync + 'static,
     {
         self.server_url = Some(Arc::new(f));
         self
     }
 
+    pub fn proxy<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync + 'static,
+    {
+        self.proxy_url = Some(Arc::new(f));
+        self
+    }
+
     pub fn context<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Option<String> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync + 'static,
     {
         self.context = Some(Arc::new(f));
         self
@@ -218,7 +293,7 @@ impl DiagConfig {
 
     pub fn extra_logs<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Vec<ExtraLog> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Vec<ExtraLog> + Send + Sync + 'static,
     {
         self.extra_logs = Some(Arc::new(f));
         self
@@ -226,7 +301,7 @@ impl DiagConfig {
 
     pub fn extra_sections<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Vec<ReportSection> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Vec<ReportSection> + Send + Sync + 'static,
     {
         self.extra_sections = Some(Arc::new(f));
         self
@@ -234,7 +309,7 @@ impl DiagConfig {
 
     pub fn crash_extra<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Vec<String> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Vec<String> + Send + Sync + 'static,
     {
         self.crash_extra = Some(Arc::new(f));
         self
@@ -242,7 +317,7 @@ impl DiagConfig {
 
     pub fn device_label<F>(mut self, f: F) -> Self
     where
-        F: Fn() -> Option<String> + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync + 'static,
     {
         self.device_label = Some(Arc::new(f));
         self
@@ -250,7 +325,7 @@ impl DiagConfig {
 
     pub fn summary<F>(mut self, f: F) -> Self
     where
-        F: Fn(&str) -> String + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>, &str) -> String + Send + Sync + 'static,
     {
         self.summary_fn = Some(Arc::new(f));
         self
@@ -266,7 +341,7 @@ impl DiagConfig {
 
     pub fn clear_extra<F>(mut self, f: F) -> Self
     where
-        F: Fn() + Send + Sync + 'static,
+        F: Fn(&DiagHookContext<'_, R>) + Send + Sync + 'static,
     {
         self.clear_extra = Some(Arc::new(f));
         self

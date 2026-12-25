@@ -103,6 +103,10 @@ pub struct ReportInput {
     pub extra_sections: Vec<ReportSection>,
     pub max_bytes: usize,
     pub home_override: Option<String>,
+    /// Optional non-sensitive `device` label printed in `===== app =====` and sent to the server.
+    pub device: Option<String>,
+    /// Optional non-sensitive `summary` printed in `===== app =====` and sent to the server.
+    pub summary: Option<String>,
 }
 
 impl ReportInput {
@@ -118,6 +122,8 @@ impl ReportInput {
             extra_sections: Vec::new(),
             max_bytes: MAX_REPORT_BYTES,
             home_override: None,
+            device: None,
+            summary: None,
         }
     }
 }
@@ -244,7 +250,7 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
         },
     };
 
-    let app_body = format!(
+    let mut app_body = format!(
         "schema: {}\napp: {}\nname: {}\nversion: {}\nplatform: {}\nos: {}\ncreated_at: {}\nredacted: true",
         meta.schema,
         sanitize_single_line(&meta.app),
@@ -254,6 +260,22 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
         sanitize_single_line(&meta.os),
         sanitize_single_line(&meta.created_at),
     );
+    if let Some(device) = input
+        .device
+        .as_deref()
+        .map(|d| sanitize_server_text(&redact::redact_with_home(d, home), MAX_SERVER_DEVICE_CHARS))
+        .filter(|d| !d.is_empty())
+    {
+        app_body.push_str(&format!("\ndevice: {device}"));
+    }
+    if let Some(summary) = input
+        .summary
+        .as_deref()
+        .map(|s| sanitize_server_text(&redact::redact_with_home(s, home), MAX_SERVER_SUMMARY_CHARS))
+        .filter(|s| !s.is_empty())
+    {
+        app_body.push_str(&format!("\nsummary: {summary}"));
+    }
 
     let context_raw = input
         .context

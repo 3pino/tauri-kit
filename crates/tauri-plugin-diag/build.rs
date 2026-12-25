@@ -4,6 +4,7 @@
 const COMMANDS: &[&str] = &[
     "diag_write",
     "diag_write_batch",
+    "diag_set_context",
     "diag_build",
     "diag_clear",
     "diag_save",

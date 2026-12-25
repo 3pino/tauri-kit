@@ -62,6 +62,7 @@ object ExitReasons {
     fun renderEntry(
         entry: Entry,
         formatter: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US),
+        includeDescription: Boolean = true,
     ): String {
         val sb = StringBuilder()
         sb.append(formatter.format(Date(entry.timeMs)))
@@ -76,15 +77,15 @@ object ExitReasons {
         if (entry.processName.isNotBlank()) {
             sb.append(" process=").append(entry.processName)
         }
-        if (entry.description.isNotBlank()) {
+        if (includeDescription && entry.description.isNotBlank()) {
             sb.append(" desc=\"").append(entry.description.replace('\n', ' ')).append('"')
         }
         return sb.toString()
     }
 
     /** Formats a list of exit entries (newest first). */
-    fun formatEntries(entries: List<Entry>): String =
-        if (entries.isEmpty()) "(none)" else entries.joinToString("\n") { renderEntry(it) }
+    fun formatEntries(entries: List<Entry>, includeDescription: Boolean = true): String =
+        if (entries.isEmpty()) "(none)" else entries.joinToString("\n") { renderEntry(it, includeDescription = includeDescription) }
 
     /** Returns historical exit reasons on Android 11+, or an empty list on older versions. */
     fun list(context: Context, max: Int = DEFAULT_MAX_ENTRIES, processFilter: String? = null): List<Entry> {
@@ -117,6 +118,7 @@ object ExitReasons {
         prefsSuffix: String = "default",
         max: Int = DEFAULT_MAX_ENTRIES,
         processFilter: String? = null,
+        includeDescription: Boolean = true,
         onEntry: (String) -> Unit,
     ) {
         val safeSuffix = prefsSuffix.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "default" }
@@ -124,15 +126,15 @@ object ExitReasons {
         val seen = prefs.getLong("seen_ms", 0L)
         val fresh = list(context, max, processFilter).filter { it.timeMs > seen }.sortedBy { it.timeMs }
         if (fresh.isEmpty()) return
-        fresh.forEach { onEntry(renderEntry(it)) }
+        fresh.forEach { onEntry(renderEntry(it, includeDescription = includeDescription)) }
         prefs.edit().putLong("seen_ms", fresh.last().timeMs).apply()
     }
 
     /** Returns the formatted `exit_reasons` report section. */
-    fun report(context: Context, max: Int = DEFAULT_MAX_ENTRIES): String {
+    fun report(context: Context, max: Int = DEFAULT_MAX_ENTRIES, includeDescription: Boolean = true): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return "(Android 10 and older do not keep process exit reasons)"
         }
-        return formatEntries(list(context, max))
+        return formatEntries(list(context, max), includeDescription)
     }
 }

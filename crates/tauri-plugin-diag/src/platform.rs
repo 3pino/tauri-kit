@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 pub struct AndroidInitArgs {
     pub app_id: String,
     pub install_crash_handler: bool,
+    pub strip_crash_body: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_tag: Option<String>,
 }
@@ -29,8 +30,27 @@ pub struct AndroidDeviceStateArgs {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AndroidExitReasonsArgs {
+    pub include_description: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AndroidTextResult {
     pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidNativeSection {
+    pub title: String,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidNativeSectionsResult {
+    pub sections: Vec<AndroidNativeSection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +63,7 @@ pub struct AndroidShareArgs {
 
 /// Saves `text` directly under `downloads_dir` using `filename` (`<app>-log-YYYYMMDD-HHMMSS.txt`).
 ///
-/// If a file with the same name already exists, appends `-2`, `-3`, ... before `.txt`.
+/// If a file with the same name already exists, appends `-1`, `-2`, ... before `.txt`.
 pub fn save_unique_file(downloads_dir: &Path, filename: &str, text: &str) -> Result<PathBuf, String> {
     use std::fs::{self, OpenOptions};
     use std::io::Write;
@@ -121,8 +141,8 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 #[cfg(target_os = "android")]
 pub mod android {
     use super::{
-        AndroidDeviceStateArgs, AndroidInitArgs, AndroidInitResult, AndroidShareArgs,
-        AndroidTextResult,
+        AndroidDeviceStateArgs, AndroidExitReasonsArgs, AndroidInitArgs, AndroidInitResult,
+        AndroidNativeSection, AndroidNativeSectionsResult, AndroidShareArgs, AndroidTextResult,
     };
     use tauri::{plugin::PluginHandle, AppHandle, Manager, Runtime};
 
@@ -150,13 +170,39 @@ pub mod android {
         Ok(res.text)
     }
 
-    pub fn exit_reasons<R: Runtime>(app: &AppHandle<R>) -> Result<String, String> {
+    pub fn exit_reasons<R: Runtime>(
+        app: &AppHandle<R>,
+        include_description: bool,
+    ) -> Result<String, String> {
         let res: AndroidTextResult = app
             .state::<AndroidHandle<R>>()
             .0
-            .run_mobile_plugin("exitReasons", ())
+            .run_mobile_plugin(
+                "exitReasons",
+                AndroidExitReasonsArgs {
+                    include_description,
+                },
+            )
             .map_err(|e| e.to_string())?;
         Ok(res.text)
+    }
+
+    pub fn native_sections<R: Runtime>(
+        app: &AppHandle<R>,
+    ) -> Result<Vec<AndroidNativeSection>, String> {
+        let res: AndroidNativeSectionsResult = app
+            .state::<AndroidHandle<R>>()
+            .0
+            .run_mobile_plugin("nativeSections", ())
+            .map_err(|e| e.to_string())?;
+        Ok(res.sections)
+    }
+
+    pub fn clear_native<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+        app.state::<AndroidHandle<R>>()
+            .0
+            .run_mobile_plugin("clearNative", ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn share<R: Runtime>(
