@@ -402,7 +402,8 @@ fn run_writer_loop(
                         );
                     }
                     let text = if repeated > 0 {
-                        format!("{message} (repeated {repeated} more times)")
+                        // In front so that truncating a long line keeps the count.
+                        format!("(repeated {repeated} more times) {message}")
                     } else {
                         message
                     };

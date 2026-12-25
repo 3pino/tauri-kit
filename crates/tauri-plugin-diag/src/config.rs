@@ -7,7 +7,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Runtime};
 
 /// Runtime context passed to `tauri-plugin-diag` callbacks so apps can access
-/// `AppHandle` (e.g. `tauri_plugin_pinohub::get_server(ctx.app())`) and the resolved `logs_dir`.
+/// `AppHandle` (e.g. `tauri_plugin_pinohub::get_server(ctx.app)`) and the resolved `logs_dir`.
 pub struct DiagHookContext<'a, R: Runtime> {
     pub app: &'a AppHandle<R>,
     pub logs_dir: Option<&'a Path>,
