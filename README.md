@@ -13,6 +13,7 @@
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスを尋ねる（Android は Pinohub に、PC は設定ファイル）。Android では、Pinohub が渡す通知を受ける |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
+| [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
@@ -268,6 +269,17 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 | --- | --- | --- |
 | `claim_request` | `{ requestId, nonce }` | `boolean`（要求の処理を始めてよいか） |
 | `submit_result` | `{ requestId, nonce, payload }` | なし |
+
+## diag-log の使い方
+
+Tauri に依存しない診断ログのクレートです。保存先は `app-paths` の `logs/` を使います。`secrets/` 配下のファイルとシンボリックリンクは読み書きしません。
+
+- 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他、既定の待ち上限 200 ms）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。
+- 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
+- `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
+- `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
+- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、別スレッドでの記号化待ちは 500 ms で打ち切ります（ただし元の標準 panic 処理が同じ内部ロックを待つ場合があります）。
+- 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
 
 ## 開発
 

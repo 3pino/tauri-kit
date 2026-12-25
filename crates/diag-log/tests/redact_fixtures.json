@@ -1,0 +1,210 @@
+{
+  "home_unix": "/home/alice",
+  "home_windows": "C:\\Users\\alice",
+  "cases": [
+    {
+      "name": "unix_home_replaced_without_hitting_sibling",
+      "home": "unix",
+      "input": "path=/home/alice/docs sibling=/home/alice2/docs exact=/home/alice",
+      "expected": "path=~/docs sibling=/home/alice2/docs exact=~"
+    },
+    {
+      "name": "windows_home_backslash_and_slash",
+      "home": "windows",
+      "input": "C:\\Users\\alice\\file.txt and C:/Users/alice/other.txt and C:\\Users\\alice2\\keep.txt",
+      "expected": "~\\file.txt and ~/other.txt and C:\\Users\\alice2\\keep.txt"
+    },
+    {
+      "name": "windows_home_case_insensitive_and_non_ident_boundaries",
+      "home": "windows",
+      "input": "c:\\users\\alice\\a.txt C:\\Users\\alice.txt C:\\Users\\alice`foo C:\\Users\\alice|bar C:\\Users\\aliceのフォルダ",
+      "expected": "~\\a.txt ~.txt ~`foo ~|bar ~のフォルダ"
+    },
+    {
+      "name": "windows_home_json_escaped_and_double_escaped",
+      "home": "windows",
+      "input": "{\"path\":\"C:\\\\Users\\\\alice\\\\data.json\",\"nested\":\"C:\\\\\\\\Users\\\\\\\\alice\\\\\\\\inner.json\"}",
+      "expected": "{\"path\":\"~\\\\data.json\",\"nested\":\"~\\\\\\\\inner.json\"}"
+    },
+    {
+      "name": "json_secret_keys",
+      "home": null,
+      "input": "{\"auth_key\":\"k1\",\"password\":\"p1\",\"passwd\":\"p2\",\"pwd\":\"p3\",\"secret\":\"s1\",\"api_secret\":\"s2\",\"token\":\"t1\",\"access_token\":\"t2\",\"refresh_token\":\"t3\",\"api_key\":\"a1\",\"apikey\":\"a2\",\"cookie\":\"c1=v1\",\"authorization\":\"Bearer short\",\"private_key\":\"pk1\",\"signing_key\":\"sk1\",\"session_id\":\"sid1\",\"username\":\"alice\",\"app\":\"pinohub\"}",
+      "expected": "{\"auth_key\":\"[REDACTED]\",\"password\":\"[REDACTED]\",\"passwd\":\"[REDACTED]\",\"pwd\":\"[REDACTED]\",\"secret\":\"[REDACTED]\",\"api_secret\":\"[REDACTED]\",\"token\":\"[REDACTED]\",\"access_token\":\"[REDACTED]\",\"refresh_token\":\"[REDACTED]\",\"api_key\":\"[REDACTED]\",\"apikey\":\"[REDACTED]\",\"cookie\":\"[REDACTED]\",\"authorization\":\"[REDACTED]\",\"private_key\":\"[REDACTED]\",\"signing_key\":\"[REDACTED]\",\"session_id\":\"[REDACTED]\",\"username\":\"[REDACTED]\",\"app\":\"pinohub\"}"
+    },
+    {
+      "name": "unclosed_json_password_eof",
+      "home": null,
+      "input": "{\"password\":\"hunter2secret",
+      "expected": "{\"password\":\"[REDACTED]"
+    },
+    {
+      "name": "unclosed_json_token_before_newline",
+      "home": null,
+      "input": "{\"token\":\"abc123\nnext line",
+      "expected": "{\"token\":\"[REDACTED]\nnext line"
+    },
+    {
+      "name": "unclosed_bracket_and_contraction_do_not_swallow_next_lines",
+      "home": null,
+      "input": "password=[REDA\n2026-12-25T09:00:00.000+09:00 I [app] line2\ntoken: {err: can't open}\n2026-12-25T09:00:01.000+09:00 I [app] line3",
+      "expected": "password=[REDACTED]\n2026-12-25T09:00:00.000+09:00 I [app] line2\ntoken: [REDACTED]\n2026-12-25T09:00:01.000+09:00 I [app] line3"
+    },
+    {
+      "name": "camel_case_and_tailscale_secret_keys",
+      "home": null,
+      "input": "{\"exitPassword\":\"ep1\",\"exitUser\":\"eu1\",\"deviceToken\":\"dt1\",\"clientSecret\":\"cs1\",\"sessionToken\":\"st1\",\"idToken\":\"it1\",\"passphrase\":\"pp1\",\"secret_key\":\"sk1\",\"secret_access_key\":\"sak1\",\"private_machine_key\":\"pmk1\",\"credential\":\"cr1\",\"PrivateNodeKey\":\"privkey:0123456789abcdef\"}",
+      "expected": "{\"exitPassword\":\"[REDACTED]\",\"exitUser\":\"[REDACTED]\",\"deviceToken\":\"[REDACTED]\",\"clientSecret\":\"[REDACTED]\",\"sessionToken\":\"[REDACTED]\",\"idToken\":\"[REDACTED]\",\"passphrase\":\"[REDACTED]\",\"secret_key\":\"[REDACTED]\",\"secret_access_key\":\"[REDACTED]\",\"private_machine_key\":\"[REDACTED]\",\"credential\":\"[REDACTED]\",\"PrivateNodeKey\":\"[REDACTED]\"}"
+    },
+    {
+      "name": "env_plurals_and_rust_wrappers",
+      "home": null,
+      "input": "TS_AUTHKEY=myauthkey PGPASSWORD=mypgpass accessKey=myaccess tokens=[\"a1\",\"b2\"] ApiKeys=[\"k1\"] password: Ok(\"s3cr3t\") token: String(\"tok1\")",
+      "expected": "TS_AUTHKEY=[REDACTED] PGPASSWORD=[REDACTED] accessKey=[REDACTED] tokens=[REDACTED] ApiKeys=[REDACTED] password: Ok(\"[REDACTED]\") token: String(\"[REDACTED]\")"
+    },
+    {
+      "name": "escaped_json_secret_key",
+      "home": null,
+      "input": "payload=\\\"token\\\":\\\"secret123\\\"",
+      "expected": "payload=\\\"token\\\":\\\"[REDACTED]\\\""
+    },
+    {
+      "name": "nested_escaped_json_inner_quote_and_two_levels",
+      "home": null,
+      "input": "{\\\"password\\\": \\\"ab\\\\\\\"cdSECRET\\\"} and \\\\\\\"password\\\\\\\":\\\\\\\"xy\\\\\\\\\\\\\\\"zwSECRET\\\\\\\"",
+      "expected": "{\\\"password\\\": \\\"[REDACTED]\\\"} and \\\\\\\"password\\\\\\\":\\\\\\\"[REDACTED]\\\\\\\""
+    },
+    {
+      "name": "kv_equals_secret_keys",
+      "home": null,
+      "input": "passwd=abc pwd=def secret=ghi api_secret=jkl access_token=mno refresh_token=pqr apikey=stu private_key=vwx signing_key=yz1 session_id=234 db_password=s3cr3t;host=localhost",
+      "expected": "passwd=[REDACTED] pwd=[REDACTED] secret=[REDACTED] api_secret=[REDACTED] access_token=[REDACTED] refresh_token=[REDACTED] apikey=[REDACTED] private_key=[REDACTED] signing_key=[REDACTED] session_id=[REDACTED] db_password=[REDACTED];host=localhost"
+    },
+    {
+      "name": "authorization_equals_basic_and_multiword_password",
+      "home": null,
+      "input": "authorization=Basic dXNlcjpwYXNz\npassword=correct horse\npassword=ab;cd",
+      "expected": "authorization=[REDACTED]\npassword=[REDACTED]\npassword=[REDACTED]"
+    },
+    {
+      "name": "rust_debug_some_and_containers",
+      "home": null,
+      "input": "token: Some(\"abc123secret\") password=[abc] secret={xyz} {\"token\":[\"s1\",\"s2\"]}",
+      "expected": "token: Some(\"[REDACTED]\") password=[REDACTED] secret=[REDACTED] {\"token\":[REDACTED]}"
+    },
+    {
+      "name": "pretty_json_and_yaml_next_line_value",
+      "home": null,
+      "input": "\"password\":\n  \"hunter2\"\ntoken:\n  my_next_line_secret\n2026-12-25T08:50:27.123+09:00 I [app] kept",
+      "expected": "\"password\":\n  \"[REDACTED]\"\ntoken:\n  [REDACTED]\n2026-12-25T08:50:27.123+09:00 I [app] kept"
+    },
+    {
+      "name": "pem_private_key_multiline",
+      "home": null,
+      "input": "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\nsecretbody\n-----END OPENSSH PRIVATE KEY-----\nafter",
+      "expected": "before\n[REDACTED]\nafter"
+    },
+    {
+      "name": "pem_private_key_truncated_and_inline_keep_next_lines",
+      "home": null,
+      "input": "pem parse: expected -----BEGIN PRIVATE KEY----- header\n2026-12-25T09:00:00.000+09:00 I [app] next1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n2026-12-25T09:00:01.000+09:00 I [app] next2",
+      "expected": "pem parse: expected [REDACTED]\n2026-12-25T09:00:00.000+09:00 I [app] next1\n[REDACTED]\n2026-12-25T09:00:01.000+09:00 I [app] next2"
+    },
+    {
+      "name": "header_style_authorization_and_cookie",
+      "home": null,
+      "input": "Authorization: Bearer abcdef1234567890\nSet-Cookie: sid=xyz; HttpOnly\nx-api-key: sk_live_abcdef",
+      "expected": "Authorization: [REDACTED]\nSet-Cookie: [REDACTED]\nx-api-key: [REDACTED]"
+    },
+    {
+      "name": "standalone_bearer_basic_privkey_jwt_and_tskey",
+      "home": null,
+      "input": "hdr=Bearer abcdef1234567890 tuple=(\"authorization\", \"Basic dXNlcjpwYXNz\") node=privkey:abcdef0123456789 jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U ts=tskey-auth-k123456CNTRL-abcdefghijk",
+      "expected": "hdr=Bearer [REDACTED] tuple=(\"authorization\", \"Basic [REDACTED]\") node=privkey:[REDACTED] jwt=[REDACTED] ts=[REDACTED]"
+    },
+    {
+      "name": "url_credentials_and_query_params",
+      "home": null,
+      "input": "url=https://alice:s3cr3t@example.com:8443/api?token=abc&api%5Fkey=xyz&page=2&keyword=rust#sig=s99",
+      "expected": "url=https://[REDACTED]@example.com:8443/api?token=[REDACTED]&api%5Fkey=[REDACTED]&page=2&keyword=rust#sig=[REDACTED]"
+    },
+    {
+      "name": "url_unencoded_chars_schemeless_relative_query_and_tailscale_login",
+      "home": null,
+      "input": "smb://alice:p/w#1?2'3@nas.local/share user:pw@host.local /ws?session=abc123&page=2 https://login.tailscale.com/a/abc123def",
+      "expected": "smb://[REDACTED]@nas.local/share [REDACTED]@host.local /ws?session=[REDACTED]&page=2 https://login.tailscale.com/a/[REDACTED]"
+    },
+    {
+      "name": "protocol_relative_url_credentials",
+      "home": null,
+      "input": "src=//bob:secret@cdn.example.com/file?key=k123",
+      "expected": "src=//[REDACTED]@cdn.example.com/file?key=[REDACTED]"
+    },
+    {
+      "name": "url_empty_sensitive_param_preserved",
+      "home": null,
+      "input": "https://example.com/cb?token=&state=ok",
+      "expected": "https://example.com/cb?token=&state=ok"
+    },
+    {
+      "name": "json_escaped_quote_in_secret",
+      "home": null,
+      "input": "{\"password\":\"a\\\"b\",\"ok\":true}",
+      "expected": "{\"password\":\"[REDACTED]\",\"ok\":true}"
+    },
+    {
+      "name": "no_over_redaction_normal_prose",
+      "home": null,
+      "input": "The password must contain at least 8 characters and a token expires soon. Contact alice@example.com about username policy and basic configuration or Basic Information.",
+      "expected": "The password must contain at least 8 characters and a token expires soon. Contact alice@example.com about username policy and basic configuration or Basic Information."
+    },
+    {
+      "name": "no_over_redaction_schemeless_labels_versions_hosts_and_basic_prose",
+      "home": null,
+      "input": "from:alice@example.com pkg:npm@1.2.3 device:pixel@tailnet.ts.net git:main@origin.example url=http://h:1,mail=a@b.co basic GStreamer pipeline basic PipeWire node",
+      "expected": "from:alice@example.com pkg:npm@1.2.3 device:pixel@tailnet.ts.net git:main@origin.example url=http://h:1,mail=a@b.co basic GStreamer pipeline basic PipeWire node"
+    },
+    {
+      "name": "no_over_redaction_single_word_non_password_values",
+      "home": null,
+      "input": "failed to read token: No such file or directory (os error 2)\ninvalid token: expected 3 parts but got 2\nsecret: not found\ncredentials: loaded from keyring in 12ms",
+      "expected": "failed to read token: [REDACTED] such file or directory (os error 2)\ninvalid token: [REDACTED] 3 parts but got 2\nsecret: [REDACTED] found\ncredentials: [REDACTED] from keyring in 12ms"
+    },
+    {
+      "name": "no_over_redaction_log_metadata_and_keys",
+      "home": null,
+      "input": "2026-12-25T08:50:27.123+09:00 I [auth] token refreshed; password_required=true; auth_key_len: 32; max_tokens: 4096; token_count=12; keyevent=down; key=Enter; modifier=Ctrl",
+      "expected": "2026-12-25T08:50:27.123+09:00 I [auth] token refreshed; password_required=true; auth_key_len: 32; max_tokens: 4096; token_count=12; keyevent=down; key=Enter; modifier=Ctrl"
+    },
+    {
+      "name": "no_over_redaction_null_bool_empty_and_redacted",
+      "home": null,
+      "input": "{\"password\": null, \"token\": false, \"auth_key\": true, \"api_key\": \"\", \"cookie\": \"***\", \"secret\": \"[REDACTED]\"}",
+      "expected": "{\"password\": null, \"token\": false, \"auth_key\": true, \"api_key\": \"\", \"cookie\": \"***\", \"secret\": \"[REDACTED]\"}"
+    },
+    {
+      "name": "no_over_redaction_short_bearer_and_prefixes",
+      "home": null,
+      "input": "Bearer short Bearer 123456789012345 eyJshort.eyJshort.sig prefix tskey- is documented",
+      "expected": "Bearer short Bearer 123456789012345 eyJshort.eyJshort.sig prefix tskey- is documented"
+    },
+    {
+      "name": "no_over_redaction_code_and_comments",
+      "home": null,
+      "input": "auth::token::verify(x) if password == \"check\" // comment mentioning user@example.com mailto:alice@example.com",
+      "expected": "auth::token::verify(x) if password == \"check\" // comment mentioning user@example.com mailto:alice@example.com"
+    },
+    {
+      "name": "no_over_redaction_ordinary_japanese_prose",
+      "home": null,
+      "input": "設定画面を開き、接続状態を確認しました。サーバーからの応答は正常です。",
+      "expected": "設定画面を開き、接続状態を確認しました。サーバーからの応答は正常です。"
+    },
+    {
+      "name": "no_over_redaction_japanese_and_redacted_mixed",
+      "home": null,
+      "input": "日本語のエラーログ: 接続できませんでした (retry=3, status=503) password=秘密の言葉",
+      "expected": "日本語のエラーログ: 接続できませんでした (retry=3, status=503) password=[REDACTED]"
+    }
+  ]
+}
