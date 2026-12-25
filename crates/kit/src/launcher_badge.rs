@@ -262,6 +262,23 @@ mod tests {
 
     const IDS: [&str; 2] = ["pinohub.desktop", "pinohub-app.desktop"];
 
+    /// A bus for the test alone, without the system's service files and AppArmor check (a sandbox may not let
+    /// dbus-daemon ask AppArmor, and then every call fails).
+    const BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <apparmor mode="disabled"/>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
     struct Bus {
         daemon: Child,
         address: String,
@@ -269,15 +286,20 @@ mod tests {
 
     impl Bus {
         fn start() -> Self {
+            let config = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(config.path(), BUS_CONFIG).unwrap();
             let mut daemon = Command::new("dbus-daemon")
-                .args(["--session", "--nofork", "--print-address=1"])
+                .arg(format!("--config-file={}", config.path().display()))
+                .args(["--nofork", "--print-address=1"])
                 .stdout(Stdio::piped())
                 .spawn()
                 .expect("dbus-daemon: the tests need a bus of their own");
+            // The address is printed once the config is read, so the file can go afterwards
             let mut address = String::new();
             BufReader::new(daemon.stdout.take().unwrap())
                 .read_line(&mut address)
                 .unwrap();
+            assert!(!address.trim().is_empty(), "dbus-daemon did not start");
             Self {
                 daemon,
                 address: address.trim().to_owned(),
