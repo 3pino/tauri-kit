@@ -6,7 +6,7 @@
 
 | クレート | 役目 |
 | --- | --- |
-| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元 |
+| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元・アイコンの件数のバッジ（Linux） |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
@@ -51,6 +51,24 @@ tauri::Builder::default()
 - `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。非原子的な書き込みで、空の従来の設定フォルダが作られる場合がある
 - `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）。`update_jsonc_field` は、`on_change` の中からは呼ばない
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
+
+### アイコンの件数のバッジ（Linux）
+
+タスクバーとドックのアイコンに件数を出し、0 で消します。Linux 以外では何もしません。
+
+```rust
+#[cfg(any(windows, target_os = "linux"))]
+let builder = builder.plugin(tauri_kit::launcher_badge::plugin(&["disnans.desktop", "disnans-app.desktop"]));
+
+// 件数が変わるたびに呼びます。待たずに戻ります
+tauri_kit::launcher_badge::set(&app, count);
+```
+
+- 名前には、`.deb` が入れる `.desktop` を両方渡します。`<productName>.desktop`（アプリのメニューからピン留めしたアイコン）と、`<実行ファイル名>.desktop`（起動中のウィンドウと、そこからピン留めしたアイコン）です
+- KDE Plasma のタスクマネージャーや Ubuntu の Dock など、Unity の LauncherEntry を読むタスクバーとドックに出ます。それ以外では何も出ません。`libunity` と権限の追加は要りません
+- アプリが終了すると（異常終了でも）消えます。plasmashell を再起動したときは、自動で送り直します
+- 件数は保存しないので、起動のたびに `set` します。ウィンドウを閉じても、アプリが動いている間は残ります
+- KDE の通知の設定でタスクマネージャーのバッジをオフにしている場合と、通知を一時停止している間は出ません
 
 ## apk-updater の使い方
 

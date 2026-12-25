@@ -19,6 +19,7 @@
 pub use app_paths;
 #[cfg(desktop)]
 pub mod config_watch;
+pub mod launcher_badge;
 pub mod platform;
 
 use std::path::PathBuf;
