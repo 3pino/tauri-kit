@@ -1,6 +1,7 @@
 package dev.threepino.diag
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.io.RandomAccessFile
@@ -135,15 +136,21 @@ object NativeLog {
     /** Writes the counts of repeated lines that are still pending in this process. */
     fun flush() {
         val dir = logsDir ?: return
-        val nowMs = System.currentTimeMillis()
+        val elapsedMs = monotonicMs()
         val pending = synchronized(rateLock) {
-            recent.forEach { report(it, nowMs) }
+            recent.forEach { report(it, elapsedMs) }
             takeSummaries()
         }
         if (pending.isNotEmpty()) {
+            val nowMs = System.currentTimeMillis()
             appendRaw(dir, pending.joinToString("") { formatSummary(nowMs, it) })
         }
     }
+
+    /** For intervals: the wall clock can jump. Includes deep sleep (`nanoTime` in JVM tests). */
+    private fun monotonicMs(): Long =
+        runCatching { SystemClock.elapsedRealtime() }.getOrNull()?.takeIf { it > 0 }
+            ?: (System.nanoTime() / 1_000_000)
 
     /** Pure formatter matching `diag-log` ISO 8601 line format, with optional indented stack trace. */
     fun formatLine(
@@ -206,9 +213,15 @@ object NativeLog {
     /**
      * Decides whether to write a line. The same line seen again is written at growing intervals
      * (10 s, 1 min, then every 10 min) with the number of times it was skipped, until it has been
-     * absent for 5 minutes.
+     * absent for 5 minutes. `variant` separates lines that read the same but are not.
      */
-    internal fun checkRateLimit(level: Char, scope: String, message: String, nowMs: Long): Decision {
+    internal fun checkRateLimit(
+        level: Char,
+        scope: String,
+        message: String,
+        nowMs: Long,
+        variant: String = "",
+    ): Decision {
         synchronized(rateLock) {
             if (windowStartMs == Long.MIN_VALUE || nowMs - windowStartMs >= WINDOW_MS) {
                 windowStartMs = nowMs
@@ -225,7 +238,7 @@ object NativeLog {
             while (recent.isNotEmpty() && nowMs - recent.first().seenMs >= REPEAT_RESET_MS) {
                 report(recent.removeFirst(), nowMs)
             }
-            val key = "$level|$scope|$message"
+            val key = "$level\u0000$scope\u0000$message\u0000$variant"
             val existingIdx = recent.indexOfFirst { it.key == key }
             if (existingIdx >= 0) {
                 val entry = recent.removeAt(existingIdx)
@@ -311,15 +324,21 @@ object NativeLog {
             val detail = if (includeErrorMessage) ": ${error.message ?: ""}" else ""
             "$message: $type$detail"
         }
+        // Exception type and throw site of each cause: without messages, different failures can
+        // otherwise produce the same line.
+        val variant = generateSequence(error) { it.cause }
+            .take(MAX_CAUSES + 1)
+            .joinToString { "${it.javaClass.name}@${it.stackTrace.firstOrNull()}" }
+        val decision = checkRateLimit(level, scope, line, monotonicMs(), variant)
         val nowMs = System.currentTimeMillis()
-        val decision = checkRateLimit(level, scope, line, nowMs)
         val chunk = buildString {
             takeSummaries().forEach { append(formatSummary(nowMs, it)) }
             if (decision.emit) {
                 if (decision.suppressed > 0) {
                     append(formatLine(nowMs, 'W', "diag", processTag, "suppressed ${decision.suppressed} excessive log lines"))
                 }
-                val text = if (decision.repeated > 0) "$line (repeated ${decision.repeated} more times)" else line
+                // In front so that truncating a long line keeps the count.
+                val text = if (decision.repeated > 0) "(repeated ${decision.repeated} more times) $line" else line
                 val stack = error?.let { formatStackTrace(it, includeMessage = includeErrorMessage) }
                 append(formatLine(nowMs, level, scope, processTag, text, stack))
             }

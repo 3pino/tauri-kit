@@ -203,6 +203,23 @@ class DiagPluginLogicTest {
     }
 
     @Test
+    fun nativeLogKeepsSameTypeWithDifferentCause() {
+        val tmp = Files.createTempDirectory("diag-native-cause").toFile()
+        try {
+            NativeLog.clear()
+            NativeLog.initDir(tmp, maxBytes = 64 * 1024)
+            NativeLog.w("hub", "boom", IllegalStateException("a", NullPointerException()))
+            NativeLog.w("hub", "boom", IllegalStateException("a", ArithmeticException()))
+            val content = NativeLog.read()
+            assertTrue(content, content.contains("Caused by: java.lang.NullPointerException"))
+            assertTrue(content, content.contains("Caused by: java.lang.ArithmeticException"))
+        } finally {
+            NativeLog.clear()
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun nativeLogRepeatIntervalAndWindowLimitWork() {
         NativeLog.clear()
         try {
