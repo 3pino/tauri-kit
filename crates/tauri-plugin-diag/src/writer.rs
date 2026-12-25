@@ -97,13 +97,13 @@ enum WriterMsg {
 
 enum LogBackend {
     Single(SingleProcessLog),
-    Multi(MultiProcessLog),
+    Multi(Box<MultiProcessLog>),
 }
 
 impl LogBackend {
     fn open(dir: PathBuf, multi_process: bool) -> Self {
         if multi_process {
-            Self::Multi(MultiProcessLog::new(dir))
+            Self::Multi(Box::new(MultiProcessLog::new(dir)))
         } else {
             Self::Single(SingleProcessLog::new(dir))
         }
