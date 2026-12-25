@@ -275,7 +275,8 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 
 Tauri に依存しない診断ログのクレートです。保存先は `app-paths` の `logs/` を使います。`secrets/` 配下のファイルとシンボリックリンクは読み書きしません。
 
-- 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他、既定の待ち上限 200 ms）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。
+- 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他、既定の待ち上限 200 ms）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。削除の `clear_logs_dir`・`clear_multi_dir` は `crash.log` も消します。
+- `MultiProcessLog` の `secrets/` の判定は、ファイルを開くときと切り替えるときに行います。ログのファイルを作れないフォルダでは、2 行目から開き直しを待ちません。
 - 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
 - `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。

@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Active log file name for single-process apps.
@@ -229,14 +229,18 @@ const REPLACED_RETRIES: u32 = 20;
 /// Windows refuses to open a file that is just being deleted or replaced by another handle (`Access is denied`),
 /// for example while another thread rotates the log. The state ends as soon as that handle closes, so the call
 /// is made again for a short while; a lasting permission error is still returned.
-pub(crate) fn retry_while_replaced<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_while_replaced<T>(call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_up_to(REPLACED_RETRIES, call)
+}
+
+fn retry_up_to<T>(retries: u32, mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 0;
     loop {
         match call() {
             Err(e)
                 if cfg!(windows)
                     && e.kind() == io::ErrorKind::PermissionDenied
-                    && tries < REPLACED_RETRIES =>
+                    && tries < retries =>
             {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(1));
@@ -248,7 +252,11 @@ pub(crate) fn retry_while_replaced<T>(mut call: impl FnMut() -> io::Result<T>) -
 
 /// Rejects `path` if it is a symbolic link.
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
-    match retry_while_replaced(|| fs::symlink_metadata(path)) {
+    reject_symlink_retrying(path, REPLACED_RETRIES)
+}
+
+fn reject_symlink_retrying(path: &Path, retries: u32) -> Result<(), DiagError> {
+    match retry_up_to(retries, || fs::symlink_metadata(path)) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(DiagError::SymlinkForbidden(path.to_path_buf()))
         }
@@ -307,8 +315,25 @@ pub(crate) fn acquire_lock_with_timeout(path: &Path, timeout: Duration) -> Resul
     }
 }
 
-fn open_append(path: &Path) -> Result<File, DiagError> {
-    reject_symlink(path)?;
+/// Opens a log file for appending.
+///
+/// `denied` belongs to the writer and records that its last open ended in `PermissionDenied`. A folder where
+/// no file can be created answers that for every line, so while it is set each call makes one attempt without
+/// waiting; a successful open restores the retries for a file that is being rotated.
+fn open_append(path: &Path, denied: &AtomicBool) -> Result<File, DiagError> {
+    let retries = if denied.load(Ordering::Relaxed) {
+        0
+    } else {
+        REPLACED_RETRIES
+    };
+    let result = open_append_retrying(path, retries);
+    let is_denied = matches!(&result, Err(DiagError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied);
+    denied.store(is_denied, Ordering::Relaxed);
+    result
+}
+
+fn open_append_retrying(path: &Path, retries: u32) -> Result<File, DiagError> {
+    reject_symlink_retrying(path, retries)?;
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -322,7 +347,7 @@ fn open_append(path: &Path) -> Result<File, DiagError> {
         const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    Ok(retry_while_replaced(|| opts.open(path))?)
+    Ok(retry_up_to(retries, || opts.open(path))?)
 }
 
 fn open_read(path: &Path) -> Result<File, DiagError> {
@@ -459,6 +484,7 @@ pub struct SingleProcessLog {
     dir: PathBuf,
     max_file_bytes: u64,
     lock_timeout: Duration,
+    open_denied: Arc<AtomicBool>,
 }
 
 impl SingleProcessLog {
@@ -473,6 +499,7 @@ impl SingleProcessLog {
             dir: dir.into(),
             max_file_bytes: max_file_bytes.max(1),
             lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            open_denied: Arc::default(),
         }
     }
 
@@ -534,15 +561,20 @@ impl SingleProcessLog {
         let previous = self.previous_path();
         let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         // under the lock: without it, another writer may be removing the backup at this moment
-        reject_symlink(&current)?;
-        reject_symlink(&previous)?;
+        let retries = if self.open_denied.load(Ordering::Relaxed) {
+            0
+        } else {
+            REPLACED_RETRIES
+        };
+        reject_symlink_retrying(&current, retries)?;
+        reject_symlink_retrying(&previous, retries)?;
         let current_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
         if current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_file_bytes {
             let _ = fs::remove_file(&previous);
             // Ignore rename failures (e.g. Windows readers without delete share) so logging continues.
             let _ = fs::rename(&current, &previous);
         }
-        let mut file = open_append(&current)?;
+        let mut file = open_append(&current, &self.open_denied)?;
         file.write_all(line.as_bytes())?;
         Ok(())
     }
@@ -635,6 +667,7 @@ struct MultiWriterInner {
     file: Option<File>,
     written: u64,
     pruned: bool,
+    open_denied: AtomicBool,
 }
 
 /// Multi-process diagnostic log writer (for apps such as Kakiume where several host
@@ -688,6 +721,7 @@ impl MultiProcessLog {
             file: None,
             written: 0,
             pruned: false,
+            open_denied: AtomicBool::new(false),
         };
         Self {
             dir,
@@ -760,20 +794,26 @@ impl MultiProcessLog {
         }
     }
 
+    /// The `secrets/` check resolves the directory, so it runs only where a path is used (open and rotation),
+    /// not for every line: an open handle keeps writing to the file that passed the check, even if the
+    /// directory is later replaced by a symlink.
     fn append_raw(&self, line: &str) -> Result<(), DiagError> {
-        reject_secrets_path(&self.dir, Some(&self.dir))?;
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !guard.pruned {
-            guard.pruned = true;
-            let _ = app_paths::fs::ensure_dir(&guard.dir);
-            let _ = prune_multi_dir(&guard.dir, guard.config, Some(&guard.current));
-        }
         if guard.file.is_none() {
+            // before anything is created or removed in the directory
+            reject_secrets_path(&self.dir, Some(&self.dir))?;
+            if !guard.pruned {
+                guard.pruned = true;
+                let _ = app_paths::fs::ensure_dir(&guard.dir);
+                let _ = prune_multi_dir(&guard.dir, guard.config, Some(&guard.current));
+            }
             app_paths::fs::ensure_dir(&guard.dir)?;
-            let file = open_append(&guard.current)?;
+            // again, now that the directory exists and can be resolved (a parent may be a symlink)
+            reject_secrets_path(&self.dir, Some(&self.dir))?;
+            let file = open_append(&guard.current, &guard.open_denied)?;
             guard.written = file.metadata().map(|m| m.len()).unwrap_or(0);
             guard.file = Some(file);
         }
@@ -781,12 +821,13 @@ impl MultiProcessLog {
             && guard.written.saturating_add(line.len() as u64) > guard.config.max_file_bytes
         {
             guard.file = None;
+            reject_secrets_path(&self.dir, Some(&self.dir))?;
             reject_symlink(&guard.previous)?;
             reject_symlink(&guard.current)?;
             let _ = fs::remove_file(&guard.previous);
             // Ignore rename failures (e.g. Windows readers without delete share) so logging continues.
             let rotated = fs::rename(&guard.current, &guard.previous).is_ok();
-            let file = open_append(&guard.current)?;
+            let file = open_append(&guard.current, &guard.open_denied)?;
             guard.written = if rotated {
                 0
             } else {
@@ -1035,7 +1076,7 @@ pub fn read_multi_dir(dir: &Path, max_bytes: usize) -> Result<String, DiagError>
     Ok(out)
 }
 
-/// Clears all `p-*.log` files in `dir` and writes a `.cleared` cutoff timestamp so
+/// Clears all `p-*.log` files and `crash.log` in `dir` and writes a `.cleared` cutoff timestamp so
 /// still-running processes cannot re-expose lines written before the clear.
 pub fn clear_multi_dir(dir: &Path) -> Result<(), DiagError> {
     reject_secrets_path(dir, Some(dir))?;
@@ -1048,7 +1089,7 @@ pub fn clear_multi_dir(dir: &Path) -> Result<(), DiagError> {
             clear_multi_file(&path);
         }
     }
-    Ok(())
+    crate::crash::clear_crash_log(dir)
 }
 
 /// Clears single-process logs (`app.log`, `app.1.log`), `crash.log`, and any multi-process
@@ -1062,9 +1103,54 @@ pub fn clear_logs_dir(dir: &Path) -> Result<(), DiagError> {
         .flatten()
         .any(|e| is_multi_log_file(&e.path()));
     SingleProcessLog::new(dir).clear()?;
-    crate::crash::clear_crash_log(dir)?;
     if has_multi {
         clear_multi_dir(dir)?;
+    } else {
+        crate::crash::clear_crash_log(dir)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn denied_call(retries: u32) -> u32 {
+        let mut calls = 0;
+        let _ = retry_up_to(retries, || -> io::Result<()> {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        calls
+    }
+
+    #[test]
+    fn retries_only_on_windows_and_only_as_often_as_asked() {
+        assert_eq!(denied_call(0), 1);
+        let expected = if cfg!(windows) { REPLACED_RETRIES + 1 } else { 1 };
+        assert_eq!(denied_call(REPLACED_RETRIES), expected);
+    }
+
+    /// A read-only file stands in for a folder where no log file can be created.
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn a_denied_open_is_remembered_until_an_open_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.log");
+        fs::write(&path, b"").unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms.clone()).unwrap();
+        let denied = AtomicBool::new(false);
+        // root may write to a read-only file
+        if open_append(&path, &denied).is_err() {
+            assert!(denied.load(Ordering::Relaxed));
+            assert!(open_append(&path, &denied).is_err());
+            assert!(denied.load(Ordering::Relaxed));
+        }
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+        open_append(&path, &denied).unwrap();
+        assert!(!denied.load(Ordering::Relaxed));
+    }
 }

@@ -154,14 +154,66 @@ pub fn redact(text: &str) -> String {
 ///
 /// Pass `None` to skip home-directory replacement.
 pub fn redact_with_home(text: &str, home: Option<&str>) -> String {
-    let step1 = redact_pem_blocks(text);
-    let step2 = match home {
-        Some(h) => redact_home(&step1, h),
-        None => step1,
-    };
-    let step3 = redact_urls(&step2);
-    let step4 = redact_key_values(&step3);
-    redact_tokens(&step4)
+    let mut out = redact_pem_blocks(text);
+    if let Some(h) = home {
+        out = redact_home(&out, h);
+    }
+    // Each `may_contain_*` is a cheap necessary condition for its pass to change anything, so ordinary lines
+    // skip the byte-by-byte passes. Keep them in step with the passes (see `skipping_passes_changes_nothing`).
+    if may_contain_url_secret(&out) {
+        out = redact_urls(&out);
+    }
+    if may_contain_secret_pair(&out) {
+        out = redact_key_values(&out);
+    }
+    if may_contain_token(&out) {
+        out = redact_tokens(&out);
+    }
+    out
+}
+
+/// Userinfo needs `@`, a query or fragment parameter needs `=`, and a Tailscale login code needs `/a/`.
+fn may_contain_url_secret(text: &str) -> bool {
+    text.bytes().any(|c| matches!(c, b'@' | b'=')) || text.contains("/a/")
+}
+
+/// Every key in [`EXACT_SECRET_KEYS`] and [`SUFFIX_SECRET_KEYS`] contains one of these.
+const SECRET_KEY_STEMS: &[&str] = &[
+    "auth",
+    "cookie",
+    "credential",
+    "key",
+    "pass",
+    "pwd",
+    "secret",
+    "session",
+    "token",
+    "user",
+];
+
+/// A secret pair needs a `:` or `=` separator and a secret key.
+fn may_contain_secret_pair(text: &str) -> bool {
+    text.bytes().any(|c| matches!(c, b':' | b'='))
+        && SECRET_KEY_STEMS
+            .iter()
+            .any(|stem| contains_ignore_ascii_case(text, stem))
+}
+
+fn may_contain_token(text: &str) -> bool {
+    text.contains("eyJ")
+        || text.contains("tskey-")
+        || text.contains("Basic")
+        || contains_ignore_ascii_case(text, "bearer")
+        || contains_ignore_ascii_case(text, "privkey:")
+}
+
+/// `needle` must be non-empty lowercase ASCII.
+fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    let first = needle[0];
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(needle))
 }
 
 /// Returns the current process's home directory from `USERPROFILE` (Windows) or `HOME` (Unix).
@@ -330,6 +382,10 @@ pub fn redact_home(text: &str, home: &str) -> String {
     if trimmed.is_empty() || is_filesystem_root(trimmed) {
         return text.to_owned();
     }
+    // Every variant of a home path that has a separator also has one (percent-encoding keeps `/`).
+    if trimmed.contains(['/', '\\']) && !text.contains(['/', '\\']) {
+        return text.to_owned();
+    }
 
     let is_windows = trimmed.contains('\\')
         || (trimmed.len() >= 2
@@ -457,9 +513,8 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str, ascii_ci: bo
 /// - Both lexically normalized and canonicalized forms (when the path exists)
 pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
     let mut candidates = vec![normalize_lexical(path)];
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        candidates.push(canon);
-    }
+    let canon_path = std::fs::canonicalize(path).ok();
+    candidates.extend(canon_path.clone());
 
     let mut forbidden_roots: Vec<PathBuf> = Vec::new();
     if let Some(logs_dir) = known_logs_dir {
@@ -469,7 +524,13 @@ pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
                 forbidden_roots.push(parent.join("secrets"));
             }
         }
-        if let Ok(canon_logs) = std::fs::canonicalize(logs_dir) {
+        // the writers pass the logs directory as both arguments: resolve it only once
+        let canon_logs = if logs_dir == path {
+            canon_path
+        } else {
+            std::fs::canonicalize(logs_dir).ok()
+        };
+        if let Some(canon_logs) = canon_logs {
             if is_dir_name(&canon_logs, "logs") {
                 if let Some(parent) = canon_logs.parent() {
                     forbidden_roots.push(parent.join("secrets"));
@@ -1984,6 +2045,43 @@ mod tests {
         assert!(is_secret_key("accessKey"));
         assert!(is_secret_key("tokens"));
         assert!(is_secret_key("ApiKeys"));
+    }
+
+    #[test]
+    fn every_secret_key_contains_a_stem() {
+        for key in EXACT_SECRET_KEYS.iter().chain(SUFFIX_SECRET_KEYS) {
+            assert!(SECRET_KEY_STEMS.iter().any(|s| key.contains(s)), "{key}");
+        }
+    }
+
+    #[test]
+    fn skipping_passes_changes_nothing() {
+        fn all_passes(text: &str, home: &str) -> String {
+            let step = redact_home(&redact_pem_blocks(text), home);
+            redact_tokens(&redact_key_values(&redact_urls(&step)))
+        }
+        // Fragments that sit on the edges of the conditions, joined in every order of up to three.
+        const PARTS: &[&str] = &[
+            "ime", " ", "\n", ":", "=", "@", "/", "\\", "%", "?", "#", "&", "\"", "//", "://", "/a/",
+            "https", "LOGIN.tailscale.com", "example.com", "user", "pw", "Token", "PassWord", "api-Key",
+            "clientSecret", "Cookie", "BEARER ", "Basic ", "basic ", "PrivKey:", "tskey-", "eyJ",
+            "abcdefgh12345678ABCD", ".", "/home/alice", "%2Fhome%2Falice", "C:\\Users\\alice",
+        ];
+        for home in ["/home/alice", r"C:\Users\alice"] {
+            for a in PARTS {
+                for b in PARTS {
+                    for c in PARTS {
+                        for text in [format!("{a}{b}{c}"), format!("{a}{b}{c}abcdefgh12345678ABCD")] {
+                            assert_eq!(
+                                redact_with_home(&text, Some(home)),
+                                all_passes(&text, home),
+                                "{text:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
