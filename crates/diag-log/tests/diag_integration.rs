@@ -661,19 +661,31 @@ fn a_log_directory_symlinked_into_secrets_is_never_written() {
     fs::create_dir_all(&secrets).unwrap();
     let entries = || fs::read_dir(&secrets).unwrap().count();
 
-    // a symlink before the first line: the directory itself, or a parent of a directory that does not exist yet
+    // a symlink before the first line: the directory itself, or a parent of a directory that does not exist
+    // yet. Each writer gets such a directory to itself, and nothing at all may appear in `secrets/`.
     let direct = dir.path().join("direct");
     symlink(&secrets, &direct).unwrap();
-    for logs in [direct.clone(), direct.join("logs")] {
-        let writer = MultiProcessLog::new(&logs);
-        for _ in 0..2 {
-            assert!(matches!(
-                writer.info("ime", "line"),
-                Err(DiagError::SecretsPathForbidden(_))
-            ));
-        }
-        assert!(!writer.current_path().exists());
-        assert!(SingleProcessLog::new(&logs).info("app", "line").is_err());
+    let refused = |result: Result<(), DiagError>| {
+        assert!(matches!(result, Err(DiagError::SecretsPathForbidden(_))));
+        assert_eq!(entries(), 0);
+    };
+    for logs in [
+        direct.clone(),
+        direct.join("single"),
+        direct.join("a").join("logs"),
+    ] {
+        let single = SingleProcessLog::new(&logs);
+        refused(single.info("app", "first"));
+        refused(single.info("app", "second"));
+    }
+    for logs in [
+        direct.clone(),
+        direct.join("multi"),
+        direct.join("b").join("logs"),
+    ] {
+        let multi = MultiProcessLog::new(&logs);
+        refused(multi.info("ime", "first"));
+        refused(multi.info("ime", "second"));
     }
 
     // replaced by a symlink after the writer opened its file

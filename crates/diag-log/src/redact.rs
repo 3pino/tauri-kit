@@ -386,6 +386,11 @@ pub fn redact_home(text: &str, home: &str) -> String {
     if trimmed.contains(['/', '\\']) && !text.contains(['/', '\\']) {
         return text.to_owned();
     }
+    replace_home_variants(text, trimmed)
+}
+
+/// The replacement itself, for a `trimmed` home without trailing separators.
+fn replace_home_variants(text: &str, trimmed: &str) -> String {
 
     let is_windows = trimmed.contains('\\')
         || (trimmed.len() >= 2
@@ -510,10 +515,11 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str, ascii_ci: bo
 /// - Any path inside `<parent_of_logs>/secrets` when `known_logs_dir` ends in `logs`
 /// - Any path inside `<THREEPINO_WORKS_HOME>/<app>/secrets`
 /// - Any path containing `.3pino-works/<app>/secrets` or `3pino-works/<app>/secrets`
-/// - Both lexically normalized and canonicalized forms (when the path exists)
+/// - Both lexically normalized and resolved forms; for a path that does not exist yet, symlinks in its
+///   existing part are resolved, so nothing is created through a symlink into `secrets/`
 pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
     let mut candidates = vec![normalize_lexical(path)];
-    let canon_path = std::fs::canonicalize(path).ok();
+    let canon_path = resolve_existing_prefix(path);
     candidates.extend(canon_path.clone());
 
     let mut forbidden_roots: Vec<PathBuf> = Vec::new();
@@ -528,7 +534,7 @@ pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
         let canon_logs = if logs_dir == path {
             canon_path
         } else {
-            std::fs::canonicalize(logs_dir).ok()
+            resolve_existing_prefix(logs_dir)
         };
         if let Some(canon_logs) = canon_logs {
             if is_dir_name(&canon_logs, "logs") {
@@ -566,6 +572,21 @@ pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
         }
     }
     false
+}
+
+/// Canonicalizes the longest existing part of `path` and appends the rest.
+fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
+    for ancestor in path.ancestors() {
+        if let Ok(canon) = std::fs::canonicalize(ancestor) {
+            let rest = path.strip_prefix(ancestor).ok()?;
+            return Some(if rest.as_os_str().is_empty() {
+                canon
+            } else {
+                normalize_lexical(&canon.join(rest))
+            });
+        }
+    }
+    None
 }
 
 fn is_dir_name(path: &Path, expected: &str) -> bool {
@@ -2057,7 +2078,7 @@ mod tests {
     #[test]
     fn skipping_passes_changes_nothing() {
         fn all_passes(text: &str, home: &str) -> String {
-            let step = redact_home(&redact_pem_blocks(text), home);
+            let step = replace_home_variants(&redact_pem_blocks(text), home);
             redact_tokens(&redact_key_values(&redact_urls(&step)))
         }
         // Fragments that sit on the edges of the conditions, joined in every order of up to three.
@@ -2066,8 +2087,15 @@ mod tests {
             "https", "LOGIN.tailscale.com", "example.com", "user", "pw", "Token", "PassWord", "api-Key",
             "clientSecret", "Cookie", "BEARER ", "Basic ", "basic ", "PrivKey:", "tskey-", "eyJ",
             "abcdefgh12345678ABCD", ".", "/home/alice", "%2Fhome%2Falice", "C:\\Users\\alice",
+            "/home/山田 太郎", "%2Fhome%2F%E5%B1%B1%E7%94%B0%20%E5%A4%AA%E9%83%8E", "c:/users/山田 太郎",
+            "C:\\\\Users\\\\山田 太郎", "山田",
         ];
-        for home in ["/home/alice", r"C:\Users\alice"] {
+        for home in [
+            "/home/alice",
+            "/home/山田 太郎",
+            r"C:\Users\alice",
+            r"C:\Users\山田 太郎",
+        ] {
             for a in PARTS {
                 for b in PARTS {
                     for c in PARTS {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -315,20 +315,43 @@ pub(crate) fn acquire_lock_with_timeout(path: &Path, timeout: Duration) -> Resul
     }
 }
 
-/// Opens a log file for appending.
+/// Lines in a row that may wait for their open before a writer stops waiting.
+const DENIED_OPENS_BEFORE_NOT_WAITING: u32 = 3;
+
+/// Counts a writer's opens in a row that ended in `PermissionDenied`.
 ///
-/// `denied` belongs to the writer and records that its last open ended in `PermissionDenied`. A folder where
-/// no file can be created answers that for every line, so while it is set each call makes one attempt without
-/// waiting; a successful open restores the retries for a file that is being rotated.
-fn open_append(path: &Path, denied: &AtomicBool) -> Result<File, DiagError> {
-    let retries = if denied.load(Ordering::Relaxed) {
-        0
-    } else {
-        REPLACED_RETRIES
-    };
-    let result = open_append_retrying(path, retries);
-    let is_denied = matches!(&result, Err(DiagError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied);
-    denied.store(is_denied, Ordering::Relaxed);
+/// A folder where no file can be created answers that for every line, so after
+/// [`DENIED_OPENS_BEFORE_NOT_WAITING`] of them each call makes one attempt without waiting; a successful open
+/// restores the retries for a file that is being rotated. A shorter refusal (a scanner holding the file for a
+/// moment) is still waited out, line by line.
+#[derive(Debug, Default)]
+struct DeniedOpens(AtomicU32);
+
+impl DeniedOpens {
+    fn retries(&self) -> u32 {
+        if self.0.load(Ordering::Relaxed) < DENIED_OPENS_BEFORE_NOT_WAITING {
+            REPLACED_RETRIES
+        } else {
+            0
+        }
+    }
+
+    fn record<T>(&self, result: &Result<T, DiagError>) {
+        if matches!(result, Err(DiagError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied) {
+            // stays far from overflowing: nothing distinguishes counts past the limit
+            if self.retries() > 0 {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Opens a log file for appending; `denied` belongs to the writer.
+fn open_append(path: &Path, denied: &DeniedOpens) -> Result<File, DiagError> {
+    let result = open_append_retrying(path, denied.retries());
+    denied.record(&result);
     result
 }
 
@@ -484,7 +507,7 @@ pub struct SingleProcessLog {
     dir: PathBuf,
     max_file_bytes: u64,
     lock_timeout: Duration,
-    open_denied: Arc<AtomicBool>,
+    open_denied: Arc<DeniedOpens>,
 }
 
 impl SingleProcessLog {
@@ -561,11 +584,7 @@ impl SingleProcessLog {
         let previous = self.previous_path();
         let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         // under the lock: without it, another writer may be removing the backup at this moment
-        let retries = if self.open_denied.load(Ordering::Relaxed) {
-            0
-        } else {
-            REPLACED_RETRIES
-        };
+        let retries = self.open_denied.retries();
         reject_symlink_retrying(&current, retries)?;
         reject_symlink_retrying(&previous, retries)?;
         let current_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
@@ -667,7 +686,7 @@ struct MultiWriterInner {
     file: Option<File>,
     written: u64,
     pruned: bool,
-    open_denied: AtomicBool,
+    open_denied: DeniedOpens,
 }
 
 /// Multi-process diagnostic log writer (for apps such as Kakiume where several host
@@ -721,7 +740,7 @@ impl MultiProcessLog {
             file: None,
             written: 0,
             pruned: false,
-            open_denied: AtomicBool::new(false),
+            open_denied: DeniedOpens::default(),
         };
         Self {
             dir,
@@ -811,8 +830,6 @@ impl MultiProcessLog {
                 let _ = prune_multi_dir(&guard.dir, guard.config, Some(&guard.current));
             }
             app_paths::fs::ensure_dir(&guard.dir)?;
-            // again, now that the directory exists and can be resolved (a parent may be a symlink)
-            reject_secrets_path(&self.dir, Some(&self.dir))?;
             let file = open_append(&guard.current, &guard.open_denied)?;
             guard.written = file.metadata().map(|m| m.len()).unwrap_or(0);
             guard.file = Some(file);
@@ -1134,23 +1151,27 @@ mod tests {
     /// A read-only file stands in for a folder where no log file can be created.
     #[test]
     #[allow(clippy::permissions_set_readonly_false)]
-    fn a_denied_open_is_remembered_until_an_open_succeeds() {
+    fn waiting_stops_after_several_denied_opens_until_an_open_succeeds() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("app.log");
         fs::write(&path, b"").unwrap();
         let mut perms = fs::metadata(&path).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(&path, perms.clone()).unwrap();
-        let denied = AtomicBool::new(false);
+        let denied = DeniedOpens::default();
         // root may write to a read-only file
         if open_append(&path, &denied).is_err() {
-            assert!(denied.load(Ordering::Relaxed));
+            assert_eq!(denied.retries(), REPLACED_RETRIES);
+            for _ in 1..DENIED_OPENS_BEFORE_NOT_WAITING {
+                assert!(open_append(&path, &denied).is_err());
+            }
+            assert_eq!(denied.retries(), 0);
             assert!(open_append(&path, &denied).is_err());
-            assert!(denied.load(Ordering::Relaxed));
+            assert_eq!(denied.retries(), 0);
         }
         perms.set_readonly(false);
         fs::set_permissions(&path, perms).unwrap();
         open_append(&path, &denied).unwrap();
-        assert!(!denied.load(Ordering::Relaxed));
+        assert_eq!(denied.retries(), REPLACED_RETRIES);
     }
 }
