@@ -26,6 +26,9 @@ pub enum RateDecision {
 
 /// A line that has not been seen for this long is treated as new again.
 const REPEAT_RESET: Duration = Duration::from_secs(5 * 60);
+/// How long the writer thread waits for `app.lock` (held while a report reads the logs, or by another process).
+/// No caller is blocked by this wait: `enqueue` only queues. Past it, the line is lost.
+const WRITER_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REPEAT_MESSAGE_CHARS: usize = 200;
 
 #[derive(Debug)]
@@ -243,7 +246,7 @@ impl LogBackend {
         if multi_process {
             Self::Multi(Box::new(MultiProcessLog::new(dir)))
         } else {
-            Self::Single(SingleProcessLog::new(dir))
+            Self::Single(SingleProcessLog::new(dir).with_lock_timeout(WRITER_LOCK_TIMEOUT))
         }
     }
 
@@ -571,6 +574,28 @@ mod tests {
         let content = std::fs::read_to_string(tmp.path().join(diag_log::APP_LOG_FILE)).unwrap();
         assert!(!content.contains("super-private-path"));
         assert!(content.contains("[allowed] code=5"));
+    }
+
+    #[test]
+    fn background_writer_waits_for_a_held_lock_instead_of_losing_the_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = std::fs::File::create(tmp.path().join(diag_log::APP_LOG_LOCK_FILE)).unwrap();
+        lock.try_lock().unwrap();
+        let writer = BackgroundWriter::spawn(
+            Some(tmp.path().to_path_buf()),
+            false,
+            RateLimitConfig::default(),
+            None,
+        );
+        writer.enqueue(Level::Info, "net", "written after the lock is free");
+        // longer than a caller of `SingleProcessLog` waits
+        thread::sleep(diag_log::DEFAULT_LOCK_TIMEOUT * 3);
+        drop(lock);
+        writer.flush(Duration::from_secs(10));
+
+        let content = std::fs::read_to_string(tmp.path().join(diag_log::APP_LOG_FILE)).unwrap();
+        let written = content.contains("written after the lock is free");
+        assert!(written, "{content}");
     }
 
     #[test]

@@ -875,6 +875,8 @@ pub fn init<R: Runtime>(config: DiagConfig<R>) -> TauriPlugin<R> {
         .on_event(|app, event| {
             if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
                 app.state::<DiagHandle>().shared.writer.flush(FLUSH_TIMEOUT);
+                // a panic shortly before the exit may still be adding its backtrace to crash.log
+                diag_log::wait_for_backtraces(FLUSH_TIMEOUT);
             }
         })
         .invoke_handler(tauri::generate_handler![

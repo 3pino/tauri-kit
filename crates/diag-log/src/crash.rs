@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::io;
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Default maximum size of `crash.log` (64 KiB).
@@ -29,12 +29,23 @@ pub const DEFAULT_CRASH_MAX_ENTRIES: usize = 5;
 const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
 // how long the `format_panic_info` functions wait for the symbols of a backtrace
 const BACKTRACE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
-// How long the installed hook waits for them. It has written the record by then, and the first resolution in a
-// process can take more than 500 ms on a slow or busy device. std's own panic hook, usually the next one to
-// run, waits for the same lock anyway.
-const BACKTRACE_ADD_TIMEOUT: Duration = Duration::from_secs(10);
+// How long a panic that ends the process waits for backtraces, on the thread that panicked (often the screen
+// thread). The first symbol resolution in a process can take a few seconds on a slow or busy device.
+const BACKTRACE_BEFORE_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
+// adding a backtrace can wait longer for `crash.lock` than a caller's thread should
+const BACKTRACE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ENTRY_HEADER_PREFIX: &str = "--- crash ";
 const ENTRY_HEADER_SUFFIX: &str = " ---\n";
+
+/// Backtraces captured by the panic hook and not yet added to `crash.log`.
+static ADDING: Mutex<usize> = Mutex::new(0);
+static ADDED: Condvar = Condvar::new();
+
+thread_local! {
+    // set while the hook records, and for the whole life of a thread that adds a backtrace (a panic there must
+    // not start another such thread)
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Configuration for [`install_panic_hook`].
 #[derive(Debug, Clone)]
@@ -46,8 +57,8 @@ pub struct PanicHookOptions {
     /// App version string (e.g. `"0.3.16-beta.5"`).
     pub version: String,
     /// Whether to attach a forced backtrace (even in release builds without `RUST_BACKTRACE`).
-    /// The installed hook writes the record first and adds the backtrace once a helper thread has
-    /// resolved its symbols, waiting up to 10 s.
+    /// The installed hook writes the record first and adds the backtrace afterwards, see
+    /// [`install_panic_hook`].
     pub capture_backtrace: bool,
     /// When `false`, omits panic message, source file location, and backtrace so apps with
     /// strict privacy rules (such as Fixplor) never persist file paths or error text.
@@ -83,20 +94,67 @@ impl PanicHookOptions {
 /// Installs a panic hook that appends a redacted entry to `<logs_dir>/crash.log`
 /// and then calls the previously installed panic hook.
 ///
+/// The backtrace is added to the entry once its symbols are resolved, which can take seconds the first time.
+/// A thread that goes on after the panic (a tokio task, a spawned thread) does not wait for that: another
+/// thread adds it. A panic that ends the process (on the main thread, with `panic = "abort"`, or one that
+/// cannot unwind) waits for it, for up to 3 s.
+///
 /// Recording errors and re-entrant panics are silently ignored. Because Rust aborts if a panic
-/// hook itself panics, all internal operations are non-panicking and bounded in time.
+/// hook itself panics, all internal operations are non-panicking.
 pub fn install_panic_hook(options: PanicHookOptions) {
     let prev = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
-        record_panic_safely(&options, info);
-        prev(info);
+        let backtrace = record_panic_safely(&options, info);
+        if ends_the_process(info) {
+            if let Some(backtrace) = backtrace {
+                backtrace.add_on_its_own_thread();
+            }
+            wait_for_backtraces(BACKTRACE_BEFORE_EXIT_TIMEOUT);
+            prev(info);
+        } else {
+            prev(info);
+            // only now: resolving the symbols holds a lock that std's panic hook waits for
+            if let Some(backtrace) = backtrace {
+                backtrace.add_on_its_own_thread();
+            }
+        }
     }));
 }
 
-fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
-    thread_local! {
-        static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
-    }
+/// Waits up to `timeout` for the backtraces that the panic hook is still adding to `crash.log`; `true` when none
+/// is left. An app calls this before it exits, or the last ones may be missing.
+pub fn wait_for_backtraces(timeout: Duration) -> bool {
+    let adding = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (adding, _) = ADDED
+        .wait_timeout_while(adding, timeout, |count| *count > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *adding == 0
+}
+
+/// Whether the process goes away with this panic, so that nothing more happens once the hook returns.
+fn ends_the_process(info: &PanicHookInfo<'_>) -> bool {
+    cfg!(panic = "abort")
+        // unwinding out of `main` ends the process
+        || std::thread::current().name() == Some("main")
+        // std runs the hook once more with one of these before it aborts, e.g. for a panic at an FFI boundary
+        || panic_message(info).is_some_and(|message| {
+            message.starts_with("panic in a function that cannot unwind")
+                || message.starts_with("panic in a destructor during cleanup")
+        })
+}
+
+fn panic_message<'a>(info: &'a PanicHookInfo<'_>) -> Option<&'a str> {
+    let payload = info.payload();
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+}
+
+fn record_panic_safely(
+    options: &PanicHookOptions,
+    info: &PanicHookInfo<'_>,
+) -> Option<LateBacktrace> {
     let entered = IN_PANIC_HOOK.with(|flag| {
         if flag.get() {
             false
@@ -106,17 +164,18 @@ fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
         }
     });
     if !entered {
-        return;
+        return None;
     }
 
-    record_panic(options, info);
+    let backtrace = record_panic(options, info);
 
     IN_PANIC_HOOK.with(|flag| flag.set(false));
+    backtrace
 }
 
-/// Records one panic. A backtrace is added to an entry that is already on disk: resolving its symbols can take
-/// seconds, and the process may end meanwhile.
-fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
+/// Writes the record of one panic, and returns the backtrace that is still to be added to it. The record goes to
+/// disk first: resolving the symbols can take seconds, and the process may end meanwhile.
+fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) -> Option<LateBacktrace> {
     let summary = format_panic_info_with_options(
         info,
         &options.app,
@@ -126,21 +185,80 @@ fn record_panic(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
     );
     if !(options.capture_backtrace && options.include_body) {
         let _ = record_crash(&options.logs_dir, &summary);
-        return;
+        return None;
     }
-    let write = |backtrace: Option<&str>, replacing: Option<&str>| {
-        write_entry(
-            &options.logs_dir,
-            &format!("{summary}{}", backtrace_section(backtrace)),
-            replacing,
+    let pending = write_entry(
+        &options.logs_dir,
+        &format!("{summary}{}", backtrace_section(None)),
+        None,
+        DEFAULT_CRASH_MAX_BYTES,
+        DEFAULT_CRASH_MAX_ENTRIES,
+        DEFAULT_LOCK_TIMEOUT,
+    )
+    .ok();
+    Some(LateBacktrace {
+        logs_dir: options.logs_dir.clone(),
+        summary,
+        pending,
+        // capturing is quick; resolving the symbols is not
+        backtrace: Backtrace::force_capture(),
+    })
+}
+
+/// A backtrace captured in the panic hook, still to be resolved and added to the record.
+struct LateBacktrace {
+    logs_dir: PathBuf,
+    summary: String,
+    /// The entry as written without the backtrace; `None` if that write failed.
+    pending: Option<String>,
+    backtrace: Backtrace,
+}
+
+impl LateBacktrace {
+    fn add_on_its_own_thread(self) {
+        // counted before the thread runs, so that a waiter sees it
+        let adding = Adding::start();
+        // if the thread cannot start, the closure is dropped here and the record stays as it is
+        let _ = std::thread::Builder::new()
+            .name("diag-backtrace".to_owned())
+            .spawn(move || {
+                let _adding = adding;
+                IN_PANIC_HOOK.with(|flag| flag.set(true));
+                self.add();
+            });
+    }
+
+    fn add(self) {
+        let text = (self.backtrace.status() == BacktraceStatus::Captured)
+            .then(|| clip_backtrace(self.backtrace.to_string(), MAX_BACKTRACE_BYTES));
+        // rewrites the pending entry; if writing that one failed, this appends the record as a second chance
+        let _ = write_entry(
+            &self.logs_dir,
+            &format!("{}{}", self.summary, backtrace_section(text.as_deref())),
+            self.pending.as_deref(),
             DEFAULT_CRASH_MAX_BYTES,
             DEFAULT_CRASH_MAX_ENTRIES,
-        )
-    };
-    let pending = write(None, None).ok();
-    let backtrace = capture_backtrace_bounded(BACKTRACE_ADD_TIMEOUT, MAX_BACKTRACE_BYTES);
-    // rewrites the entry written above; if that write failed, this one appends it as a second chance
-    let _ = write(backtrace.as_deref(), pending.as_deref());
+            BACKTRACE_LOCK_TIMEOUT,
+        );
+    }
+}
+
+/// Counts a backtrace in [`ADDING`] until it is dropped.
+struct Adding;
+
+impl Adding {
+    fn start() -> Self {
+        *ADDING.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self
+    }
+}
+
+impl Drop for Adding {
+    fn drop(&mut self) {
+        let mut count = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        ADDED.notify_all();
+    }
 }
 
 /// Formats a [`PanicHookInfo`] into a redacted crash entry string.
@@ -180,14 +298,8 @@ pub fn format_panic_info_with_options(
         ));
     }
 
-    let payload_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = info.payload().downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "<non-string panic payload>".to_owned()
-    };
-    let payload = truncate_utf8_prefix(&payload_raw, MAX_REDACT_INPUT_BYTES);
+    let message = panic_message(info).unwrap_or("<non-string panic payload>");
+    let payload = truncate_utf8_prefix(message, MAX_REDACT_INPUT_BYTES);
 
     let location = info
         .location()
@@ -229,14 +341,18 @@ fn capture_backtrace_bounded(timeout: Duration, max_bytes: usize) -> Option<Stri
         return None;
     }
     let raw = rx.recv_timeout(timeout).ok()?;
+    Some(clip_backtrace(raw, max_bytes))
+}
+
+fn clip_backtrace(raw: String, max_bytes: usize) -> String {
     if raw.len() <= max_bytes {
-        return Some(raw);
+        return raw;
     }
     let marker = "\n... (backtrace truncated)\n";
     let keep = max_bytes.saturating_sub(marker.len());
     let mut clipped = truncate_utf8_prefix(&raw, keep).to_owned();
     clipped.push_str(marker);
-    Some(clipped)
+    clipped
 }
 
 /// Appends a crash entry to `<logs_dir>/crash.log`, keeping at most 5 entries and 64 KiB.
@@ -258,7 +374,15 @@ pub fn record_crash_with_limits(
     max_bytes: usize,
     max_entries: usize,
 ) -> Result<(), DiagError> {
-    write_entry(logs_dir, entry, None, max_bytes, max_entries).map(drop)
+    write_entry(
+        logs_dir,
+        entry,
+        None,
+        max_bytes,
+        max_entries,
+        DEFAULT_LOCK_TIMEOUT,
+    )
+    .map(drop)
 }
 
 /// Appends `entry`, or with `replacing` rewrites that entry in place under its header, and returns it as written.
@@ -270,6 +394,7 @@ fn write_entry(
     replacing: Option<&str>,
     max_bytes: usize,
     max_entries: usize,
+    lock_timeout: Duration,
 ) -> Result<String, DiagError> {
     reject_secrets_path(logs_dir, Some(logs_dir))?;
     let path = logs_dir.join(CRASH_LOG_FILE);
@@ -279,7 +404,7 @@ fn write_entry(
     }
 
     let lock_path = logs_dir.join("crash.lock");
-    let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
+    let _lock = acquire_lock_with_timeout(&lock_path, lock_timeout)?;
     reject_symlink(&path)?;
 
     let mut entries = match read_crash_log_unlocked(logs_dir) {
@@ -420,6 +545,7 @@ mod tests {
             replacing,
             DEFAULT_CRASH_MAX_BYTES,
             DEFAULT_CRASH_MAX_ENTRIES,
+            DEFAULT_LOCK_TIMEOUT,
         )
         .unwrap()
     }
@@ -429,10 +555,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let first = write(tmp.path(), "message: one\r\ntwo", None);
         let newer = write(tmp.path(), "message: newer", None);
-        let rewritten = write(tmp.path(), "message: one\r\ntwo\nbacktrace:\n0: main", Some(&first));
+        let with_backtrace = "message: one\r\ntwo\nbacktrace:\n0: main";
+        let rewritten = write(tmp.path(), with_backtrace, Some(&first));
 
         assert_eq!(rewritten.lines().next(), first.lines().next());
-        assert!(rewritten.ends_with("two\nbacktrace:\n0: main\n"), "{rewritten}");
+        let tail = "two\nbacktrace:\n0: main\n";
+        assert!(rewritten.ends_with(tail), "{rewritten}");
         let log = read_crash_log(tmp.path()).unwrap();
         assert_eq!(log, join_entries(&[rewritten, newer]));
     }
@@ -442,7 +570,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pending = write(tmp.path(), "message: gone", None);
         clear_crash_log(tmp.path()).unwrap();
-        write(tmp.path(), "message: gone\nbacktrace:\n0: main", Some(&pending));
+        let late = "message: gone\nbacktrace:\n0: main";
+        write(tmp.path(), late, Some(&pending));
         assert_eq!(read_crash_log(tmp.path()).unwrap(), "");
     }
 
@@ -450,7 +579,15 @@ mod tests {
     fn a_rewrite_that_would_push_the_entry_out_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let write = |entry: &str, replacing: Option<&str>| {
-            write_entry(tmp.path(), entry, replacing, 300, DEFAULT_CRASH_MAX_ENTRIES).unwrap()
+            write_entry(
+                tmp.path(),
+                entry,
+                replacing,
+                300,
+                DEFAULT_CRASH_MAX_ENTRIES,
+                DEFAULT_LOCK_TIMEOUT,
+            )
+            .unwrap()
         };
         let pending = write("message: old", None);
         let newer = write(&"x ".repeat(50), None);

@@ -22,6 +22,9 @@ pub const CLIPBOARD_SAFE_REPORT_BYTES: usize = 384 * 1024;
 
 /// Minimum bytes reserved for the primary `log` section before trimming it below extra logs.
 const MIN_PRIMARY_LOG_BYTES: usize = 256 * 1024;
+// How long `build_report` waits for `app.lock`: past it, the report has no log at all. A slow device can hold the
+// lock for longer than the deadline of a writer while one line is written.
+const LOG_READ_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Maximum lengths enforced by `POST /pinohub/api/reports`.
 const MAX_SERVER_ID_CHARS: usize = 32;
@@ -320,7 +323,8 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
         LogSource::None => String::new(),
         LogSource::SingleProcess { dir, max_bytes } => {
             reject_secrets_path(&dir, known_logs.or(Some(&dir)))?;
-            match store::SingleProcessLog::new(dir).read(max_bytes) {
+            let log = store::SingleProcessLog::new(dir).with_lock_timeout(LOG_READ_LOCK_TIMEOUT);
+            match log.read(max_bytes) {
                 Ok(text) => text,
                 Err(e @ DiagError::SecretsPathForbidden(_)) => return Err(e),
                 Err(e) => format!("(read failed: {e})"),
@@ -693,6 +697,33 @@ mod tests {
         assert!(stamp_from_created_at("bad").is_none());
         // Multi-byte boundary at byte 19 must not panic.
         assert!(stamp_from_created_at("あいうえおかきくけこ").is_none());
+    }
+
+    #[test]
+    fn a_report_waits_for_a_held_log_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = store::SingleProcessLog::new(dir.path());
+        log.info("net", "line before the report").unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(log.lock_path())
+            .unwrap();
+        lock.try_lock().unwrap();
+        let meta = ReportMeta::new("pinohub", "Pinohub", "0.1.0", "linux", "Ubuntu");
+        let mut input = ReportInput::new(meta);
+        input.log_source = LogSource::SingleProcess {
+            dir: dir.path().to_path_buf(),
+            max_bytes: 4096,
+        };
+        let report = std::thread::scope(|scope| {
+            let report = scope.spawn(move || build_report(input));
+            // longer than the deadline of a writer
+            std::thread::sleep(crate::DEFAULT_LOCK_TIMEOUT * 3);
+            drop(lock);
+            report.join().unwrap()
+        });
+        let text = report.unwrap().text;
+        assert!(text.contains("line before the report"), "{text}");
     }
 
     #[test]

@@ -16,3 +16,8 @@ libc = "0.2"
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3"
+
+# runs itself as a child process that panics on its main thread
+[[test]]
+name = "panic_exit"
+harness = false

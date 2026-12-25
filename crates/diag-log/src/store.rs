@@ -224,26 +224,28 @@ pub(crate) fn reject_secrets_path(path: &Path, known_logs_dir: Option<&Path>) ->
     Ok(())
 }
 
-const REPLACED_RETRIES: u32 = 20;
+const REPLACED_WAIT: Duration = Duration::from_millis(200);
 
 /// Windows refuses to open a file that is just being deleted or replaced by another handle (`Access is denied`),
 /// for example while another thread rotates the log. The state ends as soon as that handle closes, so the call
-/// is made again for a short while; a lasting permission error is still returned.
+/// is made again for up to [`REPLACED_WAIT`]; a lasting permission error is still returned. A few quick retries
+/// are not enough: on a busy device, closing or removing a file can take hundreds of milliseconds.
 pub(crate) fn retry_while_replaced<T>(call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    retry_up_to(REPLACED_RETRIES, call)
+    retry_for(REPLACED_WAIT, call)
 }
 
-fn retry_up_to<T>(retries: u32, mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    let mut tries = 0;
+fn retry_for<T>(wait: Duration, mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(1);
     loop {
         match call() {
             Err(e)
                 if cfg!(windows)
                     && e.kind() == io::ErrorKind::PermissionDenied
-                    && tries < retries =>
+                    && started.elapsed() < wait =>
             {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(1));
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(20));
             }
             result => return result,
         }
@@ -252,11 +254,11 @@ fn retry_up_to<T>(retries: u32, mut call: impl FnMut() -> io::Result<T>) -> io::
 
 /// Rejects `path` if it is a symbolic link.
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
-    reject_symlink_retrying(path, REPLACED_RETRIES)
+    reject_symlink_retrying(path, REPLACED_WAIT)
 }
 
-fn reject_symlink_retrying(path: &Path, retries: u32) -> Result<(), DiagError> {
-    match retry_up_to(retries, || fs::symlink_metadata(path)) {
+fn reject_symlink_retrying(path: &Path, wait: Duration) -> Result<(), DiagError> {
+    match retry_for(wait, || fs::symlink_metadata(path)) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(DiagError::SymlinkForbidden(path.to_path_buf()))
         }
@@ -322,24 +324,24 @@ const DENIED_OPENS_BEFORE_NOT_WAITING: u32 = 3;
 ///
 /// A folder where no file can be created answers that for every line, so after
 /// [`DENIED_OPENS_BEFORE_NOT_WAITING`] of them each call makes one attempt without waiting; a successful open
-/// restores the retries for a file that is being rotated. A shorter refusal (a scanner holding the file for a
+/// restores the waiting for a file that is being rotated. A shorter refusal (a scanner holding the file for a
 /// moment) is still waited out, line by line.
 #[derive(Debug, Default)]
 struct DeniedOpens(AtomicU32);
 
 impl DeniedOpens {
-    fn retries(&self) -> u32 {
+    fn wait(&self) -> Duration {
         if self.0.load(Ordering::Relaxed) < DENIED_OPENS_BEFORE_NOT_WAITING {
-            REPLACED_RETRIES
+            REPLACED_WAIT
         } else {
-            0
+            Duration::ZERO
         }
     }
 
     fn record<T>(&self, result: &Result<T, DiagError>) {
         if matches!(result, Err(DiagError::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied) {
             // stays far from overflowing: nothing distinguishes counts past the limit
-            if self.retries() > 0 {
+            if !self.wait().is_zero() {
                 self.0.fetch_add(1, Ordering::Relaxed);
             }
         } else {
@@ -350,13 +352,13 @@ impl DeniedOpens {
 
 /// Opens a log file for appending; `denied` belongs to the writer.
 fn open_append(path: &Path, denied: &DeniedOpens) -> Result<File, DiagError> {
-    let result = open_append_retrying(path, denied.retries());
+    let result = open_append_retrying(path, denied.wait());
     denied.record(&result);
     result
 }
 
-fn open_append_retrying(path: &Path, retries: u32) -> Result<File, DiagError> {
-    reject_symlink_retrying(path, retries)?;
+fn open_append_retrying(path: &Path, wait: Duration) -> Result<File, DiagError> {
+    reject_symlink_retrying(path, wait)?;
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -370,7 +372,7 @@ fn open_append_retrying(path: &Path, retries: u32) -> Result<File, DiagError> {
         const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    Ok(retry_up_to(retries, || opts.open(path))?)
+    Ok(retry_for(wait, || opts.open(path))?)
 }
 
 fn open_read(path: &Path) -> Result<File, DiagError> {
@@ -584,9 +586,9 @@ impl SingleProcessLog {
         let previous = self.previous_path();
         let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         // under the lock: without it, another writer may be removing the backup at this moment
-        let retries = self.open_denied.retries();
-        reject_symlink_retrying(&current, retries)?;
-        reject_symlink_retrying(&previous, retries)?;
+        let wait = self.open_denied.wait();
+        reject_symlink_retrying(&current, wait)?;
+        reject_symlink_retrying(&previous, wait)?;
         let current_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
         if current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_file_bytes {
             let _ = fs::remove_file(&previous);
@@ -1132,9 +1134,9 @@ pub fn clear_logs_dir(dir: &Path) -> Result<(), DiagError> {
 mod tests {
     use super::*;
 
-    fn denied_call(retries: u32) -> u32 {
+    fn denied_call(wait: Duration) -> u32 {
         let mut calls = 0;
-        let _ = retry_up_to(retries, || -> io::Result<()> {
+        let _ = retry_for(wait, || -> io::Result<()> {
             calls += 1;
             Err(io::ErrorKind::PermissionDenied.into())
         });
@@ -1142,10 +1144,29 @@ mod tests {
     }
 
     #[test]
-    fn retries_only_on_windows_and_only_as_often_as_asked() {
-        assert_eq!(denied_call(0), 1);
-        let expected = if cfg!(windows) { REPLACED_RETRIES + 1 } else { 1 };
-        assert_eq!(denied_call(REPLACED_RETRIES), expected);
+    fn retries_only_on_windows_and_only_as_long_as_asked() {
+        assert_eq!(denied_call(Duration::ZERO), 1);
+        let started = Instant::now();
+        let calls = denied_call(Duration::from_millis(50));
+        if cfg!(windows) {
+            assert!(calls > 1, "{calls}");
+            assert!(started.elapsed() >= Duration::from_millis(50));
+        } else {
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_outlasts_a_few_quick_retries_is_waited_out_on_windows() {
+        let until = Instant::now() + Duration::from_millis(60);
+        let result = retry_while_replaced(|| {
+            if Instant::now() < until {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_ok(), cfg!(windows));
     }
 
     /// A read-only file stands in for a folder where no log file can be created.
@@ -1161,17 +1182,17 @@ mod tests {
         let denied = DeniedOpens::default();
         // root may write to a read-only file
         if open_append(&path, &denied).is_err() {
-            assert_eq!(denied.retries(), REPLACED_RETRIES);
+            assert_eq!(denied.wait(), REPLACED_WAIT);
             for _ in 1..DENIED_OPENS_BEFORE_NOT_WAITING {
                 assert!(open_append(&path, &denied).is_err());
             }
-            assert_eq!(denied.retries(), 0);
+            assert_eq!(denied.wait(), Duration::ZERO);
             assert!(open_append(&path, &denied).is_err());
-            assert_eq!(denied.retries(), 0);
+            assert_eq!(denied.wait(), Duration::ZERO);
         }
         perms.set_readonly(false);
         fs::set_permissions(&path, perms).unwrap();
         open_append(&path, &denied).unwrap();
-        assert_eq!(denied.retries(), REPLACED_RETRIES);
+        assert_eq!(denied.wait(), REPLACED_WAIT);
     }
 }

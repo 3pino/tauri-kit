@@ -191,7 +191,11 @@ fn concurrent_single_and_multi_logging_rotate_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let single_logs = dir.path().join("single");
     let multi_logs = dir.path().join("multi");
-    let single = Arc::new(SingleProcessLog::with_limit(&single_logs, 600));
+    // 4 threads on one log. On a busy Windows runner one file operation can hold the lock for hundreds of
+    // milliseconds, so a caller's 200 ms can run out (that has its own test); here every line must be written.
+    let single = Arc::new(
+        SingleProcessLog::with_limit(&single_logs, 600).with_lock_timeout(Duration::from_secs(60)),
+    );
     let mut handles = Vec::new();
 
     for t in 0..4 {
@@ -383,10 +387,26 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     // (of this test or of one running at the same time); without it the log shows only the name of the test.
     let saved_original = Arc::new(std::panic::take_hook());
     let print = Arc::clone(&saved_original);
+    // what crash.log holds when the previous hook runs
+    let at_previous = Arc::new(Mutex::new(String::new()));
+    let (seen, seen_logs) = (Arc::clone(&at_previous), logs.clone());
     std::panic::set_hook(Box::new(move |info| {
         prev_flag.store(true, Ordering::SeqCst);
+        if info.payload().downcast_ref::<&str>() == Some(&"boom password=hunter2") {
+            if let (Ok(log), Ok(mut slot)) = (read_crash_log(&seen_logs), seen.lock()) {
+                *slot = log;
+            }
+        }
         print(info);
     }));
+    // panics of tests running at the same time are recorded too: look at the entry of this one
+    let own_entry = |log: &str| {
+        let mut entries = log.split("--- crash ");
+        entries
+            .find(|e| e.contains("boom password="))
+            .unwrap_or_default()
+            .to_owned()
+    };
 
     diag_log::install_panic_hook(PanicHookOptions {
         logs_dir: logs.clone(),
@@ -402,12 +422,21 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     assert!(res.is_err());
     assert!(prev_called.load(Ordering::SeqCst), "previous hook must run");
 
-    let crash = read_crash_log(&logs).unwrap();
-    assert!(crash.contains("app: pinohub 0.1.0"), "no record:\n{crash}");
-    assert!(crash.contains("boom password=[REDACTED]"), "{crash}");
-    assert!(crash.contains("backtrace:"), "{crash}");
+    // the record is on disk before the previous hook runs, and the symbols are resolved only after it
+    let before = own_entry(&at_previous.lock().unwrap());
     assert!(
-        !crash.contains("(unavailable"),
+        before.contains("backtrace: (unavailable or timed out)"),
+        "{before}"
+    );
+
+    assert!(diag_log::wait_for_backtraces(Duration::from_secs(60)));
+    let crash = read_crash_log(&logs).unwrap();
+    let entry = own_entry(&crash);
+    assert!(entry.contains("app: pinohub 0.1.0"), "no record:\n{crash}");
+    assert!(entry.contains("boom password=[REDACTED]"), "{crash}");
+    assert!(entry.contains("backtrace:"), "{crash}");
+    assert!(
+        !entry.contains("(unavailable"),
         "expected captured backtrace, got:\n{crash}"
     );
     assert!(!crash.contains("hunter2"));
