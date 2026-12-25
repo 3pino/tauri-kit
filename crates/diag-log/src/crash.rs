@@ -1,24 +1,33 @@
 //! Rust panic recording into `<logs_dir>/crash.log` (capped at 64 KiB and 5 entries).
 //!
-//! Failure to record never aborts the app or causes a nested panic, and any previously
-//! installed panic hook is always invoked afterwards.
+//! Because panicking inside a panic hook aborts the process in Rust (even inside `catch_unwind`),
+//! the recording path avoids panicking APIs, uses a bounded lock timeout, and guards against
+//! re-entrancy with a thread-local flag. Any previously installed panic hook is always invoked
+//! afterwards.
 
 use crate::redact;
-use crate::store::{reject_secrets_path, reject_symlink, CRASH_LOG_FILE};
+use crate::store::{
+    acquire_lock_with_timeout, reject_secrets_path, reject_symlink, truncate_utf8_prefix,
+    CRASH_LOG_FILE, DEFAULT_LOCK_TIMEOUT,
+};
 use crate::time;
 use crate::DiagError;
-use std::backtrace::Backtrace;
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cell::Cell;
 use std::fs;
 use std::io;
-use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
+use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Default maximum size of `crash.log` (64 KiB).
 pub const DEFAULT_CRASH_MAX_BYTES: usize = 64 * 1024;
 /// Default maximum number of crash entries retained in `crash.log`.
 pub const DEFAULT_CRASH_MAX_ENTRIES: usize = 5;
 
+const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
+const BACKTRACE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
 const ENTRY_HEADER_PREFIX: &str = "--- crash ";
 const ENTRY_HEADER_SUFFIX: &str = " ---\n";
 
@@ -31,7 +40,8 @@ pub struct PanicHookOptions {
     pub app: String,
     /// App version string (e.g. `"0.3.16-beta.5"`).
     pub version: String,
-    /// Whether to attach `Backtrace::capture()` (honors `RUST_BACKTRACE`).
+    /// Whether to attach a forced backtrace (even in release builds without `RUST_BACKTRACE`).
+    /// Symbolication runs with a short timeout so the panic handler cannot stall indefinitely.
     pub capture_backtrace: bool,
 }
 
@@ -54,8 +64,8 @@ impl PanicHookOptions {
 /// Installs a panic hook that appends a redacted entry to `<logs_dir>/crash.log`
 /// and then calls the previously installed panic hook.
 ///
-/// Recording errors and re-entrant panics are silently ignored so the original
-/// panic handler always runs cleanly without nested panics.
+/// Recording errors and re-entrant panics are silently ignored. Because Rust aborts if a panic
+/// hook itself panics, all internal operations are non-panicking and bounded in time.
 pub fn install_panic_hook(options: PanicHookOptions) {
     let prev = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
@@ -80,20 +90,23 @@ fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
         return;
     }
 
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        let formatted = format_panic_info(
-            info,
-            &options.app,
-            &options.version,
-            options.capture_backtrace,
-        );
-        let _ = record_crash(&options.logs_dir, &formatted);
-    }));
+    let formatted = format_panic_info(
+        info,
+        &options.app,
+        &options.version,
+        options.capture_backtrace,
+    );
+    let _ = record_crash(&options.logs_dir, &formatted);
 
     IN_PANIC_HOOK.with(|flag| flag.set(false));
 }
 
 /// Formats a [`PanicHookInfo`] into a redacted crash entry string.
+///
+/// When `capture_backtrace` is true, [`Backtrace::force_capture`] is used so stack traces are
+/// preserved in release builds without `RUST_BACKTRACE`. Symbol formatting runs on a helper
+/// thread with a short timeout ([`BACKTRACE_FORMAT_TIMEOUT`]) so slow debuginfo resolution
+/// cannot stall the panic handler.
 pub fn format_panic_info(
     info: &PanicHookInfo<'_>,
     app: &str,
@@ -123,17 +136,47 @@ pub fn format_panic_info(
     );
 
     if capture_backtrace {
-        let bt = Backtrace::capture();
-        if bt.status() == std::backtrace::BacktraceStatus::Captured {
-            out.push_str("backtrace:\n");
-            out.push_str(&bt.to_string());
-            if !out.ends_with('\n') {
-                out.push('\n');
+        match capture_backtrace_bounded(BACKTRACE_FORMAT_TIMEOUT, MAX_BACKTRACE_BYTES) {
+            Some(bt_text) => {
+                out.push_str("backtrace:\n");
+                out.push_str(&bt_text);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            None => {
+                out.push_str("backtrace: (unavailable or timed out)\n");
             }
         }
     }
 
     redact::redact(&out)
+}
+
+fn capture_backtrace_bounded(timeout: Duration, max_bytes: usize) -> Option<String> {
+    let bt = Backtrace::force_capture();
+    if bt.status() != BacktraceStatus::Captured {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawn = std::thread::Builder::new()
+        .name("diag-backtrace".to_owned())
+        .spawn(move || {
+            let formatted = bt.to_string();
+            let _ = tx.send(formatted);
+        });
+    if spawn.is_err() {
+        return None;
+    }
+    let raw = rx.recv_timeout(timeout).ok()?;
+    if raw.len() <= max_bytes {
+        return Some(raw);
+    }
+    let marker = "\n... (backtrace truncated)\n";
+    let keep = max_bytes.saturating_sub(marker.len());
+    let mut clipped = truncate_utf8_prefix(&raw, keep).to_owned();
+    clipped.push_str(marker);
+    Some(clipped)
 }
 
 /// Appends a crash entry to `<logs_dir>/crash.log`, keeping at most 5 entries and 64 KiB.
@@ -163,7 +206,7 @@ pub fn record_crash_with_limits(
     }
 
     let lock_path = logs_dir.join("crash.lock");
-    let _lock = app_paths::fs::FileLock::acquire(&lock_path)?;
+    let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
 
     let mut entries = match read_crash_log_unlocked(logs_dir) {
         Ok(existing) => split_entries(&existing),
@@ -171,13 +214,16 @@ pub fn record_crash_with_limits(
         Err(_) => Vec::new(),
     };
 
-    let header = format!("{ENTRY_HEADER_PREFIX}{}{ENTRY_HEADER_SUFFIX}", time::log_timestamp());
+    let header = format!(
+        "{ENTRY_HEADER_PREFIX}{}{ENTRY_HEADER_SUFFIX}",
+        time::log_timestamp()
+    );
     let redacted = redact::redact(entry.trim_end());
     let mut formatted = format!("{header}{redacted}\n");
     if formatted.len() > max_bytes {
-        formatted = crate::store::truncate_utf8_prefix(&formatted, max_bytes).to_owned();
+        formatted = truncate_utf8_prefix(&formatted, max_bytes).to_owned();
         if !formatted.ends_with('\n') && formatted.len() == max_bytes && max_bytes > 0 {
-            let mut end = max_bytes - 1;
+            let mut end = max_bytes.saturating_sub(1);
             while end > 0 && !formatted.is_char_boundary(end) {
                 end -= 1;
             }
@@ -215,9 +261,18 @@ fn read_crash_log_unlocked(logs_dir: &Path) -> Result<String, DiagError> {
 }
 
 /// Deletes `<logs_dir>/crash.log` if it exists (refusing symlinks and `secrets/`).
+///
+/// Acquires `crash.lock` with a bounded timeout so concurrent panic writes cannot resurrect
+/// deleted entries.
 pub fn clear_crash_log(logs_dir: &Path) -> Result<(), DiagError> {
     reject_secrets_path(logs_dir, Some(logs_dir))?;
+    if !logs_dir.exists() {
+        return Ok(());
+    }
     let path = logs_dir.join(CRASH_LOG_FILE);
+    reject_symlink(&path)?;
+    let lock_path = logs_dir.join("crash.lock");
+    let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(DiagError::SymlinkForbidden(path)),
         Ok(meta) if meta.is_file() => match fs::remove_file(&path) {

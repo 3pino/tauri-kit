@@ -1,12 +1,12 @@
 use diag_log::time::parse_log_line_timestamp;
 use diag_log::{
     build_report, clear_crash_log, clear_logs_dir, clear_multi_dir, prune_multi_dir,
-    read_crash_log, read_file_tail, read_multi_dir, record_crash_with_limits, DiagError,
-    ExtraLog, Level, LogSource, MultiProcessConfig, MultiProcessLog, PanicHookOptions,
-    ReportInput, ReportMeta, ReportSection, SingleProcessLog, WorksHome, MAX_REPORT_BYTES,
-    REPORT_SCHEMA_VERSION,
+    read_crash_log, read_file_tail, read_multi_dir, record_crash_with_limits, redact_home,
+    redact_with_home, DiagError, ExtraLog, Level, LogSource, MultiProcessConfig, MultiProcessLog,
+    PanicHookOptions, ReportInput, ReportMeta, ReportSection, SingleProcessLog, WorksHome,
+    MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION,
 };
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,7 +50,7 @@ fn single_process_append_rotate_read_clear() {
 }
 
 #[test]
-fn log_line_caps_at_2000_chars() {
+fn log_line_redacts_before_truncating_and_caps_at_2000_chars() {
     let dir = tempfile::tempdir().unwrap();
     let log = SingleProcessLog::new(dir.path().join("logs"));
     let long_msg = "あ".repeat(2500);
@@ -60,6 +60,32 @@ fn log_line_caps_at_2000_chars() {
     let line = text.lines().next().unwrap();
     assert_eq!(line.chars().count(), diag_log::DEFAULT_MAX_LINE_CHARS);
     assert!(line.contains(" E [ui] "));
+
+    // Long JSON line whose closing quote would be truncated must still be redacted on save.
+    let secret_payload = format!(r#"{{"password":"supersecret{}"}}"#, "x".repeat(2500));
+    log.warn("auth", &secret_payload).unwrap();
+    let saved = fs::read_to_string(log.current_path()).unwrap();
+    assert!(!saved.contains("supersecret"), "secret leaked into app.log");
+    assert!(saved.contains(r#""password":"[REDACTED]"#));
+}
+
+#[test]
+fn multi_process_attaches_process_pid_tid_and_redacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    let writer = MultiProcessLog::new(&logs);
+    writer.info("ime", "ready password=mysecret").unwrap();
+
+    let merged = read_multi_dir(&logs, 4096).unwrap();
+    let line = merged.lines().next().unwrap();
+    assert!(line.contains(" I [ime] "), "scope must stay intact: {line}");
+    let expected_tag = format!("[{}:{}:", writer.process_name(), writer.pid());
+    assert!(
+        line.contains(&expected_tag),
+        "expected process/pid/tid tag {expected_tag} in line: {line}"
+    );
+    assert!(!line.contains("mysecret"));
+    assert!(line.contains("password=[REDACTED]"));
 }
 
 #[test]
@@ -140,6 +166,128 @@ fn multi_process_merge_rotate_prune_and_clear() {
 }
 
 #[test]
+fn multi_process_preserves_same_ms_order_and_survives_invalid_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+
+    // Identical millisecond lines must stay in write order (`zeta` before `alpha`).
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"2026-12-25T09:00:02.123+09:00 I [a] zeta\n");
+    raw.extend_from_slice(b"2026-12-25T09:00:02.123+09:00 I [a] bad-\xff\xfe-bytes\n");
+    raw.extend_from_slice(b"2026-12-25T09:00:02.123+09:00 I [a] alpha\n");
+    fs::write(logs.join("p-1-100.log"), raw).unwrap();
+
+    let merged = read_multi_dir(&logs, 4096).unwrap();
+    let lines: Vec<&str> = merged.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].ends_with("zeta"));
+    assert!(lines[1].contains("bad-"));
+    assert!(lines[2].ends_with("alpha"));
+}
+
+#[test]
+fn concurrent_single_and_multi_logging_rotate_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let single_logs = dir.path().join("single");
+    let multi_logs = dir.path().join("multi");
+    let single = Arc::new(SingleProcessLog::with_limit(&single_logs, 600));
+    let mut handles = Vec::new();
+
+    for t in 0..4 {
+        let s = Arc::clone(&single);
+        let m_dir = multi_logs.clone();
+        handles.push(std::thread::spawn(move || {
+            let m = MultiProcessLog::with_config(
+                &m_dir,
+                MultiProcessConfig {
+                    max_file_bytes: 600,
+                    max_total_bytes: 64 * 1024,
+                    max_files: 40,
+                },
+            );
+            for i in 0..20 {
+                s.info("worker", &format!("t{t}-i{i}")).unwrap();
+                m.info("worker", &format!("t{t}-i{i}")).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    assert!(!single.read(64 * 1024).unwrap().is_empty());
+    assert!(!read_multi_dir(&multi_logs, 64 * 1024).unwrap().is_empty());
+}
+
+#[test]
+fn single_process_lock_timeout_returns_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let log = SingleProcessLog::new(&logs).with_lock_timeout(Duration::from_millis(40));
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(log.lock_path())
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let err = log.info("app", "blocked").unwrap_err();
+    assert!(matches!(err, DiagError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
+
+    drop(lock_file);
+    log.info("app", "unblocked").unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_rotation_continues_when_log_file_is_open_without_delete_share() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2; // intentionally omits FILE_SHARE_DELETE
+
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    let log = SingleProcessLog::with_limit(&logs, 120);
+    log.info("win", "first entry").unwrap();
+
+    let _reader = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(log.current_path())
+        .unwrap();
+
+    // Rotation rename fails on Windows while `_reader` holds the file without delete share;
+    // appends must still succeed rather than dropping entries.
+    log.info("win", &"y".repeat(200)).unwrap();
+    let content = fs::read_to_string(log.current_path()).unwrap();
+    assert!(content.contains("first entry"));
+    assert!(content.contains("yyyy"));
+}
+
+#[test]
+fn japanese_windows_home_and_percent_encoding_are_redacted() {
+    let home = r"C:\Users\山田 太郎";
+    let input = concat!(
+        r"dir=C:\Users\山田 太郎のフォルダ ",
+        r"lower=c:\users\山田 太郎\docs ",
+        "url=file:///C:/Users/%E5%B1%B1%E7%94%B0%20%E5%A4%AA%E9%83%8E/a.txt ",
+        "url_lc=file:///c:/users/%e5%b1%b1%e7%94%b0%20%e5%a4%aa%e9%83%8e/b.txt"
+    );
+    let out = redact_home(input, home);
+    assert!(!out.contains("山田 太郎"), "raw name leaked: {out}");
+    assert!(!out.to_ascii_lowercase().contains("%e5%b1%b1"), "encoded name leaked: {out}");
+    assert!(out.contains("dir=~のフォルダ"));
+    assert!(out.contains(r"lower=~\docs"));
+    assert!(out.contains("url=file:///~/a.txt"));
+    assert!(out.contains("url_lc=file:///~/b.txt"));
+    assert_eq!(redact_with_home(&out, Some(home)), out);
+}
+
+#[test]
 fn crash_log_caps_entries_and_bytes_and_redacts() {
     let dir = tempfile::tempdir().unwrap();
     let logs = dir.path().join("logs");
@@ -198,7 +346,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         logs_dir: logs.clone(),
         app: "pinohub".to_owned(),
         version: "0.1.0".to_owned(),
-        capture_backtrace: false,
+        capture_backtrace: true,
     });
 
     let res = std::panic::catch_unwind(|| {
@@ -210,6 +358,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     let crash = read_crash_log(&logs).unwrap();
     assert!(crash.contains("app: pinohub 0.1.0"));
     assert!(crash.contains("boom password=[REDACTED]"));
+    assert!(crash.contains("backtrace:"));
     assert!(!crash.contains("hunter2"));
 
     // Now point logs_dir at a regular file so recording fails; must not nest panics.
@@ -264,19 +413,20 @@ fn build_report_matches_schema_redacts_once_and_respects_size_limit() {
     let mut input = ReportInput::new(meta);
     input.home_override = Some("/home/alice".to_owned());
     input.logs_dir = Some(logs.clone());
-    input.context = Some("config=/home/alice/.3pino-works/pinohub\n{\"password\":\"s3cr3t\"}".to_owned());
+    input.context =
+        Some("config=/home/alice/.3pino-works/pinohub\n{\"password\":\"s3cr3t\"}".to_owned());
     input.crash_extra.push("exit_info: reason=LOW_MEMORY".to_owned());
     input.log_source = LogSource::SingleProcess {
         dir: logs,
         max_bytes: 64 * 1024,
     };
     input.extra_logs.push(ExtraLog::File {
-        title: "core\n=== fake ===".to_owned(),
+        title: "/home/alice/core\n=== fake ===".to_owned(),
         path: extra_path,
         max_bytes: 4096,
     });
     input.extra_sections.push(ReportSection {
-        title: "notes".to_owned(),
+        title: "notes /home/alice".to_owned(),
         body: "Bearer abcdef1234567890".to_owned(),
     });
 
@@ -298,7 +448,7 @@ fn build_report_matches_schema_redacts_once_and_respects_size_limit() {
     assert!(built.text.contains("exit_info: reason=LOW_MEMORY"));
     assert!(!built.text.contains("===== fake ====="));
 
-    // All secrets and home paths must be gone.
+    // All secrets and home paths (including in section titles) must be gone.
     for leaked in [
         "/home/alice",
         "alice:pw",
@@ -311,11 +461,57 @@ fn build_report_matches_schema_redacts_once_and_respects_size_limit() {
         assert!(!built.text.contains(leaked), "secret leaked: {leaked}\n{}", built.text);
     }
 
-    let payload = built.server_payload("report token=sumsecret");
+    let payload = built.server_payload_with_device("report token=sumsecret", Some("Pixel 9"));
     assert_eq!(payload.schema, REPORT_SCHEMA_VERSION);
     assert_eq!(payload.app, "pinohub");
     assert_eq!(payload.text, built.text);
     assert_eq!(payload.summary, "report token=[REDACTED]");
+    assert_eq!(payload.device.as_deref(), Some("Pixel 9"));
+}
+
+#[test]
+fn build_report_records_unreadable_extra_log_without_failing() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let mut input =
+        ReportInput::new(ReportMeta::new("pinohub", "Pinohub", "0.1.0", "linux", "Ubuntu"));
+    input.logs_dir = Some(logs.clone());
+    input.log_source = LogSource::Inline("primary log ok".to_owned());
+
+    // Passing a directory path as ExtraLog::File triggers a read error on all OSes.
+    input.extra_logs.push(ExtraLog::File {
+        title: "broken".to_owned(),
+        path: logs,
+        max_bytes: 1024,
+    });
+
+    let built = build_report(input).unwrap();
+    assert!(built.text.contains("primary log ok"));
+    assert!(built.text.contains("===== broken ====="));
+    assert!(built.text.contains("(read failed:"));
+}
+
+#[test]
+fn build_report_preserves_primary_log_when_extra_log_is_huge() {
+    let meta = ReportMeta::new("pinohub", "Pinohub", "0.1.0", "linux", "Ubuntu");
+    let mut input = ReportInput::new(meta);
+    input.log_source = LogSource::Inline("primary-line-keep-me\n".repeat(10));
+    input.extra_logs.push(ExtraLog::Inline {
+        title: "huge".to_owned(),
+        content: "extra-noise-line\n".repeat(500),
+        max_bytes: None,
+    });
+    input.max_bytes = 1200;
+
+    let built = build_report(input).unwrap();
+    assert!(built.truncated);
+    assert!(built.text.len() <= 1200);
+    assert!(
+        built.text.contains("primary-line-keep-me"),
+        "primary log was prematurely dropped:\n{}",
+        built.text
+    );
 }
 
 #[test]
@@ -323,7 +519,10 @@ fn build_report_truncates_to_budget_keeping_newest_log_lines() {
     let meta = ReportMeta::new("disnans", "Disnans", "0.2.98", "linux", "Ubuntu");
     let mut big = String::new();
     for i in 0..200 {
-        big.push_str(&format!("2026-12-25T08:50:27.000+09:00 I [app] line-{i:03} {}\n", "あ".repeat(10)));
+        big.push_str(&format!(
+            "2026-12-25T08:50:27.000+09:00 I [app] line-{i:03} {}\n",
+            "あ".repeat(10)
+        ));
     }
     let mut input = ReportInput::new(meta);
     input.log_source = LogSource::Inline(big);
@@ -338,7 +537,7 @@ fn build_report_truncates_to_budget_keeping_newest_log_lines() {
 }
 
 #[test]
-fn read_file_tail_handles_multibyte_and_rejects_secrets() {
+fn read_file_tail_handles_multibyte_drops_partial_line_and_rejects_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let logs = dir.path().join("logs");
     fs::create_dir_all(&logs).unwrap();
@@ -353,8 +552,20 @@ fn read_file_tail_handles_multibyte_and_rejects_secrets() {
     assert!(tail.starts_with("... (truncated)\n"));
     assert!(tail.contains("行-49"));
 
+    // A single line longer than max_bytes must drop the key-less trailing fragment.
+    let single_long = logs.join("single.log");
+    fs::write(&single_long, format!("password={}", "z".repeat(400))).unwrap();
+    let long_tail = read_file_tail(&single_long, 100).unwrap();
+    assert_eq!(long_tail, "... (truncated)\n");
+    assert!(!long_tail.contains("zzz"));
+
     // Works secrets path is always refused.
-    let works_secret = dir.path().join(".3pino-works").join("pinohub").join("secrets").join("k.json");
+    let works_secret = dir
+        .path()
+        .join(".3pino-works")
+        .join("pinohub")
+        .join("secrets")
+        .join("k.json");
     fs::create_dir_all(works_secret.parent().unwrap()).unwrap();
     fs::write(&works_secret, r#"{"token":"x"}"#).unwrap();
     assert!(matches!(

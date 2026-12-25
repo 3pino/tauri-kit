@@ -67,6 +67,11 @@ jobs:
           # Only the SDK to compile with (no emulator, no adb)
           packages: 'platforms;android-37.0 build-tools;36.0.0'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Check diag-log for Android
+        run: cargo check -p diag-log --target aarch64-linux-android
       - name: The Android library of the tauri crate
         run: |
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')

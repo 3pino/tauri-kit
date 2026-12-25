@@ -1,16 +1,16 @@
 //! Rotating log storage for single-process and multi-process 3pino Works apps.
 
-use crate::redact::is_secrets_path;
+use crate::redact::{self, is_secrets_path};
 use crate::time::{self, parse_log_line_timestamp};
 use crate::DiagError;
 use app_paths::AppPaths;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Active log file name for single-process apps.
 pub const APP_LOG_FILE: &str = "app.log";
@@ -35,6 +35,10 @@ pub const DEFAULT_MULTI_TOTAL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_MULTI_MAX_FILES: usize = 40;
 /// Default excerpt cap when reading logs into a report (512 KiB).
 pub const DEFAULT_LOG_EXCERPT_BYTES: usize = 512 * 1024;
+/// Default deadline when acquiring advisory log locks so frozen peers cannot hang callers.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 static MULTI_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -70,10 +74,7 @@ impl Level {
 /// Sanitizes a log scope tag (strips whitespace, control characters, and brackets).
 pub fn sanitize_scope(scope: &str) -> String {
     let mut out = String::with_capacity(scope.len().min(64));
-    for ch in scope.chars() {
-        if out.chars().count() >= 64 {
-            break;
-        }
+    for ch in scope.chars().take(64) {
         if ch.is_control() || ch.is_whitespace() || ch == '[' || ch == ']' {
             out.push('_');
         } else {
@@ -85,6 +86,74 @@ pub fn sanitize_scope(scope: &str) -> String {
     } else {
         out
     }
+}
+
+fn sanitize_process_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(48));
+    for ch in name.chars().take(48) {
+        if ch.is_control() || ch.is_whitespace() || ch == '[' || ch == ']' || ch == ':' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "proc".to_owned()
+    } else {
+        out
+    }
+}
+
+fn current_process_name() -> String {
+    let raw = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    sanitize_process_name(&raw)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn current_thread_id() -> u64 {
+    // Safety: SYS_gettid takes no arguments and always returns the calling thread's ID.
+    unsafe { libc::syscall(libc::SYS_gettid) as u64 }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn current_thread_id() -> u64 {
+    let mut tid = 0u64;
+    // Safety: passing null queries the calling thread's numeric ID.
+    unsafe {
+        libc::pthread_threadid_np(0, &mut tid);
+    }
+    tid
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+fn current_thread_id() -> u64 {
+    // Safety: pthread_self has no preconditions.
+    unsafe { libc::pthread_self() as usize as u64 }
+}
+
+#[cfg(windows)]
+fn current_thread_id() -> u64 {
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    // Safety: GetCurrentThreadId has no preconditions.
+    u64::from(unsafe { GetCurrentThreadId() })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn current_thread_id() -> u64 {
+    0
 }
 
 /// Replaces newlines and control characters with spaces and caps character count at `max_chars`.
@@ -102,17 +171,45 @@ pub fn sanitize_text(text: &str, max_chars: usize) -> String {
 
 /// Formats a single diagnostic log line with the current local ISO 8601 timestamp:
 /// `2026-12-25T08:50:27.123+09:00 I [scope] message\n`.
+///
+/// Secrets and home-directory paths are redacted before collapsing newlines and truncating.
 pub fn format_log_line(level: Level, scope: &str, message: &str) -> String {
     format_log_line_at(&time::log_timestamp(), level, scope, message)
 }
 
 /// Formats a single diagnostic log line with an explicit timestamp string.
+///
+/// Secrets and home-directory paths are redacted before collapsing newlines and truncating.
 pub fn format_log_line_at(timestamp: &str, level: Level, scope: &str, message: &str) -> String {
     let clean_scope = sanitize_scope(scope);
     let prefix = format!("{timestamp} {} [{clean_scope}] ", level.tag());
+    format_prefixed_line(&prefix, message)
+}
+
+fn format_multi_log_line(
+    level: Level,
+    scope: &str,
+    proc_name: &str,
+    pid: u32,
+    tid: u64,
+    message: &str,
+) -> String {
+    let clean_scope = sanitize_scope(scope);
+    let prefix = format!(
+        "{} {} [{clean_scope}] [{proc_name}:{pid}:{tid}] ",
+        time::log_timestamp(),
+        level.tag()
+    );
+    format_prefixed_line(&prefix, message)
+}
+
+fn format_prefixed_line(prefix: &str, message: &str) -> String {
+    // Redact before sanitizing newlines and truncating so multi-line secrets and long JSON
+    // lines are scrubbed completely before being cut to `DEFAULT_MAX_LINE_CHARS`.
+    let redacted = redact::redact(message);
     let prefix_chars = prefix.chars().count();
     let msg_budget = DEFAULT_MAX_LINE_CHARS.saturating_sub(prefix_chars);
-    let clean_msg = sanitize_text(message, msg_budget);
+    let clean_msg = sanitize_text(&redacted, msg_budget);
     format!("{prefix}{clean_msg}\n")
 }
 
@@ -133,6 +230,55 @@ pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(DiagError::Io(e)),
+    }
+}
+
+/// Acquires an exclusive advisory file lock, polling `try_lock` until `timeout` expires.
+///
+/// The lock is released automatically when the returned [`File`] is dropped.
+pub(crate) fn acquire_lock_with_timeout(path: &Path, timeout: Duration) -> Result<File, DiagError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            app_paths::fs::ensure_dir(parent)?;
+        }
+    }
+    reject_symlink(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+        opts.share_mode(FILE_SHARE_ALL);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(DiagError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "diagnostic log lock timed out",
+                    )));
+                }
+                std::thread::sleep(LOCK_POLL_INTERVAL);
+            }
+            Err(TryLockError::Error(e)) => return Err(DiagError::Io(e)),
+        }
     }
 }
 
@@ -169,6 +315,9 @@ fn open_read(path: &Path) -> Result<File, DiagError> {
 
 /// Truncates `text` from the start (keeping the newest tail) so it fits within `max_bytes`
 /// without splitting a UTF-8 character, preferring to cut on a line boundary.
+///
+/// If a cut splits a single line longer than `max_bytes` with no newline inside the kept
+/// window, the partial line fragment is dropped so key-less secret tails cannot remain.
 pub(crate) fn truncate_keep_tail(text: &str, max_bytes: usize, marker: &str) -> (String, bool) {
     if text.len() <= max_bytes {
         return (text.to_owned(), false);
@@ -188,7 +337,7 @@ pub(crate) fn truncate_keep_tail(text: &str, max_bytes: usize, marker: &str) -> 
     let aligned = if start > 0 && text.as_bytes().get(start - 1) != Some(&b'\n') {
         match tail.find('\n') {
             Some(nl) if nl + 1 < tail.len() => &tail[nl + 1..],
-            _ => tail,
+            _ => "",
         }
     } else {
         tail
@@ -212,6 +361,9 @@ pub(crate) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
 }
 
 /// Reads the trailing portion of a log file (up to `max_bytes`), refusing symlinks and `secrets/`.
+///
+/// When truncation lands inside a line and no newline follows inside the read window, the
+/// partial leading fragment is discarded instead of returning a key-less value tail.
 pub fn read_file_tail(path: &Path, max_bytes: usize) -> Result<String, DiagError> {
     read_file_tail_checked(path, None, max_bytes)
 }
@@ -258,9 +410,10 @@ pub(crate) fn read_file_tail_checked(
     if !truncated {
         return Ok(raw.into_owned());
     }
+    // Drop any partial leading line so a truncated secret's value is never kept without its key.
     let aligned = match raw.find('\n') {
         Some(nl) if nl + 1 < raw.len() => &raw[nl + 1..],
-        _ => raw.as_ref(),
+        _ => "",
     };
     let mut out = String::with_capacity(marker.len() + aligned.len());
     out.push_str(marker);
@@ -274,12 +427,13 @@ pub(crate) fn read_file_tail_checked(
 
 /// Rotating single-process diagnostic log stored under `<logs_dir>/app.log` and `app.1.log`.
 ///
-/// Operations acquire an OS advisory lock (`app.lock`) via `app-paths` so concurrent
-/// readers/writers/clears within the same or another instance never race on rotation.
+/// Operations acquire an OS advisory lock (`app.lock`) with a bounded timeout
+/// ([`DEFAULT_LOCK_TIMEOUT`]) so concurrent callers never race on rotation or block forever.
 #[derive(Debug, Clone)]
 pub struct SingleProcessLog {
     dir: PathBuf,
     max_file_bytes: u64,
+    lock_timeout: Duration,
 }
 
 impl SingleProcessLog {
@@ -293,7 +447,14 @@ impl SingleProcessLog {
         Self {
             dir: dir.into(),
             max_file_bytes: max_file_bytes.max(1),
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
         }
+    }
+
+    /// Overrides the advisory lock timeout (default: [`DEFAULT_LOCK_TIMEOUT`]).
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
     }
 
     /// Creates a logger using `paths.logs_dir()`.
@@ -321,7 +482,7 @@ impl SingleProcessLog {
         self.dir.join(APP_LOG_LOCK_FILE)
     }
 
-    /// Appends a formatted line to `app.log`, rotating to `app.1.log` when full.
+    /// Appends a formatted, redacted line to `app.log`, rotating to `app.1.log` when full.
     pub fn append(&self, level: Level, scope: &str, message: &str) -> Result<(), DiagError> {
         let line = format_log_line(level, scope, message);
         self.append_raw(&line)
@@ -349,11 +510,12 @@ impl SingleProcessLog {
         reject_symlink(&current)?;
         reject_symlink(&previous)?;
 
-        let _lock = app_paths::fs::FileLock::acquire(&self.lock_path())?;
+        let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         let current_len = fs::metadata(&current).map(|m| m.len()).unwrap_or(0);
         if current_len > 0 && current_len.saturating_add(line.len() as u64) > self.max_file_bytes {
             let _ = fs::remove_file(&previous);
-            fs::rename(&current, &previous)?;
+            // Ignore rename failures (e.g. Windows readers without delete share) so logging continues.
+            let _ = fs::rename(&current, &previous);
         }
         let mut file = open_append(&current)?;
         file.write_all(line.as_bytes())?;
@@ -367,7 +529,7 @@ impl SingleProcessLog {
         if !self.dir.exists() || max_bytes == 0 {
             return Ok(String::new());
         }
-        let _lock = app_paths::fs::FileLock::acquire(&self.lock_path())?;
+        let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         let mut combined = String::new();
         for path in [self.previous_path(), self.current_path()] {
             reject_symlink(&path)?;
@@ -390,7 +552,7 @@ impl SingleProcessLog {
         if !self.dir.exists() {
             return Ok(());
         }
-        let _lock = app_paths::fs::FileLock::acquire(&self.lock_path())?;
+        let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         for path in [self.current_path(), self.previous_path()] {
             remove_regular_file(&path)?;
         }
@@ -452,13 +614,16 @@ struct MultiWriterInner {
 /// Multi-process diagnostic log writer (for apps such as Kakiume where several host
 /// processes log into the same `logs/` directory without contending on a shared lock).
 ///
-/// Each instance writes to `p-<start_ms>-<pid>[-<seq>].log` and rotates to `.1.log`.
+/// Each instance writes to `p-<start_ms>-<pid>[-<seq>].log`, rotates to `.1.log`, and
+/// automatically attaches `[<process>:<pid>:<tid>]` after `[<scope>]`.
 /// Use [`read_multi_dir`] to merge all process files chronologically and
 /// [`clear_multi_dir`] to record a `.cleared` cutoff timestamp.
 pub struct MultiProcessLog {
     dir: PathBuf,
     current: PathBuf,
     previous: PathBuf,
+    proc_name: String,
+    pid: u32,
     inner: Mutex<MultiWriterInner>,
 }
 
@@ -502,6 +667,8 @@ impl MultiProcessLog {
             dir,
             current,
             previous,
+            proc_name: current_process_name(),
+            pid,
             inner: Mutex::new(inner),
         }
     }
@@ -521,9 +688,26 @@ impl MultiProcessLog {
         &self.previous
     }
 
-    /// Appends a formatted line to this process's log file.
+    /// Sanitized process name automatically attached to every line.
+    pub fn process_name(&self) -> &str {
+        &self.proc_name
+    }
+
+    /// Process ID automatically attached to every line.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Appends a formatted, redacted line tagged with `[<process>:<pid>:<tid>]`.
     pub fn append(&self, level: Level, scope: &str, message: &str) -> Result<(), DiagError> {
-        let line = format_log_line(level, scope, message);
+        let line = format_multi_log_line(
+            level,
+            scope,
+            &self.proc_name,
+            self.pid,
+            current_thread_id(),
+            message,
+        );
         self.append_raw(&line)
     }
 
@@ -574,9 +758,15 @@ impl MultiProcessLog {
             reject_symlink(&guard.previous)?;
             reject_symlink(&guard.current)?;
             let _ = fs::remove_file(&guard.previous);
-            fs::rename(&guard.current, &guard.previous)?;
-            guard.file = Some(open_append(&guard.current)?);
-            guard.written = 0;
+            // Ignore rename failures (e.g. Windows readers without delete share) so logging continues.
+            let rotated = fs::rename(&guard.current, &guard.previous).is_ok();
+            let file = open_append(&guard.current)?;
+            guard.written = if rotated {
+                0
+            } else {
+                file.metadata().map(|m| m.len()).unwrap_or(guard.written)
+            };
+            guard.file = Some(file);
         }
         if let Some(file) = guard.file.as_mut() {
             file.write_all(line.as_bytes())?;
@@ -730,7 +920,8 @@ pub fn prune_multi_dir(
 }
 
 /// Reads all `p-*.log` files in `dir`, filters out lines at or before `.cleared`,
-/// merges them chronologically (oldest first), and keeps up to `max_bytes` of the newest lines.
+/// merges them chronologically (oldest first, stable for identical timestamps), and keeps
+/// up to `max_bytes` of the newest lines.
 pub fn read_multi_dir(dir: &Path, max_bytes: usize) -> Result<String, DiagError> {
     reject_secrets_path(dir, Some(dir))?;
     if !dir.exists() || max_bytes == 0 {
@@ -750,12 +941,24 @@ pub fn read_multi_dir(dir: &Path, max_bytes: usize) -> Result<String, DiagError>
     paths.sort();
 
     let mut lines: Vec<(i64, String)> = Vec::new();
+    let mut buf = Vec::new();
     for path in paths {
         let Ok(file) = open_read(&path) else {
             continue;
         };
-        let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
+        let mut reader = BufReader::new(file);
+        loop {
+            buf.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut buf) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(&buf).into_owned();
             let Some((ts_ms, _)) = parse_log_line_timestamp(&line) else {
                 continue;
             };
@@ -768,7 +971,8 @@ pub fn read_multi_dir(dir: &Path, max_bytes: usize) -> Result<String, DiagError>
         }
     }
 
-    lines.sort();
+    // Stable sort by timestamp only so lines emitted in the same millisecond keep their order.
+    lines.sort_by_key(|(ts, _)| *ts);
 
     let mut used = 0usize;
     let mut start = lines.len();
@@ -787,7 +991,8 @@ pub fn read_multi_dir(dir: &Path, max_bytes: usize) -> Result<String, DiagError>
         start = idx;
     }
 
-    let mut out = String::with_capacity(used.saturating_add(if start > 0 { reserve_marker } else { 0 }));
+    let mut out =
+        String::with_capacity(used.saturating_add(if start > 0 { reserve_marker } else { 0 }));
     if start > 0 {
         let marker = format!("... (omitted {start} lines)\n");
         if marker.len() <= max_bytes {

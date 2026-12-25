@@ -16,6 +16,16 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 /// Maximum report text size matching the 3pino Works Server limit (2 MiB).
 pub const MAX_REPORT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Minimum bytes reserved for the primary `log` section before trimming it below extra logs.
+const MIN_PRIMARY_LOG_BYTES: usize = 256 * 1024;
+
+/// Maximum lengths enforced by `POST /pinohub/api/reports`.
+const MAX_SERVER_ID_CHARS: usize = 32;
+const MAX_SERVER_VERSION_CHARS: usize = 64;
+const MAX_SERVER_OS_CHARS: usize = 128;
+const MAX_SERVER_SUMMARY_CHARS: usize = 200;
+const MAX_SERVER_DEVICE_CHARS: usize = 64;
+
 /// Metadata written to the `===== app =====` section and server payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportMeta {
@@ -121,6 +131,8 @@ pub struct ServerReportPayload {
     pub platform: String,
     pub os: String,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     pub text: String,
 }
 
@@ -138,18 +150,40 @@ pub struct BuiltReport {
 }
 
 impl BuiltReport {
-    /// Builds the JSON payload expected by `POST /pinohub/api/reports`.
+    /// Builds the JSON payload expected by `POST /pinohub/api/reports` without a `device` label.
     ///
-    /// `summary` is redacted with the current environment home path.
+    /// `summary` is redacted and normalized to match the server validation rules.
     pub fn server_payload(&self, summary: impl Into<String>) -> ServerReportPayload {
+        self.server_payload_with_device(summary, None)
+    }
+
+    /// Builds the JSON payload expected by `POST /pinohub/api/reports` with an optional `device` label.
+    ///
+    /// `app`, `platform`, `version`, `os`, `summary`, and `device` are normalized to match the
+    /// server validation rules (`os` defaults to `"unknown"` when empty; `summary` and `device`
+    /// are redacted before truncation).
+    pub fn server_payload_with_device(
+        &self,
+        summary: impl Into<String>,
+        device: Option<&str>,
+    ) -> ServerReportPayload {
         let redacted_summary = redact::redact(&summary.into());
+        let os = sanitize_server_text(&self.meta.os, MAX_SERVER_OS_CHARS);
+        let normalized_device = device
+            .map(|d| sanitize_server_text(&redact::redact(d), MAX_SERVER_DEVICE_CHARS))
+            .filter(|d| !d.is_empty());
         ServerReportPayload {
             schema: self.meta.schema,
-            app: self.meta.app.clone(),
-            version: self.meta.version.clone(),
-            platform: self.meta.platform.clone(),
-            os: self.meta.os.clone(),
-            summary: redacted_summary,
+            app: sanitize_server_id(&self.meta.app, "app"),
+            version: sanitize_server_version(&self.meta.version),
+            platform: sanitize_server_id(&self.meta.platform, "unknown"),
+            os: if os.is_empty() {
+                "unknown".to_owned()
+            } else {
+                os
+            },
+            summary: sanitize_server_text(&redacted_summary, MAX_SERVER_SUMMARY_CHARS),
+            device: normalized_device,
             text: self.text.clone(),
         }
     }
@@ -180,10 +214,12 @@ pub fn export_filename(app_id: &str, stamp: &str) -> String {
     format!("{app}-log-{stamp}.txt")
 }
 
-/// Assembles, redacts once, and size-bounds a diagnostic report.
+/// Assembles, redacts, and size-bounds a diagnostic report.
 ///
 /// The returned `text` never exceeds `min(input.max_bytes, MAX_REPORT_BYTES)`.
 /// Any path inside a `secrets/` directory is rejected with [`DiagError::SecretsPathForbidden`].
+/// Other read failures (permission denied, sharing violations, symlinks, lock timeouts) are
+/// recorded inline as `(read failed: ...)` so the rest of the report can still be built.
 pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
     let home_owned = input.home_override.or_else(redact::current_home_dir);
     let home = home_owned.as_deref();
@@ -229,10 +265,15 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
 
     let mut crash_parts = Vec::new();
     if let Some(dir) = known_logs {
-        let local_crash = crash::read_crash_log(dir)?;
-        let trimmed = local_crash.trim_end();
-        if !trimmed.is_empty() {
-            crash_parts.push(trimmed.to_owned());
+        match crash::read_crash_log(dir) {
+            Ok(local_crash) => {
+                let trimmed = local_crash.trim_end();
+                if !trimmed.is_empty() {
+                    crash_parts.push(trimmed.to_owned());
+                }
+            }
+            Err(e @ DiagError::SecretsPathForbidden(_)) => return Err(e),
+            Err(e) => crash_parts.push(format!("(read failed: {e})")),
         }
     }
     for extra in input.crash_extra {
@@ -253,11 +294,19 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
         LogSource::None => String::new(),
         LogSource::SingleProcess { dir, max_bytes } => {
             reject_secrets_path(&dir, known_logs.or(Some(&dir)))?;
-            store::SingleProcessLog::new(dir).read(max_bytes)?
+            match store::SingleProcessLog::new(dir).read(max_bytes) {
+                Ok(text) => text,
+                Err(e @ DiagError::SecretsPathForbidden(_)) => return Err(e),
+                Err(e) => format!("(read failed: {e})"),
+            }
         }
         LogSource::MultiProcess { dir, max_bytes } => {
             reject_secrets_path(&dir, known_logs.or(Some(&dir)))?;
-            store::read_multi_dir(&dir, max_bytes)?
+            match store::read_multi_dir(&dir, max_bytes) {
+                Ok(text) => text,
+                Err(e @ DiagError::SecretsPathForbidden(_)) => return Err(e),
+                Err(e) => format!("(read failed: {e})"),
+            }
         }
         LogSource::Inline(text) => text,
     };
@@ -285,7 +334,11 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
                 path,
                 max_bytes,
             } => {
-                let text = read_file_tail_checked(&path, known_logs, max_bytes)?;
+                let text = match read_file_tail_checked(&path, known_logs, max_bytes) {
+                    Ok(t) => t,
+                    Err(e @ DiagError::SecretsPathForbidden(_)) => return Err(e),
+                    Err(e) => format!("(read failed: {e})"),
+                };
                 if text.starts_with("... (truncated)\n") {
                     truncated = true;
                 }
@@ -295,7 +348,11 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
                 } else {
                     redact::redact_with_home(trimmed, home)
                 };
-                sections.push((sanitize_section_title(&title), body, TrimKind::KeepNewest));
+                sections.push((
+                    sanitize_section_title(&title, home),
+                    body,
+                    TrimKind::KeepNewest,
+                ));
             }
             ExtraLog::Inline {
                 title,
@@ -315,7 +372,11 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
                 } else {
                     body
                 };
-                sections.push((sanitize_section_title(&title), body, TrimKind::KeepNewest));
+                sections.push((
+                    sanitize_section_title(&title, home),
+                    body,
+                    TrimKind::KeepNewest,
+                ));
             }
         }
     }
@@ -327,7 +388,11 @@ pub fn build_report(input: ReportInput) -> Result<BuiltReport, DiagError> {
         } else {
             redact::redact_with_home(trimmed, home)
         };
-        sections.push((sanitize_section_title(&extra.title), body, TrimKind::TailEnd));
+        sections.push((
+            sanitize_section_title(&extra.title, home),
+            body,
+            TrimKind::TailEnd,
+        ));
     }
 
     let (text, size_cut) = assemble_within_limit(&mut sections, limit);
@@ -355,6 +420,34 @@ enum TrimKind {
     TailEnd,
 }
 
+fn is_trimmable(body: &str) -> bool {
+    !body.is_empty() && body != "(truncated)" && body != "(none)"
+}
+
+fn trim_section_by(
+    section: &mut (String, String, TrimKind),
+    reduce_by: usize,
+    marker: &str,
+    end_marker: &str,
+) {
+    let target = section.1.len().saturating_sub(reduce_by);
+    section.1 = if target <= marker.len() {
+        "(truncated)".to_owned()
+    } else {
+        match section.2 {
+            TrimKind::KeepNewest => {
+                let (cut, _) = truncate_keep_tail(&section.1, target, marker);
+                cut
+            }
+            TrimKind::TailEnd => {
+                let keep = target.saturating_sub(end_marker.len());
+                format!("{}{end_marker}", truncate_utf8_prefix(&section.1, keep))
+            }
+            TrimKind::Keep => return,
+        }
+    };
+}
+
 fn assemble_within_limit(
     sections: &mut [(String, String, TrimKind)],
     limit: usize,
@@ -364,65 +457,90 @@ fn assemble_within_limit(
         return (text, false);
     }
 
-    let truncated = true;
-    // Trim order: primary log (index 3), extra logs (4..), crash (2), extra sections, context (1).
-    let mut order: Vec<usize> = Vec::with_capacity(sections.len());
-    if sections.len() > 3 {
-        order.push(3);
-    }
-    for (idx, (_, _, kind)) in sections.iter().enumerate().skip(4) {
-        if *kind == TrimKind::KeepNewest {
-            order.push(idx);
-        }
-    }
-    if sections.len() > 2 {
-        order.push(2);
-    }
-    for (idx, (_, _, kind)) in sections.iter().enumerate().skip(4) {
-        if *kind == TrimKind::TailEnd {
-            order.push(idx);
-        }
-    }
-    if sections.len() > 1 {
-        order.push(1);
-    }
-
     let marker = "... (truncated)\n";
     let end_marker = "\n... (truncated)";
-    for idx in order {
-        let current_len = text.len();
-        if current_len <= limit {
+    let primary_log_floor = MIN_PRIMARY_LOG_BYTES.min(limit / 2);
+
+    // Phase 1: Trim extra logs (indices 4..) and primary log (index 3) largest-first while
+    // keeping a protected floor for the primary `log` section.
+    loop {
+        if text.len() <= limit {
             break;
         }
-        let excess = current_len - limit;
-        let body = &sections[idx].1;
-        if body.is_empty() || body == "(truncated)" || body == "(none)" {
-            continue;
-        }
-        let target = body.len().saturating_sub(excess);
-        let new_body = if target <= marker.len() {
-            "(truncated)".to_owned()
-        } else {
-            match sections[idx].2 {
-                TrimKind::KeepNewest => {
-                    let (cut, _) = truncate_keep_tail(body, target, marker);
-                    cut
-                }
-                TrimKind::TailEnd => {
-                    let keep = target.saturating_sub(end_marker.len());
-                    format!("{}{end_marker}", truncate_utf8_prefix(body, keep))
-                }
-                TrimKind::Keep => continue,
+        let excess = text.len() - limit;
+        let mut best: Option<(usize, usize)> = None; // (idx, reducible_bytes)
+        for (idx, (_, body, kind)) in sections.iter().enumerate() {
+            if *kind != TrimKind::KeepNewest || idx == 2 || !is_trimmable(body) {
+                continue;
             }
+            let floor = if idx == 3 { primary_log_floor } else { 0 };
+            let reducible = body.len().saturating_sub(floor);
+            if reducible == 0 {
+                continue;
+            }
+            if best.is_none_or(|(_, best_red)| reducible > best_red) {
+                best = Some((idx, reducible));
+            }
+        }
+        let Some((idx, reducible)) = best else {
+            break;
         };
-        sections[idx].1 = new_body;
+        let before = sections[idx].1.len();
+        let reduce = excess.min(reducible);
+        trim_section_by(&mut sections[idx], reduce, marker, end_marker);
+        if sections[idx].1.len() >= before {
+            break;
+        }
         text = render_sections(sections);
+    }
+
+    // Phase 2: If still over budget, trim remaining KeepNewest sections (extra logs, crash, log).
+    if text.len() > limit {
+        let mut order: Vec<usize> = (4..sections.len())
+            .filter(|&i| sections[i].2 == TrimKind::KeepNewest)
+            .collect();
+        if sections.len() > 2 {
+            order.push(2);
+        }
+        if sections.len() > 3 {
+            order.push(3);
+        }
+        for idx in order {
+            if text.len() <= limit {
+                break;
+            }
+            let excess = text.len() - limit;
+            if is_trimmable(&sections[idx].1) {
+                trim_section_by(&mut sections[idx], excess, marker, end_marker);
+                text = render_sections(sections);
+            }
+        }
+    }
+
+    // Phase 3: Trim TailEnd extra sections, then context (index 1).
+    if text.len() > limit {
+        let mut order: Vec<usize> = (4..sections.len())
+            .filter(|&i| sections[i].2 == TrimKind::TailEnd)
+            .collect();
+        if sections.len() > 1 {
+            order.push(1);
+        }
+        for idx in order {
+            if text.len() <= limit {
+                break;
+            }
+            let excess = text.len() - limit;
+            if is_trimmable(&sections[idx].1) {
+                trim_section_by(&mut sections[idx], excess, marker, end_marker);
+                text = render_sections(sections);
+            }
+        }
     }
 
     if text.len() > limit {
         text = truncate_utf8_prefix(&text, limit).to_owned();
     }
-    (text, truncated)
+    (text, true)
 }
 
 fn render_sections(sections: &[(String, String, TrimKind)]) -> String {
@@ -452,8 +570,51 @@ fn sanitize_single_line(s: &str) -> String {
         .collect()
 }
 
-fn sanitize_section_title(title: &str) -> String {
-    let cleaned = sanitize_single_line(title).replace('=', " ").trim().to_owned();
+fn sanitize_server_text(s: &str, max_chars: usize) -> String {
+    let cleaned = sanitize_single_line(s);
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+fn sanitize_server_id(s: &str, fallback: &str) -> String {
+    let lowered: String = s
+        .chars()
+        .filter_map(|c| {
+            let l = c.to_ascii_lowercase();
+            if l.is_ascii_lowercase() || l.is_ascii_digit() || l == '-' {
+                Some(l)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let trimmed = lowered.trim_start_matches(|c: char| !c.is_ascii_lowercase());
+    let capped: String = trimmed.chars().take(MAX_SERVER_ID_CHARS).collect();
+    if capped.is_empty() {
+        fallback.to_owned()
+    } else {
+        capped
+    }
+}
+
+fn sanitize_server_version(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '.' | '_' | '+' | '-'))
+        .take(MAX_SERVER_VERSION_CHARS)
+        .collect();
+    if cleaned.is_empty() {
+        "0.0.0".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_section_title(title: &str, home: Option<&str>) -> String {
+    let redacted = redact::redact_with_home(title, home);
+    let cleaned = sanitize_single_line(&redacted)
+        .replace('=', " ")
+        .trim()
+        .to_owned();
     if cleaned.is_empty() {
         "extra".to_owned()
     } else {
@@ -462,16 +623,16 @@ fn sanitize_section_title(title: &str) -> String {
 }
 
 fn stamp_from_created_at(created_at: &str) -> Option<String> {
-    let b = created_at.as_bytes();
-    if b.len() < 19 {
-        return None;
-    }
-    let slice = &created_at[..19];
-    let ok = slice.as_bytes()[4] == b'-'
-        && slice.as_bytes()[7] == b'-'
-        && slice.as_bytes()[10] == b'T'
-        && slice.as_bytes()[13] == b':'
-        && slice.as_bytes()[16] == b':';
+    let slice = created_at.get(..19)?;
+    let b = slice.as_bytes();
+    let ok = b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && [0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
+            .into_iter()
+            .all(|r| b[r].iter().all(u8::is_ascii_digit));
     if !ok {
         return None;
     }
@@ -505,6 +666,8 @@ mod tests {
             Some("20261225-085027")
         );
         assert!(stamp_from_created_at("bad").is_none());
+        // Multi-byte boundary at byte 19 must not panic.
+        assert!(stamp_from_created_at("あいうえおかきくけこ").is_none());
     }
 
     #[test]
@@ -517,7 +680,8 @@ mod tests {
         let secret_file = secrets.join("token.json");
         std::fs::write(&secret_file, r#"{"token":"topsecret"}"#).unwrap();
 
-        let mut input = ReportInput::new(ReportMeta::new("pinohub", "Pinohub", "0.1.0", "linux", "Ubuntu"));
+        let mut input =
+            ReportInput::new(ReportMeta::new("pinohub", "Pinohub", "0.1.0", "linux", "Ubuntu"));
         input.logs_dir = Some(logs);
         input.extra_logs.push(ExtraLog::File {
             title: "leaked".to_owned(),
@@ -536,5 +700,33 @@ mod tests {
         let logs = Path::new("/tmp/app-root/logs");
         let target = Path::new("/tmp/app-root/logs/../secrets/key.pem");
         assert!(reject_secrets_path(target, Some(logs)).is_err());
+    }
+
+    #[test]
+    fn normalizes_server_payload_fields() {
+        let meta = ReportMeta::new("Pinohub!", "Pinohub", "v1.0 beta\n", "Android 16", "");
+        let built = BuiltReport {
+            meta,
+            text: "===== app =====\n".to_owned(),
+            bytes: 16,
+            truncated: false,
+            filename: "pinohub-log-20261225-085027.txt".to_owned(),
+        };
+        let payload = built.server_payload_with_device(
+            format!("summary\nline {}", "a".repeat(250)),
+            Some(&format!("Pixel 9\t{}", "b".repeat(80))),
+        );
+        assert_eq!(payload.app, "pinohub");
+        assert_eq!(payload.version, "v1.0beta");
+        assert_eq!(payload.platform, "android16");
+        assert_eq!(payload.os, "unknown");
+        assert_eq!(payload.summary.chars().count(), MAX_SERVER_SUMMARY_CHARS);
+        assert!(!payload.summary.contains('\n'));
+        let device = payload.device.unwrap();
+        assert_eq!(device.chars().count(), MAX_SERVER_DEVICE_CHARS);
+        assert!(!device.contains('\t'));
+
+        let no_dev = built.server_payload("ok");
+        assert!(no_dev.device.is_none());
     }
 }

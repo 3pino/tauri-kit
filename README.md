@@ -274,11 +274,11 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 
 Tauri に依存しない診断ログのクレートです。保存先は `app-paths` の `logs/` を使います。`secrets/` 配下のファイルとシンボリックリンクは読み書きしません。
 
-- 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。
-- 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、改行と制御文字は空白に置き換わり、上限は 2,000 文字です。
-- 秘密の除去は `build_report` の中で 1 回のみ適用します。返った `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使い、確認した内容と送る内容を一致させます。
-- `BuiltReport.text` は 2 MiB 以下です。`server_payload(summary)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
-- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。記録の失敗は無視します。
+- 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他、既定の待ち上限 200 ms）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。
+- 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
+- `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
+- `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
+- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、記号化には短い上限時間を設けます。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
 
 ## 開発

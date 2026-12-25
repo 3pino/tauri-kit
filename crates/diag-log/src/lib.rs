@@ -24,9 +24,9 @@ pub use store::{
     clear_logs_dir, clear_multi_dir, format_log_line, format_log_line_at, prune_multi_dir,
     read_file_tail, read_multi_dir, sanitize_scope, sanitize_text, Level, MultiProcessConfig,
     MultiProcessLog, SingleProcessLog, APP_LOG_FILE, APP_LOG_LOCK_FILE, APP_LOG_PREV_FILE,
-    CLEARED_MARKER_FILE, CRASH_LOG_FILE, DEFAULT_APP_LOG_MAX_BYTES, DEFAULT_LOG_EXCERPT_BYTES,
-    DEFAULT_MAX_LINE_CHARS, DEFAULT_MULTI_FILE_MAX_BYTES, DEFAULT_MULTI_MAX_FILES,
-    DEFAULT_MULTI_TOTAL_MAX_BYTES,
+    CLEARED_MARKER_FILE, CRASH_LOG_FILE, DEFAULT_APP_LOG_MAX_BYTES, DEFAULT_LOCK_TIMEOUT,
+    DEFAULT_LOG_EXCERPT_BYTES, DEFAULT_MAX_LINE_CHARS, DEFAULT_MULTI_FILE_MAX_BYTES,
+    DEFAULT_MULTI_MAX_FILES, DEFAULT_MULTI_TOTAL_MAX_BYTES,
 };
 
 use std::fmt;
