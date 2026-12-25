@@ -2,7 +2,7 @@
 //!
 //! The endpoint is made and checked as the developer CLI's (`dev_ipc::local`): this user only. A request that quits the
 //! app is answered first; the client says with an empty line that it has the answer, and the connection stays open until
-//! the process ends.
+//! the process ends. A client that goes away before that has given up, and nothing is closed.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +35,15 @@ pub trait App: Send + Sync + 'static {
     fn leave(self: Arc<Self>, purpose: Purpose);
 }
 
-/// What to do once the client has the reply
-type After = Box<dyn FnOnce() + Send>;
+/// What a reply leads to
+#[derive(Debug, Clone, Copy)]
+enum Next {
+    Nothing,
+    /// The app is closing for an earlier request: this connection is kept like that one
+    Wait,
+    /// Closing has been taken for this request: it begins once the client has the reply
+    Leave(Purpose),
+}
 
 fn error(code: &str, message: &str) -> Reply {
     Reply::Error {
@@ -45,17 +52,20 @@ fn error(code: &str, message: &str) -> Reply {
     }
 }
 
-async fn answer<A: App>(app: &Arc<A>, command: Command) -> (Reply, Option<After>) {
+async fn answer<A: App>(app: &Arc<A>, command: Command) -> (Reply, Next) {
     let asked = app.clone();
     let Ok(mut status) = tokio::task::spawn_blocking(move || asked.status()).await else {
-        return (error("failed", "the app cannot tell its status"), None);
+        return (
+            error("failed", "the app cannot tell its status"),
+            Next::Nothing,
+        );
     };
     let (purpose, confirmed) = match command {
-        Command::Status => return (Reply::Status { status }, None),
+        Command::Status => return (Reply::Status { status }, Next::Nothing),
         Command::Exit { confirmed } => (Purpose::Exit, confirmed),
         Command::Restart { confirmed } => {
             if !app.replaced() {
-                return (Reply::NotReplaced { status }, None);
+                return (Reply::NotReplaced { status }, Next::Nothing);
             }
             (Purpose::Restart, confirmed)
         }
@@ -68,20 +78,15 @@ async fn answer<A: App>(app: &Arc<A>, command: Command) -> (Reply, Option<After>
         }
     };
     match app.works().close(purpose, confirmed.as_deref()) {
-        Ok(()) => {
-            let app = app.clone();
-            (accepted(status), Some(Box::new(move || app.leave(purpose))))
-        }
+        Ok(()) => (accepted(status), Next::Leave(purpose)),
         // Already on the way: the client waits for it too
-        Err(Refusal::Closing(closing)) if closing == purpose => {
-            (accepted(status), Some(Box::new(|| {})))
-        }
+        Err(Refusal::Closing(closing)) if closing == purpose => (accepted(status), Next::Wait),
         Err(Refusal::Confirm(snapshot)) => {
             snapshot.apply(&mut status);
-            (Reply::Confirm { status }, None)
+            (Reply::Confirm { status }, Next::Nothing)
         }
         Err(Refusal::Closing(_) | Refusal::Prepared) => {
-            (error("busy", "an update is in progress"), None)
+            (error("busy", "an update is in progress"), Next::Nothing)
         }
     }
 }
@@ -97,7 +102,7 @@ async fn write<S: AsyncWrite + Unpin>(stream: &mut S, reply: &Reply) {
 }
 
 /// Answers the one request of a connection. `keep` gets the connection of a request that closes the app.
-async fn serve<A, S>(app: Arc<A>, mut stream: S, keep: impl FnOnce(S))
+pub(crate) async fn serve<A, S>(app: Arc<A>, mut stream: S, keep: impl FnOnce(S))
 where
     A: App,
     S: AsyncRead + AsyncWrite + Unpin,
@@ -106,21 +111,33 @@ where
     let Ok(Ok(Some(line))) = tokio::time::timeout(REQUEST_TIMEOUT, read).await else {
         return;
     };
-    let (reply, after) = match serde_json::from_slice::<Request>(&line) {
+    let (reply, next) = match serde_json::from_slice::<Request>(&line) {
         Ok(request) if request.v == PROTOCOL_VERSION => answer(&app, request.command).await,
-        Ok(_) => (error("unsupported", "unsupported protocol version"), None),
-        Err(_) => (error("invalid", "the request is not valid"), None),
+        Ok(_) => (
+            error("unsupported", "unsupported protocol version"),
+            Next::Nothing,
+        ),
+        Err(_) => (error("invalid", "the request is not valid"), Next::Nothing),
     };
     write(&mut stream, &reply).await;
-    match after {
-        Some(after) => {
-            // Closing right after writing could lose the reply
-            let ack = local::read_line(&mut stream, 1);
-            let _ = tokio::time::timeout(ACK_TIMEOUT, ack).await;
+    if matches!(next, Next::Nothing) {
+        local::drain(&mut stream).await;
+        return;
+    }
+    // Closing right after writing could lose the reply
+    let ack = local::read_line(&mut stream, 1);
+    // A client that is silent still has the connection; one that closed it has given up
+    let waiting = matches!(
+        tokio::time::timeout(ACK_TIMEOUT, ack).await,
+        Err(_) | Ok(Ok(Some(_)))
+    );
+    match next {
+        Next::Leave(purpose) if !waiting => app.works().cancel(purpose),
+        Next::Leave(purpose) => {
             keep(stream);
-            after();
+            app.leave(purpose);
         }
-        None => local::drain(&mut stream).await,
+        Next::Wait | Next::Nothing => keep(stream),
     }
 }
 

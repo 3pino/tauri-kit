@@ -159,6 +159,14 @@ impl Works {
         Ok(())
     }
 
+    /// Goes on running: the one who asked to close for `purpose` went away before it began.
+    pub fn cancel(&self, purpose: Purpose) {
+        let mut inner = self.lock();
+        if inner.phase == Phase::Closing(purpose) {
+            inner.phase = Phase::Running;
+        }
+    }
+
     /// `prepare` has saved and interrupted.
     pub fn prepared(&self) {
         let mut inner = self.lock();

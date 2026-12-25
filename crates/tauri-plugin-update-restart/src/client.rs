@@ -275,8 +275,8 @@ mod tests {
 
     use super::*;
     use crate::protocol::WorkKind;
-    use crate::server::{App, bind, bind_keeping};
-    use crate::work::{Purpose, Works};
+    use crate::server::{App, bind, bind_keeping, serve};
+    use crate::work::{Phase, Purpose, Works};
 
     const LONG: Duration = Duration::from_secs(60);
 
@@ -527,6 +527,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left.recv().await, Some(Purpose::Exit));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_gives_up_does_not_close_the_app() {
+        let mut fixture = fixture(std::process::id(), true);
+        let (mut client, server) = tokio::io::duplex(1024);
+        write(&mut client, b"{\"v\":1,\"cmd\":\"exit\"}\n")
+            .await
+            .unwrap();
+        drop(client);
+        serve(fixture.app.clone(), server, |_| panic!("nothing to keep")).await;
+        assert_eq!(fixture.app.works.phase(), Phase::Running);
+        assert!(fixture.left.try_recv().is_err());
     }
 
     #[tokio::test]
