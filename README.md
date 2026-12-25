@@ -416,7 +416,7 @@ Android ではアプリを終了させず、保存して中断します（`prepa
 - 作業の登録と、保存・中断のフックは、PC と同じ Rust の API と JS のコマンドです。ウィンドウの大きさなどは保存しません
 - JS のコマンドは `set_work`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
 - アプリ内の更新ボタン: 確認 → `prepare` → `tauri-plugin-apk-updater` の `download_and_install`（Pinohub に依頼します。無ければシステムのインストーラー）
-- `prepare` の後のインストールは、30 分以内に行います。インストールしなかった場合、`prepare` で保存した内容が戻るのは、10 分以内の起動のみです
+- 更新しなかった場合、`prepare` で保存した `keep` が戻るのは、30 分以内の起動のみです。ただし、起動しないまま別の更新が入ると、古い `keep` が戻ります
 - 中断（`on_interrupt`・JS の `interrupt`）では作業のみを終え、常駐の接続などは停止せず、アプリは使える状態のままにします。中断した送信は、動いている画面でも未送信にします
 - 画面の無いサービスが行う作業は、Kotlin で登録します。アプリのプラグインの `build.gradle.kts` に `implementation(project(":tauri-plugin-update-restart"))` を足します
 

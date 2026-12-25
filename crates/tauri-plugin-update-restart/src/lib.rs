@@ -94,17 +94,13 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
             #[cfg(not(target_os = "android"))]
             let (restore_file, log) = (state::restore_file(&app_id), Log::of_app(&app_id));
             #[cfg(target_os = "android")]
-            let android::Registered {
-                restore_file,
-                log,
-                installed_at_ms,
-            } = android::register(&_api, &app_id)?;
+            let (restore_file, log) = android::register(&_api, &app_id)?;
             let shared = Arc::new(Shared::new(app.clone(), app_id, restore_file, log));
             app.manage(UpdateRestart(shared.clone()));
             #[cfg(any(windows, target_os = "linux"))]
             shared.start();
             #[cfg(target_os = "android")]
-            android::attach(shared, installed_at_ms);
+            android::attach(shared);
             Ok(())
         })
         .on_page_load(|webview, payload| {

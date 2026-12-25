@@ -10,13 +10,20 @@ use tauri::{Manager, Runtime};
 use crate::hooks::SaveError;
 use crate::protocol::PrepareOutcome;
 use crate::restore::Geometry;
-use crate::state::Shared;
+use crate::state::{Shared, now_ms};
 use crate::work::{Purpose, Refusal};
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::{Registered, attach, register};
+pub(crate) use bridge::{attach, register};
 
 impl<R: Runtime> Shared<R> {
+    /// As the plugin is set up, before anything is taken or saved: what a `prepare` saved is dropped if no update
+    /// followed it (see [`Store::expire_unless_updated`](crate::restore::Store::expire_unless_updated)).
+    pub(crate) fn drop_out_of_date(&self) {
+        let version = self.app.package_info().version.to_string();
+        self.store.expire_unless_updated(&version, now_ms());
+    }
+
     /// Saves and interrupts, and goes on running until the install replaces the app. So it can prepare again, after work
     /// that started since or an install that failed.
     pub(crate) async fn prepare_in_place(
@@ -81,45 +88,30 @@ mod bridge {
     use crate::hooks::SaveError;
     use crate::logging::Log;
     use crate::protocol::{PrepareOutcome, Status};
-    use crate::state::{Shared, lock, now_ms, restore_file_in};
+    use crate::state::{Shared, lock, restore_file_in};
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct AppInfo {
+    struct Dirs {
         files_dir: PathBuf,
-        last_update_time: u64,
     }
 
-    /// What the Kotlin side tells as the plugin is set up.
-    pub(crate) struct Registered {
-        /// Where the app keeps what to restore
-        pub restore_file: Option<PathBuf>,
-        pub log: Log,
-        /// When the app's package was last installed
-        pub installed_at_ms: u64,
-    }
-
-    /// Registers the Kotlin plugin.
+    /// Registers the Kotlin plugin, and returns where the app keeps what to restore, and its log.
     pub(crate) fn register<R: Runtime, C: DeserializeOwned>(
         api: &PluginApi<R, C>,
         app_id: &str,
-    ) -> Result<Registered, Box<dyn Error>> {
+    ) -> Result<(Option<PathBuf>, Log), Box<dyn Error>> {
         let plugin =
             api.register_android_plugin("dev.threepino.updaterestart", "UpdateRestartPlugin")?;
-        let info: AppInfo = plugin.run_mobile_plugin("appInfo", ())?;
-        let paths = app_paths::WorksHome::from_android_files_dir(info.files_dir)
+        let dirs: Dirs = plugin.run_mobile_plugin("filesDir", ())?;
+        let paths = app_paths::WorksHome::from_android_files_dir(dirs.files_dir)
             .and_then(|home| home.app(app_id));
-        let (restore_file, log) = match paths {
+        Ok(match paths {
             Ok(paths) => (Some(restore_file_in(&paths)), Log::in_dir(paths.logs_dir())),
             Err(e) => {
                 eprintln!("update restart: nothing is restored: {e}");
                 (None, Log::default())
             }
-        };
-        Ok(Registered {
-            restore_file,
-            log,
-            installed_at_ms: info.last_update_time,
         })
     }
 
@@ -142,11 +134,8 @@ mod bridge {
 
     static RUNNING: Mutex<Option<Arc<dyn Running>>> = Mutex::new(None);
 
-    /// Before any window takes what is restored.
-    pub(crate) fn attach<R: Runtime>(shared: Arc<Shared<R>>, installed_at_ms: u64) {
-        shared
-            .store
-            .expire_unless_installed(installed_at_ms, now_ms());
+    pub(crate) fn attach<R: Runtime>(shared: Arc<Shared<R>>) {
+        shared.drop_out_of_date();
         *lock(&RUNNING) = Some(shared);
     }
 
@@ -221,7 +210,7 @@ mod tests {
     use super::*;
     use crate::logging::Log;
     use crate::protocol::WorkKind;
-    use crate::restore::{RestoredWindow, SCREEN_STATE_MAX_AGE_MS, Saved, Store};
+    use crate::restore::{RestoredWindow, Saved, Store};
     use crate::state::{UpdateRestart, now_ms};
     use crate::work::Phase;
 
@@ -248,6 +237,8 @@ mod tests {
             Some(file),
             Log::default(),
         ));
+        // As the plugin's setup does
+        shared.drop_out_of_date();
         let update = UpdateRestart(shared.clone());
         update.on_save("page", |_| {
             Ok(Saved {
@@ -313,18 +304,25 @@ mod tests {
     }
 
     #[test]
-    fn what_prepare_saved_is_not_brought_back_late_when_no_install_followed() {
+    fn what_prepare_saved_is_brought_back_days_later_only_by_another_version() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("update-restart.json");
         let fixture = fixture(file.clone());
         let prepared = tauri::async_runtime::block_on(fixture.shared.prepare_in_place(None));
         assert_eq!(prepared.unwrap(), PrepareOutcome::Ready);
+        let saved = std::fs::read(&file).unwrap();
 
-        // The install is cancelled, and the app is started again much later
-        let later = now_ms() + SCREEN_STATE_MAX_AGE_MS + 1000;
-        let next = Store::load(Some(file), later);
-        next.expire_unless_installed(0, later);
-        assert_eq!(next.take_rust("page").keep, None);
+        let days_later = now_ms() + 3 * 24 * 60 * 60 * 1000;
+        let start = |version: &str| {
+            std::fs::write(&file, &saved).unwrap();
+            let next = Store::load(Some(file.clone()), days_later);
+            next.expire_unless_updated(version, days_later);
+            next.take_rust("page").keep
+        };
+        let version = fixture.shared.app.package_info().version.to_string();
+        // Still the same version: the install was cancelled
+        assert_eq!(start(&version), None);
+        assert_eq!(start(&format!("{version}-beta.1")), Some(json!("draft")));
     }
 
     #[test]
@@ -347,7 +345,7 @@ mod tests {
         let plugin = include_str!(
             "../android/src/main/java/dev/threepino/updaterestart/UpdateRestartPlugin.kt"
         );
-        for name in ["fun appInfo(", "\"filesDir\"", "\"lastUpdateTime\""] {
+        for name in ["fun filesDir(", "\"filesDir\""] {
             assert!(plugin.contains(name), "{name}");
         }
         let kotlin =
