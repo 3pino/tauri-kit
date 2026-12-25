@@ -651,6 +651,76 @@ fn symlink_in_logs_is_rejected() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_log_directory_symlinked_into_secrets_is_never_written() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join(".3pino-works").join("ime");
+    let secrets = app.join("secrets");
+    fs::create_dir_all(&secrets).unwrap();
+    let entries = || fs::read_dir(&secrets).unwrap().count();
+
+    // a symlink before the first line: the directory itself, or a parent of a directory that does not exist
+    // yet. Each writer gets such a directory to itself, and nothing at all may appear in `secrets/`.
+    let direct = dir.path().join("direct");
+    symlink(&secrets, &direct).unwrap();
+    let refused = |result: Result<(), DiagError>| {
+        assert!(matches!(result, Err(DiagError::SecretsPathForbidden(_))));
+        assert_eq!(entries(), 0);
+    };
+    for logs in [
+        direct.clone(),
+        direct.join("single"),
+        direct.join("a").join("logs"),
+    ] {
+        let single = SingleProcessLog::new(&logs);
+        refused(single.info("app", "first"));
+        refused(single.info("app", "second"));
+    }
+    for logs in [
+        direct.clone(),
+        direct.join("multi"),
+        direct.join("b").join("logs"),
+    ] {
+        let multi = MultiProcessLog::new(&logs);
+        refused(multi.info("ime", "first"));
+        refused(multi.info("ime", "second"));
+    }
+
+    // replaced by a symlink after the writer opened its file
+    let logs = app.join("logs");
+    let writer = MultiProcessLog::with_config(
+        &logs,
+        MultiProcessConfig {
+            max_file_bytes: 400,
+            ..MultiProcessConfig::default()
+        },
+    );
+    writer.info("ime", "before").unwrap();
+    let single = SingleProcessLog::new(&logs);
+    single.info("app", "before").unwrap();
+    let moved = app.join("moved");
+    fs::rename(&logs, &moved).unwrap();
+    symlink(&secrets, &logs).unwrap();
+    let before = entries();
+    assert!(single.info("app", "line").is_err());
+    // the open handle still writes to the file that passed the check, until it has to reopen
+    let error = (0..20).find_map(|_| writer.info("ime", "later").err());
+    assert!(matches!(error, Some(DiagError::SecretsPathForbidden(_))));
+    assert!(writer.info("ime", "after rotation").is_err());
+    assert_eq!(entries(), before);
+}
+
+#[test]
+fn clear_multi_dir_removes_the_crash_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    record_crash_with_limits(&logs, "crash entry", 4096, 5).unwrap();
+    clear_multi_dir(&logs).unwrap();
+    assert_eq!(read_crash_log(&logs).unwrap(), "");
+}
+
 #[test]
 fn redaction_does_not_bleed_into_next_log_line() {
     let cases = [
