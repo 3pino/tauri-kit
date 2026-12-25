@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.12.1
+最終更新: v0.12.2
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
@@ -24,7 +24,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -58,7 +58,7 @@ tauri::Builder::default()
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -97,7 +97,7 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
@@ -121,7 +121,7 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shizuku::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `shizuku:default`。
@@ -176,7 +176,7 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_pinohub::init())`（すべての OS）。`src-tauri/capabilities/*.json` に権限 `pinohub:default`（読むだけなら `pinohub:allow-server`）。
@@ -250,7 +250,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 
 ```toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-tauri-plugin-dev = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-dev = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/src/lib.rs`:
@@ -290,7 +290,7 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.1" }
+tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "v0.12.2" }
 ```
 
 `src-tauri/src/lib.rs`:
