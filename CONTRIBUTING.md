@@ -6,7 +6,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 ## 構成
 
-- `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）
+- `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）と、ドラッグの不具合の回避（`window_drag.rs`。試験は Windows のみで、CI の `test-windows` が動かす）
 - `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/pinohub/`・`crates/tauri-plugin-diag/`: Tauri のプラグイン（Rust と Kotlin）
 - `crates/app-paths/`: 統一保存フォルダのパス解決・権限付き作成・原子的書き込み・移行の補助・JSONC（Tauri 非依存）
 - `crates/diag-log/`: 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri 非依存）

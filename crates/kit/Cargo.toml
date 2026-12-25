@@ -25,5 +25,13 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-window-state = "2"
 
+# The window subclass of window_drag.rs
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 tempfile = "3"
+
+# The test of window_drag.rs drives windows of the tao that tauri uses (a single version is resolved)
+[target.'cfg(windows)'.dev-dependencies]
+tao = "0.38"
