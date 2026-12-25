@@ -25,10 +25,13 @@ class UpdateRestartPlugin(private val activity: Activity) : Plugin(activity) {
         RustBridge.pluginMade = true
     }
 
-    /** For the Rust side as it is set up: where the app's files are. */
+    /** For the Rust side as it is set up: where the app's files are, and when its package was last installed. */
     @Command
-    fun filesDir(invoke: Invoke) {
-        invoke.resolve(JSObject().put("filesDir", activity.filesDir.absolutePath))
+    fun appInfo(invoke: Invoke) {
+        val info = JSObject()
+        info.put("filesDir", activity.filesDir.absolutePath)
+        info.put("lastUpdateTime", activity.packageManager.getPackageInfo(activity.packageName, 0).lastUpdateTime)
+        invoke.resolve(info)
     }
 
     @Command

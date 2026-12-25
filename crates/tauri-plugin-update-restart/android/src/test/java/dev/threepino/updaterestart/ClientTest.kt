@@ -30,6 +30,31 @@ class ClientTest {
         assertTrue(parse("not JSON") is Answer.Failed)
     }
 
+    /** Fails the test if the provider is asked. */
+    private val notAsked = { throw AssertionError("the provider is asked") }
+
+    @Test
+    fun onlyAProviderOfTheAppsOwnIsAsked() {
+        for (owner in listOf(null, "dev.other.app")) {
+            val answer = UpdateRestartClient.ask("dev.disnans.app", owner, { true }, 10_000, notAsked)
+            assertEquals(Answer.Unsupported, answer)
+        }
+    }
+
+    @Test
+    fun anAppThatIsNotRunningIsNotAsked() {
+        val answer = UpdateRestartClient.ask("dev.disnans.app", "dev.disnans.app", { false }, 10_000, notAsked)
+        assertEquals(Answer.NotRunning, answer)
+    }
+
+    @Test
+    fun aRunningAppIsAsked() {
+        val answer = UpdateRestartClient.ask("dev.disnans.app", "dev.disnans.app", { true }, 10_000) {
+            """{"result":"ready"}"""
+        }
+        assertEquals(Answer.Ready, answer)
+    }
+
     @Test
     fun anAppWithoutTheMethodIsAnOldOne() {
         assertEquals(Answer.Unsupported, UpdateRestartClient.exchange(10_000) { null })

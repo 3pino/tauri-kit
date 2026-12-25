@@ -1,7 +1,7 @@
 package dev.threepino.updaterestart
 
+import android.content.ContentResolver
 import android.content.Context
-import android.net.Uri
 import org.json.JSONException
 import org.json.JSONObject
 import java.util.concurrent.ExecutionException
@@ -32,7 +32,7 @@ object UpdateRestartClient {
         /** To `prepare`: work that was not confirmed is in progress. Ask the user, then prepare with `status.mark`. */
         data class Confirm(val status: Status) : Answer()
 
-        /** To `prepare`: another one is running. */
+        /** To `prepare`: another one is running (the app's own update button), so the update is not installed. */
         object Busy : Answer()
 
         /** The app is not running: there is nothing to save or interrupt, and it was not started. */
@@ -41,10 +41,16 @@ object UpdateRestartClient {
         /** A version of the app without the provider: it is updated as before. */
         object Unsupported : Answer()
 
-        /** No answer in time: treated like [Unsupported]. */
+        /**
+         * No answer in time. To `status`: treated like [Unsupported]. To `prepare`: the app may still be saving, so
+         * the update is not installed.
+         */
         object NoReply : Answer()
 
-        /** The app answered with an error. To `prepare`: it could not save, so the update is not installed. */
+        /**
+         * The app answered with an error, or ended while it was asked. To `status`: treated like [Unsupported]. To
+         * `prepare`: it did not save, so the update is not installed.
+         */
         data class Failed(val message: String) : Answer()
     }
 
@@ -56,7 +62,8 @@ object UpdateRestartClient {
     /**
      * [running] tells whether the app's process is running (through Shizuku: `pidof <pkg>`), as asking an app that is
      * not running would start it. It is called only for an app that has the provider. When it cannot tell, it should
-     * say true: an app taken for stopped is replaced without being asked, in the middle of a call too.
+     * say true: an app taken for stopped is replaced without being asked, in the middle of a call too. The time limit
+     * of the answer does not cover it: it needs a short one of its own.
      */
     @JvmStatic
     fun status(context: Context, pkg: String, running: () -> Boolean): Answer =
@@ -76,12 +83,34 @@ object UpdateRestartClient {
         timeoutMs: Long,
     ): Answer {
         val authority = Contract.authority(pkg)
-        val provider = context.packageManager.resolveContentProvider(authority, 0)
+        val owner = context.packageManager.resolveContentProvider(authority, 0)?.packageName
+        return ask(pkg, owner, running, timeoutMs) { callProvider(context.contentResolver, authority, method, arg) }
+    }
+
+    /** [owner] is the package that has the app's authority, or null; [call] asks its provider for the `reply`. */
+    internal fun ask(
+        pkg: String,
+        owner: String?,
+        running: () -> Boolean,
+        timeoutMs: Long,
+        call: () -> String?,
+    ): Answer {
         // An authority is first come, first served: it must be the app's own
-        if (provider == null || provider.packageName != pkg) return Answer.Unsupported
+        if (owner != pkg) return Answer.Unsupported
         if (!running()) return Answer.NotRunning
-        return exchange(timeoutMs) {
-            context.contentResolver.call(Uri.parse("content://$authority"), method, arg, null)?.getString("reply")
+        return exchange(timeoutMs, call)
+    }
+
+    /**
+     * Through an unstable reference to the provider: with the stable one of `ContentResolver.call`, Android ends the
+     * caller too when the app's process ends before it has answered.
+     */
+    private fun callProvider(resolver: ContentResolver, authority: String, method: String, arg: String?): String? {
+        val client = resolver.acquireUnstableContentProviderClient(authority) ?: return null
+        try {
+            return client.call(method, arg, null)?.getString("reply")
+        } finally {
+            client.close()
         }
     }
 

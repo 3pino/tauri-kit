@@ -14,7 +14,7 @@ use crate::state::Shared;
 use crate::work::{Purpose, Refusal};
 
 #[cfg(target_os = "android")]
-pub(crate) use bridge::{attach, register};
+pub(crate) use bridge::{Registered, attach, register};
 
 impl<R: Runtime> Shared<R> {
     /// Saves and interrupts, and goes on running until the install replaces the app. So it can prepare again, after work
@@ -81,30 +81,45 @@ mod bridge {
     use crate::hooks::SaveError;
     use crate::logging::Log;
     use crate::protocol::{PrepareOutcome, Status};
-    use crate::state::{Shared, lock, restore_file_in};
+    use crate::state::{Shared, lock, now_ms, restore_file_in};
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct Dirs {
+    struct AppInfo {
         files_dir: PathBuf,
+        last_update_time: u64,
     }
 
-    /// Registers the Kotlin plugin, and returns where the app keeps what to restore, and its log.
+    /// What the Kotlin side tells as the plugin is set up.
+    pub(crate) struct Registered {
+        /// Where the app keeps what to restore
+        pub restore_file: Option<PathBuf>,
+        pub log: Log,
+        /// When the app's package was last installed
+        pub installed_at_ms: u64,
+    }
+
+    /// Registers the Kotlin plugin.
     pub(crate) fn register<R: Runtime, C: DeserializeOwned>(
         api: &PluginApi<R, C>,
         app_id: &str,
-    ) -> Result<(Option<PathBuf>, Log), Box<dyn Error>> {
+    ) -> Result<Registered, Box<dyn Error>> {
         let plugin =
             api.register_android_plugin("dev.threepino.updaterestart", "UpdateRestartPlugin")?;
-        let dirs: Dirs = plugin.run_mobile_plugin("filesDir", ())?;
-        let paths = app_paths::WorksHome::from_android_files_dir(dirs.files_dir)
+        let info: AppInfo = plugin.run_mobile_plugin("appInfo", ())?;
+        let paths = app_paths::WorksHome::from_android_files_dir(info.files_dir)
             .and_then(|home| home.app(app_id));
-        Ok(match paths {
+        let (restore_file, log) = match paths {
             Ok(paths) => (Some(restore_file_in(&paths)), Log::in_dir(paths.logs_dir())),
             Err(e) => {
                 eprintln!("update restart: nothing is restored: {e}");
                 (None, Log::default())
             }
+        };
+        Ok(Registered {
+            restore_file,
+            log,
+            installed_at_ms: info.last_update_time,
         })
     }
 
@@ -127,7 +142,11 @@ mod bridge {
 
     static RUNNING: Mutex<Option<Arc<dyn Running>>> = Mutex::new(None);
 
-    pub(crate) fn attach<R: Runtime>(shared: Arc<Shared<R>>) {
+    /// Before any window takes what is restored.
+    pub(crate) fn attach<R: Runtime>(shared: Arc<Shared<R>>, installed_at_ms: u64) {
+        shared
+            .store
+            .expire_unless_installed(installed_at_ms, now_ms());
         *lock(&RUNNING) = Some(shared);
     }
 
@@ -202,7 +221,7 @@ mod tests {
     use super::*;
     use crate::logging::Log;
     use crate::protocol::WorkKind;
-    use crate::restore::{RestoredWindow, Saved, Store};
+    use crate::restore::{RestoredWindow, SCREEN_STATE_MAX_AGE_MS, Saved, Store};
     use crate::state::{UpdateRestart, now_ms};
     use crate::work::Phase;
 
@@ -294,6 +313,21 @@ mod tests {
     }
 
     #[test]
+    fn what_prepare_saved_is_not_brought_back_late_when_no_install_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("update-restart.json");
+        let fixture = fixture(file.clone());
+        let prepared = tauri::async_runtime::block_on(fixture.shared.prepare_in_place(None));
+        assert_eq!(prepared.unwrap(), PrepareOutcome::Ready);
+
+        // The install is cancelled, and the app is started again much later
+        let later = now_ms() + SCREEN_STATE_MAX_AGE_MS + 1000;
+        let next = Store::load(Some(file), later);
+        next.expire_unless_installed(0, later);
+        assert_eq!(next.take_rust("page").keep, None);
+    }
+
+    #[test]
     fn without_a_screen_the_next_start_is_not_told_which_windows_to_open() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("update-restart.json");
@@ -310,6 +344,12 @@ mod tests {
     /// Nothing else checks that the names agree before a device runs it
     #[test]
     fn the_jni_functions_are_named_as_kotlin_asks_for_them() {
+        let plugin = include_str!(
+            "../android/src/main/java/dev/threepino/updaterestart/UpdateRestartPlugin.kt"
+        );
+        for name in ["fun appInfo(", "\"filesDir\"", "\"lastUpdateTime\""] {
+            assert!(plugin.contains(name), "{name}");
+        }
         let kotlin =
             include_str!("../android/src/main/java/dev/threepino/updaterestart/RustBridge.kt");
         let rust = include_str!("android.rs");

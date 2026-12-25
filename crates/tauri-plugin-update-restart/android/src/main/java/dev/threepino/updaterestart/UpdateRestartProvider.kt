@@ -24,26 +24,16 @@ class UpdateRestartProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val ctx = context ?: return null
-        val caller = callingPackage
-        if (!Contract.isPinohub(caller) { Contract.signers(ctx, Contract.PINOHUB_PACKAGE) }) {
-            Log.w(TAG, "refused $method: $caller")
-            throw SecurityException("pinohub only")
-        }
-        val answer = try {
-            val coordinator = Coordinator.of(ctx)
-            when (method) {
-                Contract.STATUS -> Coordinator.result(Contract.STATUS).put("status", coordinator.status())
-                Contract.PREPARE -> coordinator.prepare(arg)
-                // A method this version does not know
-                else -> return null
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "$method failed", e)
-            Coordinator.error(e)
-        }
+        val reply = reply(
+            callingPackage,
+            signers = { Contract.signers(ctx, Contract.PINOHUB_PACKAGE) },
+            method,
+            arg,
+            coordinator = { Coordinator.of(ctx) },
+        ) ?: return null
         return Bundle().apply {
             putInt("v", Contract.VERSION)
-            putString("reply", answer.toString())
+            putString("reply", reply)
         }
     }
 
@@ -53,7 +43,35 @@ class UpdateRestartProvider : ContentProvider() {
     override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
     override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
 
-    private companion object {
-        const val TAG = "UpdateRestart"
+    internal companion object {
+        private const val TAG = "UpdateRestart"
+
+        /**
+         * The `reply` to [caller] (`callingPackage`), or null for a method this version does not know. Throws for
+         * anyone but the genuine pinohub, before anything is asked or done.
+         */
+        fun reply(
+            caller: String?,
+            signers: () -> List<String>,
+            method: String,
+            arg: String?,
+            coordinator: () -> Coordinator,
+        ): String? {
+            if (!Contract.isPinohub(caller, signers)) {
+                Log.w(TAG, "refused $method: $caller")
+                throw SecurityException("pinohub only")
+            }
+            val answer = try {
+                when (method) {
+                    Contract.STATUS -> Coordinator.result(Contract.STATUS).put("status", coordinator().status())
+                    Contract.PREPARE -> coordinator().prepare(arg)
+                    else -> return null
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "$method failed", e)
+                Coordinator.error(e)
+            }
+            return answer.toString()
+        }
     }
 }
