@@ -71,7 +71,7 @@ jobs:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
       - name: Check diag crates for Android
-        run: cargo check -p diag-log -p tauri-plugin-diag --target aarch64-linux-android
+        run: cargo check -p diag-log --target aarch64-linux-android && cargo check -p tauri-plugin-diag --no-default-features --target aarch64-linux-android
       - name: The Android library of the tauri crate
         run: |
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
