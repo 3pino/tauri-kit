@@ -55,7 +55,9 @@ pub type OpenSavedFn = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
 /// Rate limiting, deduplication, and suppression backoff parameters for log writes.
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitConfig {
-    /// Identical `(level, scope, message)` lines within this window are collapsed.
+    /// Minimum interval between identical `(level, scope, message)` lines. A line that keeps
+    /// repeating is written at `summary_backoff` intervals with the number skipped, until it has
+    /// been absent for 5 minutes.
     pub dedup_window: Duration,
     /// Number of distinct recent lines remembered for deduplication (prevents A/B loops).
     pub recent_keys: usize,
@@ -63,7 +65,8 @@ pub struct RateLimitConfig {
     pub window: Duration,
     /// Maximum lines actually written to disk per `window`.
     pub max_lines_per_window: usize,
-    /// Minimum intervals between suppression summary lines during sustained storms (e.g. 10s, 1m, 10m).
+    /// Intervals between writes of a repeating line, and between suppression summary lines during
+    /// sustained storms (e.g. 10s, 1m, 10m).
     pub summary_backoff: [Duration; 3],
     /// Maximum queued log entries before new entries are dropped without blocking.
     pub queue_capacity: usize,
@@ -73,7 +76,7 @@ impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
             dedup_window: Duration::from_secs(10),
-            recent_keys: 8,
+            recent_keys: 32,
             window: Duration::from_secs(10),
             max_lines_per_window: 60,
             summary_backoff: [

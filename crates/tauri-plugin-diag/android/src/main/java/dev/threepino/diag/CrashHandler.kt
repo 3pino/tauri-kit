@@ -2,7 +2,6 @@ package dev.threepino.diag
 
 import android.app.Application
 import android.os.Build
-import android.util.Log
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileLock
@@ -20,6 +19,8 @@ import java.util.Locale
  * - Multi-process apps (e.g. Pinohub `:core`) share `crash.log` using a bounded advisory lock
  *   and tag each entry with the process name.
  * - Recording errors are silently swallowed and the previous handler is always invoked.
+ * - Entries hold exception types and stack frames. Messages are omitted unless `includeMessage`
+ *   is passed, because parsers such as `org.json` quote user data in them.
  */
 object CrashHandler {
     const val ANDROID_ROOT_DIR = "3pino-works"
@@ -43,6 +44,9 @@ object CrashHandler {
     @Volatile
     private var stripBody = false
 
+    @Volatile
+    private var includeMessage = false
+
     private class DiagUncaughtHandler(
         private val previous: Thread.UncaughtExceptionHandler?,
         private val logsDir: File,
@@ -57,10 +61,7 @@ object CrashHandler {
                     val body = if (stripBody) {
                         "exception: ${throwable.javaClass.simpleName}\nbody: (omitted)"
                     } else {
-                        runCatching { Log.getStackTraceString(throwable) }
-                            .getOrNull()
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: "${throwable.javaClass.name}: ${throwable.message}"
+                        NativeLog.formatStackTrace(throwable, MAX_ENTRY_BODY_CHARS, includeMessage)
                     }
                     val proc = processTag ?: currentProcessTag()
                     val entry = formatEntry(
@@ -91,6 +92,7 @@ object CrashHandler {
     /**
      * Installs the uncaught exception handler once per process.
      * Returns `true` if a new handler was installed, `false` if already installed or `appId` invalid.
+     * `includeMessage` records exception messages too (ignored with `stripBody`).
      */
     @Synchronized
     fun install(
@@ -99,7 +101,9 @@ object CrashHandler {
         version: String,
         processTag: String? = null,
         stripBody: Boolean = false,
+        includeMessage: Boolean = false,
     ): Boolean {
+        if (includeMessage) CrashHandler.includeMessage = true
         if (stripBody) {
             // Never downgrade stripBody back to false, and let a later strict caller (e.g.
             // Fixplor's strip_crash_body(true)) tighten an earlier default installation.
@@ -125,6 +129,7 @@ object CrashHandler {
     internal fun resetForTest() {
         installed = false
         stripBody = false
+        includeMessage = false
     }
 
     /** Detects a short process tag (e.g. `core` for `dev.pinohub.app:core`), or null for main. */

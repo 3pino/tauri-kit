@@ -3,12 +3,12 @@ package dev.threepino.diag
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.io.PrintWriter
 import java.io.RandomAccessFile
-import java.io.StringWriter
 import java.nio.channels.FileLock
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
+import java.util.IdentityHashMap
 import java.util.Locale
 
 /**
@@ -19,6 +19,9 @@ import java.util.Locale
  * separate from Rust's `app.log` so Kotlin `fcntl` locks never collide with Rust `flock` locks.
  * `tauri-plugin-diag` automatically reads and redacts `native.log` / `native.1.log` in `diag_build`
  * and clears them in `diag_clear`.
+ *
+ * Exception messages are not written unless the caller asks for them: parsers such as `org.json`
+ * quote the input (settings, user data) in the message.
  */
 object NativeLog {
     const val CURRENT_FILE = "native.log"
@@ -33,7 +36,12 @@ object NativeLog {
     private const val DEDUP_WINDOW_MS = 10_000L
     private const val WINDOW_MS = 10_000L
     private const val MAX_LINES_PER_WINDOW = 60
-    private const val MAX_RECENT_KEYS = 8
+    private const val MAX_RECENT_KEYS = 32
+    private const val REPEAT_RESET_MS = 5 * 60_000L
+    private const val MAX_REPEAT_MESSAGE_CHARS = 200
+    private const val MAX_CAUSES = 5
+    private const val MAX_FRAMES = 24
+    private const val MAX_CAUSE_FRAMES = 8
 
     @Volatile private var logsDir: File? = null
     @Volatile private var processTag: String? = null
@@ -42,7 +50,31 @@ object NativeLog {
 
     private val rateLock = Any()
     private val fileLock = Any()
-    private val recent = ArrayDeque<Pair<String, Long>>()
+    private class Repeat(
+        val key: String,
+        val level: Char,
+        val scope: String,
+        val message: String,
+        var writtenMs: Long,
+        var seenMs: Long,
+        var step: Int = 0,
+        var pending: Int = 0,
+    )
+
+    /** Lines skipped since a key was last written, reported after it stops or is evicted. */
+    internal data class Summary(val level: Char, val text: String)
+
+    internal data class Decision(
+        val emit: Boolean,
+        /** Distinct lines dropped by the window limit. */
+        val suppressed: Int = 0,
+        /** Times this same line was skipped since it was last written. */
+        val repeated: Int = 0,
+    )
+
+    // Ordered by last-seen time, oldest first.
+    private val recent = ArrayDeque<Repeat>()
+    private val summaries = ArrayList<Summary>()
     private var windowStartMs = Long.MIN_VALUE
     private var windowCount = 0
     private var suppressed = 0
@@ -88,9 +120,30 @@ object NativeLog {
 
     fun i(scope: String, message: String) = write('I', scope, message, null)
 
-    fun w(scope: String, message: String, error: Throwable? = null) = write('W', scope, message, error)
+    /**
+     * Writes `message` and, for `error`, the exception types and stack frames. Set
+     * `includeErrorMessage` only when the messages (including causes) cannot quote user data.
+     * Logcat always receives the full exception.
+     */
+    fun w(scope: String, message: String, error: Throwable? = null, includeErrorMessage: Boolean = false) =
+        write('W', scope, message, error, includeErrorMessage)
 
-    fun e(scope: String, message: String, error: Throwable? = null) = write('E', scope, message, error)
+    /** Same as [w] at error level. */
+    fun e(scope: String, message: String, error: Throwable? = null, includeErrorMessage: Boolean = false) =
+        write('E', scope, message, error, includeErrorMessage)
+
+    /** Writes the counts of repeated lines that are still pending in this process. */
+    fun flush() {
+        val dir = logsDir ?: return
+        val nowMs = System.currentTimeMillis()
+        val pending = synchronized(rateLock) {
+            recent.forEach { report(it, nowMs) }
+            takeSummaries()
+        }
+        if (pending.isNotEmpty()) {
+            appendRaw(dir, pending.joinToString("") { formatSummary(nowMs, it) })
+        }
+    }
 
     /** Pure formatter matching `diag-log` ISO 8601 line format, with optional indented stack trace. */
     fun formatLine(
@@ -120,23 +173,42 @@ object NativeLog {
         return sb.toString()
     }
 
-    internal fun formatStackTrace(error: Throwable, maxChars: Int = MAX_STACK_CHARS): String {
-        val fromAndroid = runCatching { Log.getStackTraceString(error) }
-            .getOrNull()
-            ?.takeIf { it.isNotBlank() }
-        val raw = fromAndroid ?: run {
-            val sw = StringWriter()
-            error.printStackTrace(PrintWriter(sw))
-            sw.toString()
+    /**
+     * Types and frames of `error` and its causes. Frames are capped per exception so that a deep
+     * stack does not push the causes out. Messages are included only with `includeMessage`.
+     */
+    internal fun formatStackTrace(
+        error: Throwable,
+        maxChars: Int = MAX_STACK_CHARS,
+        includeMessage: Boolean = false,
+    ): String {
+        val sb = StringBuilder()
+        val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+        var current: Throwable? = error
+        while (current != null && seen.size <= MAX_CAUSES && seen.add(current)) {
+            if (current !== error) sb.append("Caused by: ")
+            sb.append(current.javaClass.name)
+            if (includeMessage) current.message?.let { sb.append(": ").append(it) }
+            sb.append('\n')
+            val frames = current.stackTrace
+            val limit = if (current === error) MAX_FRAMES else MAX_CAUSE_FRAMES
+            frames.take(limit).forEach { sb.append("\tat ").append(it).append('\n') }
+            if (frames.size > limit) sb.append("\t... ").append(frames.size - limit).append(" more\n")
+            current = current.cause
         }
-        return if (raw.length > maxChars) {
-            raw.take(maxChars) + "\n...(truncated)"
+        return if (sb.length > maxChars) {
+            sb.take(maxChars).toString() + "\n...(truncated)"
         } else {
-            raw.trimEnd('\r', '\n')
+            sb.toString().trimEnd('\r', '\n')
         }
     }
 
-    internal fun checkRateLimit(key: String, nowMs: Long): Pair<Boolean, Int> {
+    /**
+     * Decides whether to write a line. The same line seen again is written at growing intervals
+     * (10 s, 1 min, then every 10 min) with the number of times it was skipped, until it has been
+     * absent for 5 minutes.
+     */
+    internal fun checkRateLimit(level: Char, scope: String, message: String, nowMs: Long): Decision {
         synchronized(rateLock) {
             if (windowStartMs == Long.MIN_VALUE || nowMs - windowStartMs >= WINDOW_MS) {
                 windowStartMs = nowMs
@@ -150,65 +222,109 @@ object NativeLog {
                 }
             }
 
-            while (recent.isNotEmpty() && nowMs - recent.first().second >= DEDUP_WINDOW_MS) {
-                recent.removeFirst()
+            while (recent.isNotEmpty() && nowMs - recent.first().seenMs >= REPEAT_RESET_MS) {
+                report(recent.removeFirst(), nowMs)
             }
-            val existingIdx = recent.indexOfFirst { it.first == key }
+            val key = "$level|$scope|$message"
+            val existingIdx = recent.indexOfFirst { it.key == key }
             if (existingIdx >= 0) {
-                // Refresh last-seen timestamp and move to back so continuous duplicates stay
-                // suppressed instead of emitting one body line every dedup window.
-                recent.removeAt(existingIdx)
-                recent.addLast(key to nowMs)
-                suppressed++
-                return false to 0
+                val entry = recent.removeAt(existingIdx)
+                entry.seenMs = nowMs
+                recent.addLast(entry)
+                val interval = maxOf(DEDUP_WINDOW_MS, backoffMs[entry.step])
+                if (nowMs - entry.writtenMs < interval || windowCount >= MAX_LINES_PER_WINDOW) {
+                    entry.pending++
+                    return Decision(false)
+                }
+                val repeated = entry.pending
+                entry.pending = 0
+                entry.writtenMs = nowMs
+                if (entry.step < backoffMs.lastIndex) entry.step++
+                windowCount++
+                return Decision(true, takeSuppressed(nowMs), repeated)
             }
             if (windowCount >= MAX_LINES_PER_WINDOW) {
                 suppressed++
-                return false to 0
+                return Decision(false)
             }
-            var summaryCount = 0
-            if (suppressed > 0) {
-                val interval = backoffMs[backoffStep.coerceAtMost(backoffMs.lastIndex)]
-                if (lastSummaryMs == 0L || nowMs - lastSummaryMs >= interval) {
-                    summaryCount = suppressed
-                    suppressed = 0
-                    lastSummaryMs = nowMs
-                    if (backoffStep + 1 < backoffMs.size) backoffStep++
-                }
-            }
-            if (recent.size >= MAX_RECENT_KEYS) recent.removeFirst()
-            recent.addLast(key to nowMs)
+            val dropped = takeSuppressed(nowMs)
+            if (recent.size >= MAX_RECENT_KEYS) report(recent.removeFirst(), nowMs)
+            recent.addLast(Repeat(key, level, scope, message, writtenMs = nowMs, seenMs = nowMs))
             windowCount++
-            return true to summaryCount
+            return Decision(true, dropped)
         }
     }
 
-    private fun write(level: Char, scope: String, message: String, error: Throwable?) {
-        val fullMessage = if (error != null) {
-            "$message: ${error.javaClass.simpleName}: ${error.message ?: ""}"
-        } else {
-            message
-        }
+    private fun takeSuppressed(nowMs: Long): Int {
+        if (suppressed == 0) return 0
+        val interval = backoffMs[backoffStep.coerceAtMost(backoffMs.lastIndex)]
+        if (lastSummaryMs != 0L && nowMs - lastSummaryMs < interval) return 0
+        val count = suppressed
+        suppressed = 0
+        lastSummaryMs = nowMs
+        if (backoffStep + 1 < backoffMs.size) backoffStep++
+        return count
+    }
+
+    private fun report(entry: Repeat, nowMs: Long) {
+        if (entry.pending == 0) return
+        val ago = (nowMs - entry.seenMs) / 1000
+        summaries.add(
+            Summary(
+                entry.level,
+                "repeated ${entry.pending} more times (last ${ago}s ago): " +
+                    "[${entry.scope}] ${entry.message.take(MAX_REPEAT_MESSAGE_CHARS)}",
+            ),
+        )
+        entry.pending = 0
+    }
+
+    /** Returns and clears the counts of lines that stopped repeating or were evicted. */
+    internal fun takeSummaries(): List<Summary> = synchronized(rateLock) {
+        val out = summaries.toList()
+        summaries.clear()
+        out
+    }
+
+    private fun formatSummary(nowMs: Long, summary: Summary): String =
+        formatLine(nowMs, summary.level, "diag", processTag, summary.text)
+
+    private fun write(
+        level: Char,
+        scope: String,
+        message: String,
+        error: Throwable?,
+        includeErrorMessage: Boolean = false,
+    ) {
         runCatching {
             when (level) {
-                'E' -> Log.e(logcatTag, "[$scope] $fullMessage", error)
-                'W' -> Log.w(logcatTag, "[$scope] $fullMessage", error)
-                else -> Log.i(logcatTag, "[$scope] $fullMessage")
+                'E' -> Log.e(logcatTag, "[$scope] $message", error)
+                'W' -> Log.w(logcatTag, "[$scope] $message", error)
+                else -> Log.i(logcatTag, "[$scope] $message")
             }
         }
         val dir = logsDir ?: return
-        val nowMs = System.currentTimeMillis()
-        val (emit, suppressedBefore) = checkRateLimit("$level|$scope|$fullMessage", nowMs)
-        if (!emit) return
-
-        val stack = if (error != null) formatStackTrace(error) else null
-        val chunk = buildString {
-            if (suppressedBefore > 0) {
-                append(formatLine(nowMs, 'W', "diag", processTag, "suppressed $suppressedBefore repeated log lines"))
-            }
-            append(formatLine(nowMs, level, scope, processTag, fullMessage, stack))
+        val line = if (error == null) {
+            message
+        } else {
+            val type = error.javaClass.name.substringAfterLast('.')
+            val detail = if (includeErrorMessage) ": ${error.message ?: ""}" else ""
+            "$message: $type$detail"
         }
-        appendRaw(dir, chunk)
+        val nowMs = System.currentTimeMillis()
+        val decision = checkRateLimit(level, scope, line, nowMs)
+        val chunk = buildString {
+            takeSummaries().forEach { append(formatSummary(nowMs, it)) }
+            if (decision.emit) {
+                if (decision.suppressed > 0) {
+                    append(formatLine(nowMs, 'W', "diag", processTag, "suppressed ${decision.suppressed} excessive log lines"))
+                }
+                val text = if (decision.repeated > 0) "$line (repeated ${decision.repeated} more times)" else line
+                val stack = error?.let { formatStackTrace(it, includeMessage = includeErrorMessage) }
+                append(formatLine(nowMs, level, scope, processTag, text, stack))
+            }
+        }
+        if (chunk.isNotEmpty()) appendRaw(dir, chunk)
     }
 
     private fun appendRaw(dir: File, chunk: String) {
@@ -255,6 +371,7 @@ object NativeLog {
     fun clear() {
         synchronized(rateLock) {
             recent.clear()
+            summaries.clear()
             windowStartMs = Long.MIN_VALUE
             windowCount = 0
             suppressed = 0
