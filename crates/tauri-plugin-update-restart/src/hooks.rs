@@ -1,0 +1,360 @@
+//! The hooks run before the app closes: save, then interrupt, each with a time limit, so that a hook that hangs or
+//! fails does not keep the app from closing.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+
+use crate::restore::{Geometry, Saved, Store};
+
+/// How long saving may take before the app goes on without it.
+pub const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long interrupting may take before the app goes on without it.
+pub const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub type Hook<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
+
+/// Where a saved value comes from and goes back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    Window(String),
+    Rust(String),
+}
+
+impl fmt::Display for Owner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Window(label) => write!(f, "of the window {label}"),
+            Self::Rust(name) => write!(f, "{name}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HookPhase {
+    Save,
+    Interrupt,
+}
+
+/// Sent to a window that registered hooks; it answers with `finish_hook`.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct HookRequest {
+    pub id: u64,
+    pub phase: HookPhase,
+}
+
+/// Sends a request to a window; false if it cannot be sent.
+pub type Sender = Arc<dyn Fn(HookRequest) -> bool + Send + Sync>;
+
+struct Registration {
+    save: bool,
+    interrupt: bool,
+    send: Sender,
+}
+
+type Answer = Result<Saved, String>;
+
+#[derive(Default)]
+struct Inner {
+    windows: BTreeMap<String, Registration>,
+    /// Requests not answered yet: the window asked, and where the answer goes
+    waiting: HashMap<u64, (String, oneshot::Sender<Answer>)>,
+    latest: u64,
+}
+
+/// The hooks of the windows (JavaScript).
+#[derive(Default)]
+pub struct WindowHooks {
+    inner: Arc<Mutex<Inner>>,
+}
+
+fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl WindowHooks {
+    /// Replaces the hooks of the window `label`.
+    pub fn register(&self, label: &str, save: bool, interrupt: bool, send: Sender) {
+        let mut inner = lock(&self.inner);
+        inner.windows.insert(
+            label.to_owned(),
+            Registration {
+                save,
+                interrupt,
+                send,
+            },
+        );
+    }
+
+    /// Forgets the hooks of a window (closed or reloaded), and stops waiting for its answers.
+    pub fn clear(&self, label: &str) {
+        let mut inner = lock(&self.inner);
+        inner.windows.remove(label);
+        inner
+            .waiting
+            .retain(|_, (window, _)| window.as_str() != label);
+    }
+
+    /// The answer of a window. False if no such request waits for this window.
+    pub fn finish(&self, label: &str, id: u64, answer: Answer) -> bool {
+        let mut inner = lock(&self.inner);
+        if !inner
+            .waiting
+            .get(&id)
+            .is_some_and(|(window, _)| window == label)
+        {
+            return false;
+        }
+        let Some((_, done)) = inner.waiting.remove(&id) else {
+            return false;
+        };
+        let _ = done.send(answer);
+        true
+    }
+
+    /// A hook per window that has one for `phase`; it asks the window when it first runs.
+    pub fn hooks(&self, phase: HookPhase) -> Vec<(Owner, Hook<Saved>)> {
+        let inner = lock(&self.inner);
+        inner
+            .windows
+            .iter()
+            .filter(|(_, r)| match phase {
+                HookPhase::Save => r.save,
+                HookPhase::Interrupt => r.interrupt,
+            })
+            .map(|(label, registration)| {
+                let hook = ask(
+                    self.inner.clone(),
+                    label.clone(),
+                    registration.send.clone(),
+                    phase,
+                );
+                (Owner::Window(label.clone()), hook)
+            })
+            .collect()
+    }
+
+    /// Stops waiting for the requests that were not answered in time.
+    pub fn forget_waiting(&self) {
+        lock(&self.inner).waiting.clear();
+    }
+}
+
+fn ask(inner: Arc<Mutex<Inner>>, label: String, send: Sender, phase: HookPhase) -> Hook<Saved> {
+    Box::pin(async move {
+        let (done, answer) = oneshot::channel();
+        let id = {
+            let mut inner = lock(&inner);
+            inner.latest += 1;
+            let id = inner.latest;
+            inner.waiting.insert(id, (label, done));
+            id
+        };
+        if !send(HookRequest { id, phase }) {
+            lock(&inner).waiting.remove(&id);
+            return Err("the window cannot be asked".to_owned());
+        }
+        answer
+            .await
+            .map_err(|_| "the window closed or reloaded".to_owned())?
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub save: Duration,
+    pub interrupt: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            save: SAVE_TIMEOUT,
+            interrupt: INTERRUPT_TIMEOUT,
+        }
+    }
+}
+
+/// Saves, writes what the next start brings back, then interrupts.
+pub async fn save_and_interrupt(
+    store: &Store,
+    now_ms: u64,
+    geometry: Option<BTreeMap<String, Geometry>>,
+    save: Vec<(Owner, Hook<Saved>)>,
+    interrupt: Vec<(Owner, Hook<()>)>,
+    limits: Limits,
+) {
+    let mut windows = BTreeMap::new();
+    let mut rust = BTreeMap::new();
+    for (owner, saved) in run("save", save, limits.save).await {
+        match owner {
+            Owner::Window(label) => windows.insert(label, saved),
+            Owner::Rust(name) => rust.insert(name, saved),
+        };
+    }
+    if let Err(e) = store.write(now_ms, geometry, windows, rust) {
+        eprintln!("update restart: cannot save the state to restore: {e}");
+    }
+    run("interrupt", interrupt, limits.interrupt).await;
+}
+
+/// Runs the hooks at the same time and returns what those that succeeded within `limit` returned.
+async fn run<T: Send + 'static>(
+    phase: &'static str,
+    hooks: Vec<(Owner, Hook<T>)>,
+    limit: Duration,
+) -> Vec<(Owner, T)> {
+    let mut running = JoinSet::new();
+    for (owner, hook) in hooks {
+        running.spawn(async move { (owner, tokio::time::timeout(limit, hook).await) });
+    }
+    let mut done = Vec::new();
+    while let Some(joined) = running.join_next().await {
+        match joined {
+            Ok((owner, Ok(Ok(value)))) => done.push((owner, value)),
+            Ok((owner, Ok(Err(e)))) => {
+                eprintln!("update restart: the {phase} hook {owner} failed: {e}");
+            }
+            Ok((owner, Err(_))) => {
+                eprintln!("update restart: the {phase} hook {owner} did not finish in {limit:?}");
+            }
+            Err(e) => eprintln!("update restart: a {phase} hook failed: {e}"),
+        }
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn panics() -> Result<Saved, String> {
+        panic!("a broken hook")
+    }
+
+    fn state(value: &str) -> Saved {
+        Saved {
+            state: Some(json!(value)),
+            keep: None,
+        }
+    }
+
+    fn hook<T>(
+        name: &str,
+        run: impl Future<Output = Result<T, String>> + Send + 'static,
+    ) -> (Owner, Hook<T>) {
+        (Owner::Rust(name.to_owned()), Box::pin(run))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hook_that_hangs_or_fails_does_not_block_closing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restart.json");
+        let store = Store::load(Some(path.clone()), 0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let flag = interrupted.clone();
+        let started = tokio::time::Instant::now();
+
+        save_and_interrupt(
+            &store,
+            0,
+            None,
+            vec![
+                hook("hangs", std::future::pending()),
+                hook("fails", async { Err("no".to_owned()) }),
+                hook("panics", async { panics() }),
+                hook("works", async { Ok(state("kept")) }),
+            ],
+            vec![
+                hook("hangs", std::future::pending()),
+                hook("works", async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            ],
+            Limits::default(),
+        )
+        .await;
+
+        let elapsed = started.elapsed();
+        let limit = SAVE_TIMEOUT + INTERRUPT_TIMEOUT;
+        assert!(elapsed >= limit && elapsed < limit + Duration::from_secs(1));
+        assert!(interrupted.load(Ordering::SeqCst));
+        let restored = Store::load(Some(path), 0);
+        assert_eq!(restored.take_rust("works"), state("kept"));
+        assert_eq!(restored.take_rust("fails"), Saved::default());
+    }
+
+    /// A window that answers every request with `answer`, from its own task.
+    fn window(hooks: &Arc<WindowHooks>, label: &'static str, answer: &'static str) -> Sender {
+        let hooks = hooks.clone();
+        Arc::new(move |request: HookRequest| {
+            let hooks = hooks.clone();
+            tokio::spawn(async move {
+                assert!(!hooks.finish("another", request.id, Ok(state("wrong"))));
+                assert!(hooks.finish(label, request.id, Ok(state(answer))));
+            });
+            true
+        })
+    }
+
+    #[tokio::test]
+    async fn windows_answer_the_hooks_they_registered() {
+        let hooks = Arc::new(WindowHooks::default());
+        hooks.register("main", true, false, window(&hooks, "main", "tabs"));
+        hooks.register("gone", true, true, Arc::new(|_: HookRequest| false));
+
+        assert!(
+            hooks
+                .hooks(HookPhase::Interrupt)
+                .iter()
+                .all(|(owner, _)| *owner == Owner::Window("gone".into()))
+        );
+        let done = run(
+            "save",
+            hooks.hooks(HookPhase::Save),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(done, [(Owner::Window("main".into()), state("tabs"))]);
+
+        hooks.clear("main");
+        hooks.clear("gone");
+        assert!(hooks.hooks(HookPhase::Save).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_window_that_closes_is_not_waited_for() {
+        let hooks = Arc::new(WindowHooks::default());
+        let closing = hooks.clone();
+        hooks.register(
+            "main",
+            true,
+            false,
+            Arc::new(move |_: HookRequest| {
+                let closing = closing.clone();
+                tokio::spawn(async move { closing.clear("main") });
+                true
+            }),
+        );
+        let done = run(
+            "save",
+            hooks.hooks(HookPhase::Save),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert!(done.is_empty());
+    }
+}

@@ -1,0 +1,16 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow the webview to register work in progress, save and restore its state, and update and restart the app"
+permissions = [
+    "allow-set-work",
+    "allow-set-hooks",
+    "allow-finish-hook",
+    "allow-take-restore",
+    "allow-status",
+    "allow-prepare",
+    "allow-abort",
+    "allow-restart",
+    "allow-download-deb",
+    "allow-install-deb",
+]
