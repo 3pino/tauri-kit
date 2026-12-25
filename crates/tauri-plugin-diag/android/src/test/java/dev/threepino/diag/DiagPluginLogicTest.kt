@@ -83,6 +83,32 @@ class DiagPluginLogicTest {
     }
 
     @Test
+    fun crashHandlerOmitsMessagesUnlessAsked() {
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            for (include in listOf(false, true)) {
+                val tmp = Files.createTempDirectory("diag-crash-message").toFile()
+                CrashHandler.resetForTest()
+                Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+                CrashHandler.install(tmp, "widfull", "0.1.0", includeMessage = include)
+                val ex = IllegalStateException("outer-secret", RuntimeException("cause-secret"))
+                Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), ex)
+                val logsDir = CrashHandler.logsDirFor(tmp, "widfull")!!
+                val saved = File(logsDir, CrashHandler.CRASH_LOG_FILE).readText(Charsets.UTF_8)
+                assertTrue(saved.contains("java.lang.IllegalStateException"))
+                assertTrue(saved.contains("Caused by: java.lang.RuntimeException"))
+                assertTrue(saved.contains("\tat "))
+                assertEquals(include, saved.contains("outer-secret"))
+                assertEquals(include, saved.contains("cause-secret"))
+                tmp.deleteRecursively()
+            }
+        } finally {
+            CrashHandler.resetForTest()
+            Thread.setDefaultUncaughtExceptionHandler(prev)
+        }
+    }
+
+    @Test
     fun crashHandlerStripBodyOmitsMessageAndStack() {
         val tmp = Files.createTempDirectory("diag-crash-strip").toFile()
         val prev = Thread.getDefaultUncaughtExceptionHandler()
@@ -158,10 +184,18 @@ class DiagPluginLogicTest {
         try {
             NativeLog.clear()
             NativeLog.initDir(tmp, processTag = "core", maxBytes = 64 * 1024)
-            NativeLog.e("hub", "boom", IllegalStateException("bad state"))
+            val cause = RuntimeException("{\"command\":\"cause-secret\"}")
+            NativeLog.e("hub", "boom", IllegalStateException("outer-secret", cause))
             val content = NativeLog.read()
-            assertTrue(content.contains("E [hub] [core] boom: IllegalStateException: bad state\n"))
+            assertTrue(content.contains("E [hub] [core] boom: IllegalStateException\n"))
             assertTrue("expected indented stack trace lines:\n$content", content.contains("  at "))
+            assertTrue(content.contains("  Caused by: java.lang.RuntimeException\n"))
+            assertFalse(content, content.contains("secret"))
+
+            NativeLog.w("hub", "opted in", IllegalStateException("bad state", cause), includeErrorMessage = true)
+            val withMessage = NativeLog.read()
+            assertTrue(withMessage.contains("opted in: IllegalStateException: bad state\n"))
+            assertTrue(withMessage.contains("cause-secret"))
         } finally {
             NativeLog.clear()
             tmp.deleteRecursively()
@@ -169,23 +203,49 @@ class DiagPluginLogicTest {
     }
 
     @Test
-    fun nativeLogSlidingDedupAndWindowLimitWork() {
+    fun nativeLogKeepsSameTypeWithDifferentCause() {
+        val tmp = Files.createTempDirectory("diag-native-cause").toFile()
+        try {
+            NativeLog.clear()
+            NativeLog.initDir(tmp, maxBytes = 64 * 1024)
+            NativeLog.w("hub", "boom", IllegalStateException("a", NullPointerException()))
+            NativeLog.w("hub", "boom", IllegalStateException("a", ArithmeticException()))
+            val content = NativeLog.read()
+            assertTrue(content, content.contains("Caused by: java.lang.NullPointerException"))
+            assertTrue(content, content.contains("Caused by: java.lang.ArithmeticException"))
+        } finally {
+            NativeLog.clear()
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeLogRepeatIntervalAndWindowLimitWork() {
         NativeLog.clear()
         try {
             var emitted = 0
-            // Simulate repeating the same error every 2 seconds for 10 minutes.
-            for (step in 0 until 300) {
-                val (ok, _) = NativeLog.checkRateLimit("E|net|reset", step * 2_000L)
-                if (ok) emitted++
+            var counted = 0
+            // A reconnect failing every 30 seconds for an hour.
+            for (step in 0 until 120) {
+                val decision = NativeLog.checkRateLimit('W', "link", "connect failed", step * 30_000L)
+                if (decision.emit) {
+                    emitted++
+                    counted += decision.repeated
+                }
             }
-            assertEquals(1, emitted)
+            assertEquals(8, emitted)
+            // It stops; the next line reports what was not written yet.
+            NativeLog.checkRateLimit('I', "link", "connected", 3_600_000L + 600_000L)
+            val summary = NativeLog.takeSummaries().single()
+            assertTrue(summary.text, summary.text.endsWith("[link] connect failed"))
+            val rest = Regex("repeated (\\d+) more").find(summary.text)!!.groupValues[1].toInt()
+            assertEquals(120, emitted + counted + rest)
 
             NativeLog.clear()
             var numbered = 0
             // Simulate 100 distinct numbered lines inside a single 10-second window.
             for (i in 0 until 100) {
-                val (ok, _) = NativeLog.checkRateLimit("I|net|retry #$i", 1_000L + i * 10L)
-                if (ok) numbered++
+                if (NativeLog.checkRateLimit('I', "net", "retry #$i", 1_000L + i * 10L).emit) numbered++
             }
             assertEquals(60, numbered)
         } finally {

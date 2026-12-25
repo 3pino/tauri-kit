@@ -1,4 +1,4 @@
-//! Non-blocking background log writer with multi-key deduplication, window rate limiting,
+//! Non-blocking background log writer with multi-key repeat collapsing, window rate limiting,
 //! and exponential backoff for suppression summaries.
 
 use crate::config::{RateLimitConfig, WriteFilterFn};
@@ -14,21 +14,65 @@ use std::time::{Duration, Instant};
 /// Action returned by [`LogRateLimiter::check`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RateDecision {
-    /// Emit this line normally (optionally preceded by a suppression summary).
-    Emit { suppressed_before: u64 },
+    /// Emit this line normally (optionally preceded by a suppression summary). `repeated` counts
+    /// how many times this same line was skipped since it was last written.
+    Emit {
+        suppressed_before: u64,
+        repeated: u64,
+    },
     /// Drop this line for now and count it toward the next suppression summary.
     Suppress,
 }
 
-/// Deduplication and rate limiter remembering multiple recent keys (prevents A/B error loops)
-/// and backing off suppression summaries (10s -> 60s -> 10m) so repeated errors cannot rotate
-/// away the root cause.
+/// A line that has not been seen for this long is treated as new again.
+const REPEAT_RESET: Duration = Duration::from_secs(5 * 60);
+const MAX_REPEAT_MESSAGE_CHARS: usize = 200;
+
+#[derive(Debug)]
+struct Repeat {
+    level: Level,
+    scope: String,
+    message: String,
+    written: Instant,
+    seen: Instant,
+    step: usize,
+    pending: u64,
+}
+
+impl Repeat {
+    /// The count of skipped lines as a `(level, message)` pair, if any.
+    fn take_summary(&mut self, now: Instant) -> Option<(Level, String)> {
+        if self.pending == 0 {
+            return None;
+        }
+        let message: String = self
+            .message
+            .chars()
+            .take(MAX_REPEAT_MESSAGE_CHARS)
+            .collect();
+        let summary = format!(
+            "repeated {} more times (last {}s ago): [{}] {message}",
+            self.pending,
+            now.duration_since(self.seen).as_secs(),
+            self.scope,
+        );
+        self.pending = 0;
+        Some((self.level, summary))
+    }
+}
+
+/// Repeat collapsing and rate limiter remembering multiple recent lines (prevents A/B error
+/// loops). The same line seen again is written at growing intervals (10s -> 60s -> 10m) with the
+/// number of times it was skipped, so repeated errors cannot rotate away the root cause.
 #[derive(Debug)]
 pub struct LogRateLimiter {
     config: RateLimitConfig,
     window_start: Instant,
     window_count: usize,
-    recent: VecDeque<((Level, String, String), Instant)>,
+    /// Ordered by last-seen time, oldest first.
+    recent: VecDeque<Repeat>,
+    /// Counts of lines that stopped repeating or were evicted.
+    summaries: Vec<(Level, String)>,
     suppressed: u64,
     last_summary_at: Option<Instant>,
     backoff_step: usize,
@@ -41,6 +85,7 @@ impl LogRateLimiter {
             window_start: now,
             window_count: 0,
             recent: VecDeque::with_capacity(config.recent_keys.max(1)),
+            summaries: Vec::new(),
             suppressed: 0,
             last_summary_at: None,
             backoff_step: 0,
@@ -90,30 +135,40 @@ impl LogRateLimiter {
             }
         }
 
-        // Prune expired dedup entries from the front (entries stay sorted by last-seen time).
-        while let Some((_, ts)) = self.recent.front() {
-            if now.duration_since(*ts) >= self.config.dedup_window {
-                self.recent.pop_front();
-            } else {
-                break;
-            }
+        let reset = REPEAT_RESET.max(self.config.dedup_window);
+        while self
+            .recent
+            .front()
+            .is_some_and(|r| now.duration_since(r.seen) >= reset)
+        {
+            self.evict_oldest(now);
         }
 
-        if let Some(pos) = self
+        let window_full = self.window_count >= self.config.max_lines_per_window;
+        let found = self
             .recent
             .iter()
-            .position(|((l, s, m), _)| *l == level && s == scope && m == message)
-        {
-            // Refresh last-seen timestamp and move to back so continuous duplicates stay
-            // suppressed instead of leaking one body line every dedup_window.
-            if let Some((key, _)) = self.recent.remove(pos) {
-                self.recent.push_back((key, now));
+            .position(|r| r.level == level && r.scope == scope && r.message == message);
+        if let Some(mut entry) = found.and_then(|pos| self.recent.remove(pos)) {
+            entry.seen = now;
+            let interval = self.config.summary_backoff[entry.step].max(self.config.dedup_window);
+            if window_full || now.duration_since(entry.written) < interval {
+                entry.pending = entry.pending.saturating_add(1);
+                self.recent.push_back(entry);
+                return RateDecision::Suppress;
             }
-            self.suppressed = self.suppressed.saturating_add(1);
-            return RateDecision::Suppress;
+            let repeated = std::mem::take(&mut entry.pending);
+            entry.written = now;
+            entry.step = (entry.step + 1).min(self.config.summary_backoff.len() - 1);
+            self.recent.push_back(entry);
+            self.window_count += 1;
+            return RateDecision::Emit {
+                suppressed_before: self.should_emit_summary(now),
+                repeated,
+            };
         }
 
-        if self.window_count >= self.config.max_lines_per_window {
+        if window_full {
             self.suppressed = self.suppressed.saturating_add(1);
             return RateDecision::Suppress;
         }
@@ -121,14 +176,43 @@ impl LogRateLimiter {
         let suppressed_before = self.should_emit_summary(now);
         self.window_count += 1;
 
-        let max_keys = self.config.recent_keys.max(1);
-        if self.recent.len() >= max_keys {
-            self.recent.pop_front();
+        if self.recent.len() >= self.config.recent_keys.max(1) {
+            self.evict_oldest(now);
         }
-        self.recent
-            .push_back(((level, scope.to_owned(), message.to_owned()), now));
+        self.recent.push_back(Repeat {
+            level,
+            scope: scope.to_owned(),
+            message: message.to_owned(),
+            written: now,
+            seen: now,
+            step: 0,
+            pending: 0,
+        });
 
-        RateDecision::Emit { suppressed_before }
+        RateDecision::Emit {
+            suppressed_before,
+            repeated: 0,
+        }
+    }
+
+    fn evict_oldest(&mut self, now: Instant) {
+        if let Some(summary) = self
+            .recent
+            .pop_front()
+            .and_then(|mut r| r.take_summary(now))
+        {
+            self.summaries.push(summary);
+        }
+    }
+
+    /// Returns the counts of lines that stopped repeating or were evicted. With `all`, also
+    /// those still repeating (used on explicit flush).
+    pub fn take_repeats(&mut self, now: Instant, all: bool) -> Vec<(Level, String)> {
+        let mut out = std::mem::take(&mut self.summaries);
+        if all {
+            out.extend(self.recent.iter_mut().filter_map(|r| r.take_summary(now)));
+        }
+        out
     }
 
     /// Consumes and returns any pending suppressed count (used on explicit flush).
@@ -299,28 +383,43 @@ fn run_writer_loop(
                 level,
                 scope,
                 message,
-            } => match limiter.check(level, &scope, &message, Instant::now()) {
-                RateDecision::Suppress => {}
-                RateDecision::Emit { suppressed_before } => {
+            } => {
+                let now = Instant::now();
+                let decision = limiter.check(level, &scope, &message, now);
+                for (level, summary) in limiter.take_repeats(now, false) {
+                    backend.write(level, "diag", &summary);
+                }
+                if let RateDecision::Emit {
+                    suppressed_before,
+                    repeated,
+                } = decision
+                {
                     if suppressed_before > 0 {
                         backend.write(
                             Level::Warn,
                             "diag",
-                            &format!(
-                                "suppressed {suppressed_before} repeated or excessive log lines"
-                            ),
+                            &format!("suppressed {suppressed_before} excessive log lines"),
                         );
                     }
-                    backend.write(level, &scope, &message);
+                    let text = if repeated > 0 {
+                        // In front so that truncating a long line keeps the count.
+                        format!("(repeated {repeated} more times) {message}")
+                    } else {
+                        message
+                    };
+                    backend.write(level, &scope, &text);
                 }
-            },
+            }
             WriterMsg::Flush(ack) => {
+                for (level, summary) in limiter.take_repeats(Instant::now(), true) {
+                    backend.write(level, "diag", &summary);
+                }
                 let suppressed = limiter.take_suppressed();
                 if suppressed > 0 {
                     backend.write(
                         Level::Warn,
                         "diag",
-                        &format!("suppressed {suppressed} repeated or excessive log lines"),
+                        &format!("suppressed {suppressed} excessive log lines"),
                     );
                 }
                 let _ = ack.send(());
@@ -357,39 +456,46 @@ mod tests {
         let mut limiter = LogRateLimiter::new(cfg, base);
 
         let mut emitted = 0usize;
-        let mut summaries = 0usize;
         // Simulate 10 minutes of alternating A/B errors every 500ms (1200 calls).
         for step in 0..1200u64 {
             let now = base + Duration::from_millis(step * 500);
             let msg = if step % 2 == 0 { "error A" } else { "error B" };
-            if let RateDecision::Emit { suppressed_before } =
-                limiter.check(Level::Error, "ui", msg, now)
-            {
+            if let RateDecision::Emit { .. } = limiter.check(Level::Error, "ui", msg, now) {
                 emitted += 1;
-                if suppressed_before > 0 {
-                    summaries += 1;
-                }
             }
         }
-        assert_eq!(emitted, 2, "expected only initial A and B lines, got {emitted}");
-        assert!(summaries <= 4, "emitted too many summary lines: {summaries}");
+        // A and B each at 0s, ~10s and ~70s; the next one is due after 10 more minutes.
+        assert_eq!(emitted, 6);
     }
 
     #[test]
-    fn rate_limiter_suppresses_same_error_every_two_seconds() {
+    fn rate_limiter_widens_intervals_and_counts_a_line_repeating_every_thirty_seconds() {
         let base = Instant::now();
         let mut limiter = LogRateLimiter::new(RateLimitConfig::default(), base);
-        let mut emitted = 0usize;
-        for step in 0..300u64 {
-            let now = base + Duration::from_secs(step * 2);
-            if matches!(
-                limiter.check(Level::Error, "net", "connection reset", now),
-                RateDecision::Emit { .. }
-            ) {
+        let mut emitted = 0u64;
+        let mut counted = 0u64;
+        for step in 0..120u64 {
+            let now = base + Duration::from_secs(step * 30);
+            if let RateDecision::Emit { repeated, .. } =
+                limiter.check(Level::Warn, "link", "connect failed", now)
+            {
                 emitted += 1;
+                counted += repeated;
             }
         }
-        assert_eq!(emitted, 1, "repeating error every 2s should only emit once: {emitted}");
+        assert_eq!(emitted, 8);
+
+        // It stops; the next line reports what was not written yet.
+        let later = base + Duration::from_secs(4200);
+        limiter.check(Level::Info, "link", "connected", later);
+        let rest = 120 - emitted - counted;
+        assert_eq!(
+            limiter.take_repeats(later, false),
+            vec![(
+                Level::Warn,
+                format!("repeated {rest} more times (last 630s ago): [link] connect failed")
+            )]
+        );
     }
 
     #[test]
@@ -409,17 +515,14 @@ mod tests {
         };
         let mut limiter = LogRateLimiter::new(cfg, base);
 
-        assert_eq!(
-            limiter.check(Level::Error, "ui", "a", base),
-            RateDecision::Emit {
-                suppressed_before: 0
-            }
-        );
+        let emit = |suppressed_before| RateDecision::Emit {
+            suppressed_before,
+            repeated: 0,
+        };
+        assert_eq!(limiter.check(Level::Error, "ui", "a", base), emit(0));
         assert_eq!(
             limiter.check(Level::Error, "ui", "b", base + Duration::from_millis(100)),
-            RateDecision::Emit {
-                suppressed_before: 0
-            }
+            emit(0)
         );
         assert_eq!(
             limiter.check(Level::Error, "ui", "c", base + Duration::from_millis(200)),
@@ -428,16 +531,12 @@ mod tests {
         // After window expires, first summary fires.
         assert_eq!(
             limiter.check(Level::Error, "ui", "c", base + Duration::from_secs(11)),
-            RateDecision::Emit {
-                suppressed_before: 1
-            }
+            emit(1)
         );
         // Suppress again and verify backoff prevents emitting another summary after only 10s.
         assert_eq!(
             limiter.check(Level::Error, "ui", "d", base + Duration::from_secs(11)),
-            RateDecision::Emit {
-                suppressed_before: 0
-            }
+            emit(0)
         );
         assert_eq!(
             limiter.check(Level::Error, "ui", "e", base + Duration::from_secs(12)),
@@ -445,9 +544,7 @@ mod tests {
         );
         assert_eq!(
             limiter.check(Level::Error, "ui", "f", base + Duration::from_secs(22)),
-            RateDecision::Emit {
-                suppressed_before: 0
-            }
+            emit(0)
         );
     }
 
@@ -491,7 +588,8 @@ mod tests {
         writer.flush(Duration::from_secs(2));
 
         let content = std::fs::read_to_string(tmp.path().join(diag_log::APP_LOG_FILE)).unwrap();
-        assert_eq!(content.matches("retrying").count(), 1);
-        assert!(content.contains("suppressed 4 repeated or excessive log lines"));
+        // The line itself and the count written on flush.
+        assert_eq!(content.matches("retrying").count(), 2);
+        assert!(content.contains("repeated 4 more times"));
     }
 }

@@ -81,6 +81,8 @@ class DiagPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun nativeSections(invoke: Invoke) {
         val worker = Thread({
+            // diag_build reads native.log after this, so write the pending repeat counts first.
+            runCatching { NativeLog.flush() }
             runCatching {
                 val sections = JSArray()
                 for (s in DiagSections.collect(activity)) {
