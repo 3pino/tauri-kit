@@ -18,9 +18,9 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 
 ```sh
 git config core.hooksPath .githooks                         # 一度だけ。commit の前に check-typos --staged（誤字・画面の言葉）を動かす
-npx --yes -p github:3pino/works#v0.25.0 check-docs
-npx --yes -p github:3pino/works#v0.25.0 check-typos
-npx --yes -p github:3pino/works#v0.25.0 check-pins
+npx --yes -p github:3pino/works#v0.26.0 check-docs
+npx --yes -p github:3pino/works#v0.26.0 check-typos
+npx --yes -p github:3pino/works#v0.26.0 check-pins
 node --test crates/tauri-plugin-dev/js/*.test.mjs
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
@@ -45,7 +45,7 @@ gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugi
 
 ## リリース
 
-アプリは、タグ（`tag = "vX.Y.Z"`）で tauri-kit を読む。変更を `main` に入れ、CI が通ったら、タグを付ける。
+アプリは、タグ（`tag = "vX.Y.Z"`）で tauri-kit を読む。変更を `main` に入れ、CI が通ったら、タグを付ける。タグの push でも CI が動き、古い固定があれば失敗する（README の例の、tauri-kit 自身への固定は、タグの後に上げる）。
 
 ```sh
 git tag vX.Y.Z && git push origin vX.Y.Z

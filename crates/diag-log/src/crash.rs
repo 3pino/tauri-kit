@@ -7,14 +7,14 @@
 
 use crate::redact;
 use crate::store::{
-    acquire_lock_with_timeout, reject_secrets_path, reject_symlink, truncate_utf8_prefix,
+    acquire_lock_with_timeout, reject_secrets_path, reject_symlink, remove_regular_file,
+    truncate_utf8_prefix,
     CRASH_LOG_FILE, DEFAULT_LOCK_TIMEOUT, MAX_REDACT_INPUT_BYTES,
 };
 use crate::time;
 use crate::DiagError;
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::cell::Cell;
-use std::fs;
 use std::io;
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
@@ -309,18 +309,7 @@ pub fn clear_crash_log(logs_dir: &Path) -> Result<(), DiagError> {
     let path = logs_dir.join(CRASH_LOG_FILE);
     let lock_path = logs_dir.join("crash.lock");
     let _lock = acquire_lock_with_timeout(&lock_path, DEFAULT_LOCK_TIMEOUT)?;
-    reject_symlink(&path)?;
-    match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(DiagError::SymlinkForbidden(path)),
-        Ok(meta) if meta.is_file() => match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(DiagError::Io(e)),
-        },
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(DiagError::Io(e)),
-    }
+    remove_regular_file(&path)
 }
 
 fn split_entries(content: &str) -> Vec<String> {

@@ -229,7 +229,7 @@ const REPLACED_RETRIES: u32 = 20;
 /// Windows refuses to open a file that is just being deleted or replaced by another handle (`Access is denied`),
 /// for example while another thread rotates the log. The state ends as soon as that handle closes, so the call
 /// is made again for a short while; a lasting permission error is still returned.
-fn retry_while_replaced<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+pub(crate) fn retry_while_replaced<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut tries = 0;
     loop {
         match call() {
@@ -585,8 +585,9 @@ impl SingleProcessLog {
     }
 }
 
-fn remove_regular_file(path: &Path) -> Result<(), DiagError> {
-    match fs::symlink_metadata(path) {
+pub(crate) fn remove_regular_file(path: &Path) -> Result<(), DiagError> {
+    // a reader without the lock may have the file open while it is being deleted
+    match retry_while_replaced(|| fs::symlink_metadata(path)) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(DiagError::SymlinkForbidden(path.to_path_buf()))
         }
