@@ -56,7 +56,9 @@ object CrashHandler {
                         "exception: ${throwable.javaClass.simpleName}\nbody: (omitted)"
                     } else {
                         runCatching { Log.getStackTraceString(throwable) }
-                            .getOrElse { "${throwable.javaClass.name}: ${throwable.message}" }
+                            .getOrNull()
+                            ?.takeIf { it.isNotEmpty() }
+                            ?: "${throwable.javaClass.name}: ${throwable.message}"
                     }
                     val proc = processTag ?: currentProcessTag()
                     val entry = formatEntry(

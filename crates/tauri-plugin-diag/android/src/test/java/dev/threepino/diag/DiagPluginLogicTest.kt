@@ -127,22 +127,18 @@ class DiagPluginLogicTest {
 
     @Test
     fun diagSectionsCollectsSortedAndIsolatesErrors() {
-        DiagSections.clearForTest()
-        try {
-            DiagSections.register("zebra") { "last section" }
-            DiagSections.register("alpha") { "first section" }
-            DiagSections.register("broken") { throw RuntimeException("boom") }
-            val collected = DiagSections.collectWith { provider ->
-                @Suppress("UNCHECKED_CAST")
-                (provider as Function1<Any?, String?>).invoke(null)
-            }
-            assertEquals(listOf("alpha", "broken", "zebra"), collected.map { it.title })
-            assertEquals("first section", collected[0].body)
-            assertTrue(collected[1].body.contains("read failed: RuntimeException"))
-            assertEquals("last section", collected[2].body)
-        } finally {
-            DiagSections.clearForTest()
-        }
+        val collected = DiagSections.collectEntries(
+            mapOf(
+                "zebra" to { "last section" },
+                "alpha" to { "first section" },
+                "empty" to { "   " },
+                "broken" to { throw RuntimeException("boom") },
+            ),
+        )
+        assertEquals(listOf("alpha", "broken", "zebra"), collected.map { it.title })
+        assertEquals("first section", collected[0].body)
+        assertTrue(collected[1].body.contains("read failed: RuntimeException"))
+        assertEquals("last section", collected[2].body)
     }
 
     @Test

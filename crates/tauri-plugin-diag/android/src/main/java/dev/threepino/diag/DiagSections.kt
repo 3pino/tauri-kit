@@ -33,14 +33,15 @@ object DiagSections {
     }
 
     /** Evaluates all registered providers in sorted title order. */
-    fun collect(context: Context): List<Section> = collectWith { provider -> provider(context) }
+    fun collect(context: Context): List<Section> =
+        collectEntries(providers.mapValues { (_, fn) -> { fn(context) } })
 
-    /** Internal testable helper running registered providers through a caller-supplied invoker. */
-    internal fun collectWith(invoke: ((Context) -> String?) -> String?): List<Section> {
+    /** Pure collection logic shared by [collect] and JVM unit tests. */
+    internal fun collectEntries(entries: Map<String, () -> String?>): List<Section> {
         val out = ArrayList<Section>()
-        for (title in providers.keys.sorted()) {
-            val provider = providers[title] ?: continue
-            val body = runCatching { invoke(provider) }
+        for (title in entries.keys.sorted()) {
+            val provider = entries[title] ?: continue
+            val body = runCatching { provider() }
                 .getOrElse { "(read failed: ${it.javaClass.simpleName})" }
             if (!body.isNullOrBlank()) {
                 out.add(Section(title, body.trimEnd()))
