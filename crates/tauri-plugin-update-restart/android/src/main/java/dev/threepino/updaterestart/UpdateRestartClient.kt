@@ -44,6 +44,7 @@ object UpdateRestartClient {
         /** No answer in time: treated like [Unsupported]. */
         object NoReply : Answer()
 
+        /** The app answered with an error. To `prepare`: it could not save, so the update is not installed. */
         data class Failed(val message: String) : Answer()
     }
 

@@ -436,7 +436,7 @@ when (val answer = UpdateRestartClient.status(context, pkg, running)) {
     UpdateRestartClient.Answer.Unsupported -> {} // 仕組みの無い版です。今までどおり入れます
     else -> {} // NoReply など。仕組みの無い版と同じ扱いにします
 }
-// インストールの前に、status.mark を渡して prepare します。Confirm なら確認し直します
+// インストールの前に、status.mark を渡して prepare します。Confirm なら確認し直し、Failed（保存できない）なら入れません
 UpdateRestartClient.prepare(context, pkg, mark, running)
 ```
 
