@@ -54,7 +54,8 @@ object UpdateRestartClient {
 
     /**
      * [running] tells whether the app's process is running (through Shizuku: `pidof <pkg>`), as asking an app that is
-     * not running would start it. It is called only for an app that has the provider.
+     * not running would start it. It is called only for an app that has the provider. When it cannot tell, it should
+     * say true: an app taken for stopped is replaced without being asked, in the middle of a call too.
      */
     @JvmStatic
     fun status(context: Context, pkg: String, running: () -> Boolean): Answer =

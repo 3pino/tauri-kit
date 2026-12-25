@@ -39,7 +39,7 @@ class CoordinatorTest {
     private val native = NativeWork("n")
     private val rust = FakeRust()
     private val coordinator =
-        Coordinator(native, rust, version = { "1.2.3" }, pid = 7, visible = { false }, interruptLimitMs = 200)
+        Coordinator(native, rust, version = { "1.2.3" }, pid = 7, visible = { false }, interruptLimitMs = 2_000)
 
     private fun kinds(status: JSONObject): List<String> {
         val work = status.getJSONArray("work")
@@ -49,7 +49,10 @@ class CoordinatorTest {
     private fun confirmation(confirmed: String?): JSONObject {
         val asked = coordinator.prepare(confirmed)
         assertEquals("confirm", asked.getString("result"))
-        return asked.getJSONObject("status")
+        val status = asked.getJSONObject("status")
+        // Nothing is closing: the user is asked first
+        assertFalse(status.getBoolean("closing"))
+        return status
     }
 
     @Test
@@ -142,10 +145,14 @@ class CoordinatorTest {
     }
 
     @Test
-    fun aSecondPrepareWaitsItsTurn() {
+    fun whileOnePreparesAnotherIsBusy() {
         val answers = ArrayList<String>()
-        native.begin(WorkKind.CALL) { answers.add(coordinator.prepare(null).getString("result")) }
+        native.begin(WorkKind.CALL) {
+            answers.add(coordinator.prepare(null).getString("result"))
+            answers.add("closing: ${coordinator.status().getBoolean("closing")}")
+        }
         coordinator.prepare(coordinator.status().getString("mark"))
-        assertEquals(listOf("busy"), answers)
+        assertEquals(listOf("busy", "closing: true"), answers)
+        assertFalse(coordinator.status().getBoolean("closing"))
     }
 }

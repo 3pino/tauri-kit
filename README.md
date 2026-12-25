@@ -416,6 +416,7 @@ Android ではアプリを終了させず、保存して中断します（`prepa
 - 作業の登録と、保存・中断のフックは、PC と同じ Rust の API と JS のコマンドです。ウィンドウの大きさなどは保存しません
 - JS のコマンドは `set_work`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
 - アプリ内の更新ボタン: 確認 → `prepare` → `tauri-plugin-apk-updater` の `download_and_install`（Pinohub に依頼します。無ければシステムのインストーラー）
+- インストールしなかった場合も、`prepare` で保存した内容は次の起動で戻ります。`keep` は、戻しても重複しないように扱います
 - 画面の無いサービスが行う作業は、Kotlin で登録します。アプリのプラグインの `build.gradle.kts` に `implementation(project(":tauri-plugin-update-restart"))` を足します
 
 ```kotlin
@@ -427,7 +428,8 @@ Pinohub からは `UpdateRestartClient` を使います。止まるので、メ�
 
 ```kotlin
 // 動いていないアプリには尋ねません（尋ねると、Android がプロセスを起動します）
-val running = { ShizukuShell.exec(listOf("pidof", pkg)).ok }
+// pidof の終了コード 1 が「動いていない」です。判定できないときは、動いているとして尋ねます
+val running = { ShizukuShell.exec(listOf("pidof", pkg)).exitCode != 1 }
 when (val answer = UpdateRestartClient.status(context, pkg, running)) {
     is UpdateRestartClient.Answer.Running -> {} // answer.status.work があれば確認します
     UpdateRestartClient.Answer.NotRunning -> {} // 確認も prepare も要りません

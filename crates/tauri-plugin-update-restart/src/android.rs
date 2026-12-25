@@ -3,6 +3,8 @@
 //! The Kotlin library (`android/`) answers Pinohub (a content provider) and the webview's `status` and `prepare`, and
 //! adds the work of the app's native parts. It asks this side through JNI (`RustBridge.kt`), which needs no activity.
 
+use std::collections::BTreeMap;
+
 use tauri::{Manager, Runtime};
 
 use crate::hooks::SaveError;
@@ -32,7 +34,7 @@ impl<R: Runtime> Shared<R> {
         }
         self.store.start_closing();
         // Only that they were open: Android places them, and nothing hides them
-        let windows = self
+        let windows: BTreeMap<String, Geometry> = self
             .app
             .webview_windows()
             .into_keys()
@@ -44,7 +46,10 @@ impl<R: Runtime> Shared<R> {
                 (label, geometry)
             })
             .collect();
-        let saved = self.save_now(Some(windows)).await;
+        // Without a screen (only services run), nothing is said about windows: an empty list would tell the next start,
+        // which the user makes by opening the app, to open none
+        let windows = Some(windows).filter(|windows| !windows.is_empty());
+        let saved = self.save_now(windows).await;
         self.store.reopen();
         self.works.cancel(Purpose::Prepare);
         saved.map(|()| PrepareOutcome::Ready)
@@ -209,10 +214,15 @@ mod tests {
 
     /// An app with a window, a draft that must not be lost, and something to interrupt.
     fn fixture(file: PathBuf) -> Fixture {
-        let app = tauri::test::mock_app();
-        WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+        let fixture = fixture_without_window(file);
+        WebviewWindowBuilder::new(&fixture._app, "main", WebviewUrl::default())
             .build()
             .expect("window");
+        fixture
+    }
+
+    fn fixture_without_window(file: PathBuf) -> Fixture {
+        let app = tauri::test::mock_app();
         let shared = Arc::new(Shared::new(
             app.handle().clone(),
             "kit-android-test".to_owned(),
@@ -280,6 +290,20 @@ mod tests {
             visible: true,
         };
         assert_eq!(next.launch(), Some(&[main][..]));
+        assert_eq!(next.take_rust("page").keep, Some(json!("draft")));
+    }
+
+    #[test]
+    fn without_a_screen_the_next_start_is_not_told_which_windows_to_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("update-restart.json");
+        let fixture = fixture_without_window(file.clone());
+
+        let prepared = tauri::async_runtime::block_on(fixture.shared.prepare_in_place(None));
+        assert_eq!(prepared.unwrap(), PrepareOutcome::Ready);
+
+        let next = Store::load(Some(file), now_ms());
+        assert_eq!(next.launch(), None);
         assert_eq!(next.take_rust("page").keep, Some(json!("draft")));
     }
 

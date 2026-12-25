@@ -32,7 +32,10 @@ internal class Coordinator(
 ) {
     private val preparing = AtomicBoolean()
 
-    fun status(): JSONObject = merge(rustStatus())
+    fun status(): JSONObject {
+        val status = merge(rustStatus())
+        return if (preparing.get()) status.put("closing", true) else status
+    }
 
     /**
      * Saves and interrupts, unless work that [confirmed] (the `mark` of a status) does not cover is in progress. The app
@@ -45,7 +48,7 @@ internal class Coordinator(
             val rustMark = confirmed.orEmpty().substringBefore('/')
             val nativeMark = confirmed.orEmpty().substringAfter('/', "")
             // Asked first: the Rust side interrupts as soon as it agrees
-            if (!native.covers(nativeMark)) return result("confirm").put("status", status())
+            if (!native.covers(nativeMark)) return result("confirm").put("status", merge(rustStatus()))
             val reply = rust.prepare(rustMark)?.let(::JSONObject)
             if (reply != null) {
                 when (reply.getString("result")) {
@@ -87,7 +90,7 @@ internal class Coordinator(
             .put("windowVisible", visible())
             .put("work", work)
             .put("mark", "${rustStatus?.getString("mark").orEmpty()}/$nativeMark")
-            .put("closing", preparing.get() || rustStatus?.optBoolean("closing") == true)
+            .put("closing", rustStatus?.optBoolean("closing") == true)
     }
 
     /** Ends the work of the native parts, all at once, and waits for them up to the limit. */
