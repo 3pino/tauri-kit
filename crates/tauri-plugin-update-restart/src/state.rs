@@ -8,11 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::hooks::WindowHooks;
+use crate::hooks::{Hook, HookPhase, Owner, SaveError, WindowHooks, save_and_interrupt};
 use crate::logging::Log;
-use crate::protocol::WorkKind;
-use crate::restore::{RestoredWindow, Saved, Store};
-use crate::work::Works;
+use crate::protocol::{Status, WorkKind};
+use crate::restore::{Geometry, RestoredWindow, Saved, Store};
+use crate::work::{Phase, Works};
 
 type SaveHook<R> = Arc<dyn Fn(&AppHandle<R>) -> Result<Saved, String> + Send + Sync>;
 type InterruptHook<R> = Arc<dyn Fn(&AppHandle<R>) -> Result<(), String> + Send + Sync>;
@@ -48,13 +48,16 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(since_epoch().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// `<app>/local/update-restart.json`; `None` (nothing is restored) without a data folder or on Android.
-fn restore_file(app_id: &str) -> Option<PathBuf> {
-    if cfg!(target_os = "android") {
-        return None;
-    }
+/// The file of what to restore in the app's data folder.
+pub(crate) fn restore_file_in(paths: &app_paths::AppPaths) -> PathBuf {
+    paths.local_dir().join("update-restart.json")
+}
+
+/// [`restore_file_in`] the desktop data folder; `None` (nothing is restored) without one.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn restore_file(app_id: &str) -> Option<PathBuf> {
     match app_paths::WorksHome::resolve().and_then(|home| home.app(app_id)) {
-        Ok(paths) => Some(paths.local_dir().join("update-restart.json")),
+        Ok(paths) => Some(restore_file_in(&paths)),
         Err(e) => {
             eprintln!("update restart: nothing is restored: {e}");
             None
@@ -62,13 +65,31 @@ fn restore_file(app_id: &str) -> Option<PathBuf> {
     }
 }
 
+/// A hook that runs on a thread of its own.
+fn blocking<T: Send + 'static>(
+    run: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Hook<T> {
+    Box::pin(async move {
+        match tokio::task::spawn_blocking(run).await {
+            Ok(result) => result,
+            Err(e) => Err(e.to_string()),
+        }
+    })
+}
+
 impl<R: Runtime> Shared<R> {
-    pub(crate) fn new(app: AppHandle<R>, app_id: String) -> Self {
-        let store = Store::load(restore_file(&app_id), now_ms());
+    /// `restore_file`: `None` if nothing can be restored
+    pub(crate) fn new(
+        app: AppHandle<R>,
+        app_id: String,
+        restore_file: Option<PathBuf>,
+        log: Log,
+    ) -> Self {
+        let store = Store::load(restore_file, now_ms());
         let instance = format!("{:x}-{:x}", std::process::id(), since_epoch().as_nanos());
         Self {
             app,
-            log: Log::of_app(&app_id),
+            log,
             app_id,
             exe: std::env::current_exe().unwrap_or_default(),
             works: Arc::new(Works::new(instance)),
@@ -86,6 +107,65 @@ impl<R: Runtime> Shared<R> {
     pub(crate) fn forget_window(&self, label: &str) {
         self.works.clear_window(label);
         self.hooks.clear(label);
+    }
+
+    /// The state of the app; the caller knows about its windows and its executable.
+    pub(crate) fn status_of(&self, window_visible: bool, replaced: bool) -> Status {
+        let mut status = Status {
+            app_id: self.app_id.clone(),
+            version: self.app.package_info().version.to_string(),
+            pid: std::process::id(),
+            exe: self.exe.clone(),
+            window_visible,
+            work: Vec::new(),
+            mark: String::new(),
+            replaced,
+            closing: self.works.phase() != Phase::Running,
+        };
+        self.works.snapshot().apply(&mut status);
+        status
+    }
+
+    fn save_hooks_now(&self) -> Vec<(Owner, Hook<Saved>)> {
+        let mut hooks = self.hooks.hooks(HookPhase::Save);
+        for (name, hook) in lock(&self.save_hooks).iter() {
+            let (app, hook) = (self.app.clone(), hook.clone());
+            hooks.push((Owner::Rust(name.clone()), blocking(move || hook(&app))));
+        }
+        hooks
+    }
+
+    fn interrupt_hooks_now(&self) -> Vec<(Owner, Hook<()>)> {
+        let mut hooks: Vec<(Owner, Hook<()>)> = Vec::new();
+        for (owner, answer) in self.hooks.hooks(HookPhase::Interrupt) {
+            hooks.push((owner, Box::pin(async move { answer.await.map(|_| ()) })));
+        }
+        for (i, hook) in lock(&self.interrupt_hooks).iter().enumerate() {
+            let (app, hook) = (self.app.clone(), hook.clone());
+            hooks.push((Owner::Rust(i.to_string()), blocking(move || hook(&app))));
+        }
+        hooks
+    }
+
+    /// Asks the save hooks, writes what the next start brings back with the windows `geometry`, then interrupts (see
+    /// [`save_and_interrupt`]).
+    pub(crate) async fn save_now(
+        &self,
+        geometry: Option<BTreeMap<String, Geometry>>,
+    ) -> Result<(), SaveError> {
+        let saving = self.save_hooks_now();
+        let interrupting = self.interrupt_hooks_now();
+        let saved = save_and_interrupt(
+            &self.store,
+            now_ms(),
+            geometry,
+            saving,
+            interrupting,
+            &self.log,
+        )
+        .await;
+        self.hooks.forget_waiting();
+        saved
     }
 }
 

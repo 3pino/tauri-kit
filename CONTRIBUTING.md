@@ -12,7 +12,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 - `crates/diag-log/`: 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri 非依存）
 - `crates/dev-ipc/`: 開発者 CLI のローカル IPC プロトコルと通信（Tauri 非依存）。通信（`local`）は `tauri-plugin-update-restart` も使う
 - `crates/tauri-plugin-dev/`: デスクトップ向けの開発者 CLI プラグイン（Rust と、eval 用の JS）
-- `crates/tauri-plugin-update-restart/`: 更新のときの終了と復元のプラグイン（Rust。`tests/` はモックのランタイムの Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける）
+- `crates/tauri-plugin-update-restart/`: 更新のときの終了と復元のプラグイン（Rust と Kotlin。`tests/` はモックのランタイムの Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける。Android は、Kotlin が JNI（`src/android.rs` と `RustBridge.kt`）で Rust に尋ねる）
 - `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）
 
 ## テスト・検査
@@ -39,7 +39,7 @@ Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works 
 
 ```sh
 export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
-gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
+gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest :tauri-plugin-update-restart:testDebugUnitTest
 ```
 
 - `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-37.0` が必要（compileSdk は works の android.json と同じ 37）

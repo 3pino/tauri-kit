@@ -81,8 +81,8 @@ pub(crate) mod desktop {
     use tauri::ipc::Channel;
     use tauri::{AppHandle, ResourceId, Runtime, State, Webview};
 
-    use crate::desktop::{InstallOutcome, PrepareOutcome, RestartOutcome};
-    use crate::protocol::Status;
+    use crate::desktop::{InstallOutcome, RestartOutcome};
+    use crate::protocol::{PrepareOutcome, Status};
     use crate::state::{UpdateRestart, UpdateRestartExt};
 
     /// The progress of `download_deb`, in the shape of the updater plugin's.
