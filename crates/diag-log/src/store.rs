@@ -225,6 +225,7 @@ pub(crate) fn reject_secrets_path(path: &Path, known_logs_dir: Option<&Path>) ->
 }
 
 const REPLACED_RETRIES: u32 = 20;
+const REPLACED_READ_WAIT: Duration = Duration::from_millis(200);
 
 /// Windows refuses to open a file that is just being deleted or replaced by another handle (`Access is denied`),
 /// for example while another thread rotates the log. The state ends as soon as that handle closes, so the call
@@ -233,16 +234,35 @@ pub(crate) fn retry_while_replaced<T>(call: impl FnMut() -> io::Result<T>) -> io
     retry_up_to(REPLACED_RETRIES, call)
 }
 
-fn retry_up_to<T>(retries: u32, mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+/// [`retry_while_replaced`] for reading a log, which gives up only when the quick retries are used up and
+/// [`REPLACED_READ_WAIT`] has passed: on a busy device, closing or removing a file can take longer than the quick
+/// retries, and one refused call can itself take longer than that wait. A reader that gives up shows no log.
+/// Writers keep the quick retries, because one may be on a thread that handles key presses.
+fn retry_reading<T>(call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let started = Instant::now();
     let mut tries = 0;
+    retry_denied(call, || {
+        tries += 1;
+        tries <= REPLACED_RETRIES || started.elapsed() < REPLACED_READ_WAIT
+    })
+}
+
+fn retry_up_to<T>(retries: u32, call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 0;
+    retry_denied(call, || {
+        tries += 1;
+        tries <= retries
+    })
+}
+
+/// Makes `call` again while Windows answers `Access is denied` and `again` asks for it.
+fn retry_denied<T>(
+    mut call: impl FnMut() -> io::Result<T>,
+    mut again: impl FnMut() -> bool,
+) -> io::Result<T> {
     loop {
         match call() {
-            Err(e)
-                if cfg!(windows)
-                    && e.kind() == io::ErrorKind::PermissionDenied
-                    && tries < retries =>
-            {
-                tries += 1;
+            Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied && again() => {
                 std::thread::sleep(Duration::from_millis(1));
             }
             result => return result,
@@ -256,7 +276,11 @@ pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
 }
 
 fn reject_symlink_retrying(path: &Path, retries: u32) -> Result<(), DiagError> {
-    match retry_up_to(retries, || fs::symlink_metadata(path)) {
+    check_symlink(path, retry_up_to(retries, || fs::symlink_metadata(path)))
+}
+
+fn check_symlink(path: &Path, metadata: io::Result<fs::Metadata>) -> Result<(), DiagError> {
+    match metadata {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(DiagError::SymlinkForbidden(path.to_path_buf()))
         }
@@ -374,7 +398,7 @@ fn open_append_retrying(path: &Path, retries: u32) -> Result<File, DiagError> {
 }
 
 fn open_read(path: &Path) -> Result<File, DiagError> {
-    reject_symlink(path)?;
+    check_symlink(path, retry_reading(|| fs::symlink_metadata(path)))?;
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
@@ -383,7 +407,7 @@ fn open_read(path: &Path) -> Result<File, DiagError> {
         const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
         opts.share_mode(FILE_SHARE_ALL);
     }
-    Ok(retry_while_replaced(|| opts.open(path))?)
+    Ok(retry_reading(|| opts.open(path))?)
 }
 
 /// Truncates `text` from the start (keeping the newest tail) so it fits within `max_bytes`
@@ -608,7 +632,7 @@ impl SingleProcessLog {
         let _lock = acquire_lock_with_timeout(&self.lock_path(), self.lock_timeout)?;
         let mut combined = String::new();
         for path in [self.previous_path(), self.current_path()] {
-            reject_symlink(&path)?;
+            // rejects a symbolic link too
             let mut file = match open_read(&path) {
                 Ok(f) => f,
                 Err(DiagError::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1146,6 +1170,34 @@ mod tests {
         assert_eq!(denied_call(0), 1);
         let expected = if cfg!(windows) { REPLACED_RETRIES + 1 } else { 1 };
         assert_eq!(denied_call(REPLACED_RETRIES), expected);
+    }
+
+    #[test]
+    fn a_reader_waits_out_a_longer_refusal_on_windows() {
+        // longer than the quick retries of a writer
+        let until = Instant::now() + Duration::from_millis(100);
+        let result = retry_reading(|| {
+            if Instant::now() < until {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_ok(), cfg!(windows));
+    }
+
+    #[test]
+    fn a_reader_tries_again_after_one_call_longer_than_its_wait_on_windows() {
+        let mut calls = 0;
+        let result = retry_reading(|| {
+            calls += 1;
+            if calls > 1 {
+                return Ok(());
+            }
+            std::thread::sleep(REPLACED_READ_WAIT + Duration::from_millis(50));
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(result.is_ok(), cfg!(windows));
     }
 
     /// A read-only file stands in for a folder where no log file can be created.

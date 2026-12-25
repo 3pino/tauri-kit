@@ -191,7 +191,11 @@ fn concurrent_single_and_multi_logging_rotate_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let single_logs = dir.path().join("single");
     let multi_logs = dir.path().join("multi");
-    let single = Arc::new(SingleProcessLog::with_limit(&single_logs, 600));
+    // 4 threads on one log. On a busy Windows runner one file operation can hold the lock for hundreds of
+    // milliseconds, so a caller's 200 ms can run out (that has its own test); here every line must be written.
+    let single = Arc::new(
+        SingleProcessLog::with_limit(&single_logs, 600).with_lock_timeout(Duration::from_secs(60)),
+    );
     let mut handles = Vec::new();
 
     for t in 0..4 {
@@ -379,10 +383,30 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     let prev_called = Arc::new(AtomicBool::new(false));
     let prev_flag = Arc::clone(&prev_called);
 
-    let saved_original = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |_info| {
+    // The hooks set here also call the one that was there. It prints the message and line of a failed assertion
+    // (of this test or of one running at the same time); without it the log shows only the name of the test.
+    let saved_original = Arc::new(std::panic::take_hook());
+    let print = Arc::clone(&saved_original);
+    // what crash.log holds when the previous hook runs
+    let at_previous = Arc::new(Mutex::new(String::new()));
+    let (seen, seen_logs) = (Arc::clone(&at_previous), logs.clone());
+    std::panic::set_hook(Box::new(move |info| {
         prev_flag.store(true, Ordering::SeqCst);
+        if info.payload().downcast_ref::<&str>() == Some(&"boom password=hunter2") {
+            if let (Ok(log), Ok(mut slot)) = (read_crash_log(&seen_logs), seen.lock()) {
+                *slot = log;
+            }
+        }
+        print(info);
     }));
+    // panics of tests running at the same time are recorded too: look at the entry of this one
+    let own_entry = |log: &str| {
+        let mut entries = log.split("--- crash ");
+        entries
+            .find(|e| e.contains("boom password="))
+            .unwrap_or_default()
+            .to_owned()
+    };
 
     diag_log::install_panic_hook(PanicHookOptions {
         logs_dir: logs.clone(),
@@ -392,21 +416,32 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         include_body: true,
     });
 
-    let res = std::panic::catch_unwind(|| {
+    // on a thread that goes on: this one installed the hook, so its own panics count as ending the process
+    let res = std::thread::spawn(|| {
         panic!("boom password=hunter2");
-    });
+    })
+    .join();
     assert!(res.is_err());
     assert!(prev_called.load(Ordering::SeqCst), "previous hook must run");
 
+    // the record is on disk before the previous hook runs, and the symbols are resolved only after it
+    let before = own_entry(&at_previous.lock().unwrap());
+    assert!(before.contains("backtrace: (not resolved)"), "{before}");
+
+    assert!(diag_log::wait_for_backtraces(Duration::from_secs(60)));
     let crash = read_crash_log(&logs).unwrap();
-    assert!(crash.contains("app: pinohub 0.1.0"));
-    assert!(crash.contains("boom password=[REDACTED]"));
-    assert!(crash.contains("backtrace:"));
+    let entry = own_entry(&crash);
+    assert!(entry.contains("app: pinohub 0.1.0"), "no record:\n{crash}");
+    assert!(entry.contains("boom password=[REDACTED]"), "{crash}");
+    assert!(entry.contains("backtrace:"), "{crash}");
     assert!(
-        !crash.contains("(unavailable"),
+        !entry.contains("(unavailable") && !entry.contains("(not resolved)"),
         "expected captured backtrace, got:\n{crash}"
     );
     assert!(!crash.contains("hunter2"));
+    // the backtrace went into the entry written before it, not into a second one
+    let entries = crash.matches("boom password=").count();
+    assert_eq!(entries, 1, "{crash}");
 
     // Now point logs_dir at a regular file so recording fails; must not nest panics.
     let bad_path = dir.path().join("not-a-dir");
@@ -415,8 +450,10 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     let fail_prev_called = Arc::new(AtomicBool::new(false));
     let fail_flag = Arc::clone(&fail_prev_called);
     let _ = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |_info| {
+    let print = Arc::clone(&saved_original);
+    std::panic::set_hook(Box::new(move |info| {
         fail_flag.store(true, Ordering::SeqCst);
+        print(info);
     }));
     diag_log::install_panic_hook(PanicHookOptions {
         logs_dir: bad_path,
@@ -432,7 +469,7 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     assert!(fail_prev_called.load(Ordering::SeqCst));
 
     let _ = std::panic::take_hook();
-    std::panic::set_hook(saved_original);
+    std::panic::set_hook(Box::new(move |info| saved_original(info)));
 }
 
 #[test]
