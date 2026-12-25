@@ -161,7 +161,7 @@ class DiagPluginLogicTest {
             NativeLog.e("hub", "boom", IllegalStateException("bad state"))
             val content = NativeLog.read()
             assertTrue(content.contains("E [hub] [core] boom: IllegalStateException: bad state\n"))
-            assertTrue(content.contains("  at "), "expected indented stack trace lines:\n$content")
+            assertTrue("expected indented stack trace lines:\n$content", content.contains("  at "))
         } finally {
             NativeLog.clear()
             tmp.deleteRecursively()
