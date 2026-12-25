@@ -24,6 +24,7 @@ mod deb;
 #[cfg(any(windows, target_os = "linux"))]
 mod desktop;
 mod hooks;
+mod logging;
 mod protocol;
 #[cfg(target_os = "linux")]
 mod replaced;
@@ -41,6 +42,8 @@ use tauri::{Manager, RunEvent, Runtime, WindowEvent};
 
 #[cfg(any(windows, target_os = "linux"))]
 pub use desktop::{InstallOutcome, PrepareOutcome, RestartOutcome};
+#[cfg(any(windows, target_os = "linux"))]
+pub use hooks::SaveError;
 pub use protocol::{Status, Work, WorkKind};
 pub use restore::{RestoredWindow, Saved};
 pub use state::{RestartHold, UpdateRestart, UpdateRestartExt, WorkGuard};
@@ -57,7 +60,6 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
         commands::set_work,
         commands::set_hooks,
         commands::finish_hook,
-        commands::take_restore,
         commands::desktop::status,
         commands::desktop::prepare,
         commands::desktop::abort,
@@ -70,7 +72,6 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
         commands::set_work,
         commands::set_hooks,
         commands::finish_hook,
-        commands::take_restore,
     ]);
     #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.on_window_ready(|window| {

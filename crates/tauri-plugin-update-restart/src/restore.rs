@@ -100,8 +100,10 @@ pub struct Store {
 struct Pending {
     /// What was read at the start and has not been taken
     contents: Contents,
-    /// The file holds what the next start brings back: taking something no longer rewrites it
-    written: bool,
+    /// The app is closing: what is taken now also stays for the next start
+    closing: bool,
+    /// What the file holds for the next start, once written: taking something no longer rewrites it
+    written: Option<Contents>,
 }
 
 fn read(path: &Path) -> Contents {
@@ -139,7 +141,8 @@ impl Store {
             launch: contents.launch.clone(),
             pending: Mutex::new(Pending {
                 contents,
-                written: false,
+                closing: false,
+                written: None,
             }),
         }
     }
@@ -173,8 +176,23 @@ impl Store {
         Some(geometry)
     }
 
+    /// From now on, until [`reopen`](Self::reopen), what is taken is also brought back by the next start: a window
+    /// that loads while the app closes may take it after the save hooks were asked.
+    pub fn start_closing(&self) {
+        self.lock().closing = true;
+    }
+
+    /// The app goes on running.
+    pub fn reopen(&self) {
+        self.lock().closing = false;
+    }
+
     pub fn take_window(&self, label: &str) -> Saved {
         let mut pending = self.lock();
+        if pending.closing {
+            let window = pending.contents.windows.get(label);
+            return window.map(|w| w.saved.clone()).unwrap_or_default();
+        }
         let saved = match pending.contents.windows.get_mut(label) {
             Some(window) => std::mem::take(&mut window.saved),
             None => return Saved::default(),
@@ -185,6 +203,9 @@ impl Store {
 
     pub fn take_rust(&self, name: &str) -> Saved {
         let mut pending = self.lock();
+        if pending.closing {
+            return pending.contents.rust.get(name).cloned().unwrap_or_default();
+        }
         let Some(saved) = pending.contents.rust.remove(name) else {
             return Saved::default();
         };
@@ -192,8 +213,9 @@ impl Store {
         saved
     }
 
-    /// Writes what the next start brings back. `keep` values that were not taken since the last restart stay.
-    /// `geometry` is `None` if the windows could not be read: the next start opens them as usual.
+    /// Writes what the next start brings back. `keep` values that were not taken since the last restart stay, and so
+    /// does what an earlier write holds for a window or name that gives nothing now. `geometry` is `None` if the windows
+    /// could not be read: the next start opens them as usual.
     pub fn write(
         &self,
         now_ms: u64,
@@ -201,6 +223,9 @@ impl Store {
         windows: BTreeMap<String, Saved>,
         rust: BTreeMap<String, Saved>,
     ) -> io::Result<()> {
+        if self.path.is_none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no data folder"));
+        }
         let mut pending = self.lock();
         let launch: Option<Vec<RestoredWindow>> = geometry.as_ref().map(|geometry| {
             geometry
@@ -227,6 +252,18 @@ impl Store {
                 contents.rust.entry(name.clone()).or_default().keep = saved.keep.clone();
             }
         }
+        if let Some(last) = &pending.written {
+            for (label, window) in &last.windows {
+                if !windows.contains_key(label) && !window.saved.is_empty() {
+                    contents.windows.entry(label.clone()).or_default().saved = window.saved.clone();
+                }
+            }
+            for (name, saved) in &last.rust {
+                if !rust.contains_key(name) {
+                    contents.rust.insert(name.clone(), saved.clone());
+                }
+            }
+        }
         for (label, geometry) in geometry.into_iter().flatten() {
             contents.windows.entry(label).or_default().geometry = Some(geometry);
         }
@@ -243,21 +280,14 @@ impl Store {
         }
         contents.prune();
         self.persist(&contents)?;
-        pending.written = true;
+        pending.written = Some(contents);
         Ok(())
-    }
-
-    /// Puts back what was not taken: the app did not quit after [`write`](Self::write).
-    pub fn discard(&self) -> io::Result<()> {
-        let mut pending = self.lock();
-        pending.written = false;
-        self.persist(&pending.contents)
     }
 
     /// Writes what is left after something was taken.
     fn persist_taken(&self, pending: &mut Pending) {
         pending.contents.prune();
-        if pending.written {
+        if pending.written.is_some() {
             return;
         }
         if let Err(e) = self.persist(&pending.contents) {
@@ -399,21 +429,63 @@ mod tests {
     }
 
     #[test]
-    fn discarding_puts_back_what_was_there() {
+    fn what_is_taken_while_closing_is_brought_back_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restart.json");
+        write_one(&path, NOW);
+        let store = Store::load(Some(path.clone()), NOW);
+        store.start_closing();
+        // A window that loads now, after the save hooks were asked
+        assert_eq!(store.take_window("main"), saved(Some("tab"), Some("draft")));
+        assert_eq!(store.take_rust("tunnel"), saved(Some("on"), None));
+        store
+            .write(NOW, None, BTreeMap::new(), BTreeMap::new())
+            .unwrap();
+        let next = Store::load(Some(path.clone()), NOW);
+        assert_eq!(next.take_window("main"), saved(None, Some("draft")));
+
+        // Running again: taken once
+        store.reopen();
+        store.take_window("main");
+        assert_eq!(store.take_window("main"), Saved::default());
+    }
+
+    #[test]
+    fn a_later_write_keeps_what_is_not_given_again() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-restart.json");
         let store = Store::load(Some(path.clone()), NOW);
+        let given = |value: &str| BTreeMap::from([("main".to_owned(), saved(None, Some(value)))]);
+        store
+            .write(NOW, None, given("draft"), given("queue"))
+            .unwrap();
+        // As `abort` does: a window that does not answer this time keeps what it gave
+        store
+            .write(NOW, None, BTreeMap::new(), BTreeMap::new())
+            .unwrap();
+        let next = Store::load(Some(path.clone()), NOW);
+        assert_eq!(next.take_window("main"), saved(None, Some("draft")));
+        assert_eq!(next.take_rust("main"), saved(None, Some("queue")));
+
+        // One that answers replaces it, also with nothing
         store
             .write(
                 NOW,
-                Some(BTreeMap::new()),
-                BTreeMap::from([("main".to_owned(), saved(Some("tab"), None))]),
-                BTreeMap::new(),
+                None,
+                BTreeMap::from([("main".to_owned(), Saved::default())]),
+                given("newer"),
             )
             .unwrap();
-        assert!(path.exists());
-        store.discard().unwrap();
-        assert!(!path.exists());
+        let next = Store::load(Some(path), NOW);
+        assert_eq!(next.take_window("main"), Saved::default());
+        assert_eq!(next.take_rust("main"), saved(None, Some("newer")));
+    }
+
+    #[test]
+    fn without_a_data_folder_nothing_is_written() {
+        let store = Store::load(None, NOW);
+        let written = store.write(NOW, None, BTreeMap::new(), BTreeMap::new());
+        assert!(written.is_err());
     }
 
     #[test]

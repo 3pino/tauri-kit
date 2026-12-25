@@ -6,7 +6,6 @@ permissions = [
     "allow-set-work",
     "allow-set-hooks",
     "allow-finish-hook",
-    "allow-take-restore",
     "allow-status",
     "allow-prepare",
     "allow-abort",

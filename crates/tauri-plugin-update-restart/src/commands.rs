@@ -22,8 +22,17 @@ pub(crate) fn set_work<R: Runtime>(
     update.0.works.set_window(webview.label(), kind, active);
 }
 
-/// Registers the save and interrupt hooks of this webview; `on_request` gets a request for each, answered with
-/// `finish_hook`.
+#[derive(Debug, Serialize)]
+pub struct Restore {
+    /// This start brings back the app that quit for an update
+    restored: bool,
+    state: Option<Value>,
+    keep: Option<Value>,
+}
+
+/// Registers the save and interrupt hooks of this webview and returns what it saved before the restart, each value
+/// once. `on_request` gets a request for each hook, answered with `finish_hook`: a save is answered after what this
+/// returned has been applied, as the answer is what the next start brings back.
 #[tauri::command]
 pub(crate) fn set_hooks<R: Runtime>(
     webview: Webview<R>,
@@ -31,12 +40,20 @@ pub(crate) fn set_hooks<R: Runtime>(
     save: bool,
     interrupt: bool,
     on_request: Channel<HookRequest>,
-) {
+) -> Restore {
     let send = Arc::new(move |request: HookRequest| on_request.send(request).is_ok());
+    // Registered before taking: an app that closes from here on asks this webview to save, and what is taken while it
+    // already closes stays for the next start
     update
         .0
         .hooks
         .register(webview.label(), save, interrupt, send);
+    let Saved { state, keep } = update.0.store.take_window(webview.label());
+    Restore {
+        restored: update.0.store.launch().is_some(),
+        state,
+        keep,
+    }
 }
 
 #[tauri::command]
@@ -55,28 +72,6 @@ pub(crate) fn finish_hook<R: Runtime>(
         Ok(())
     } else {
         Err("no such request".to_owned())
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct Restore {
-    /// This start brings back the app that quit for an update
-    restored: bool,
-    state: Option<Value>,
-    keep: Option<Value>,
-}
-
-/// What this webview saved before the restart. Each value comes back once.
-#[tauri::command]
-pub(crate) fn take_restore<R: Runtime>(
-    webview: Webview<R>,
-    update: State<'_, UpdateRestart<R>>,
-) -> Restore {
-    let Saved { state, keep } = update.0.store.take_window(webview.label());
-    Restore {
-        restored: update.0.store.launch().is_some(),
-        state,
-        keep,
     }
 }
 
@@ -120,7 +115,9 @@ pub(crate) mod desktop {
         app: AppHandle<R>,
         confirmed: Option<String>,
     ) -> Result<PrepareOutcome, String> {
-        Ok(app.update_restart().prepare(confirmed.as_deref()).await)
+        let update = app.update_restart();
+        let outcome = update.prepare(confirmed.as_deref()).await;
+        outcome.map_err(|e| e.to_string())
     }
 
     #[tauri::command]
@@ -133,7 +130,9 @@ pub(crate) mod desktop {
         app: AppHandle<R>,
         confirmed: Option<String>,
     ) -> Result<RestartOutcome, String> {
-        Ok(app.update_restart().restart(confirmed.as_deref()).await)
+        let update = app.update_restart();
+        let outcome = update.restart(confirmed.as_deref()).await;
+        outcome.map_err(|e| e.to_string())
     }
 
     /// Downloads and verifies the deb of the updater's `Update` `rid` (the webview's `check()`), for `install_deb`.

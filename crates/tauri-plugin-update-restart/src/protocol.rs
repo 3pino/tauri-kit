@@ -74,7 +74,8 @@ impl From<WorkKind> for Work {
     }
 }
 
-/// The state of a running app.
+/// The state of a running app. Pinohub also reads it from apps with an older plugin: a field added later needs
+/// `#[serde(default)]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {

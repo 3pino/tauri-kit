@@ -20,7 +20,7 @@ pub enum Purpose {
 pub enum Phase {
     Running,
     Closing(Purpose),
-    /// `prepare` is done: the installer quits the app, or `abort` resumes it
+    /// `prepare` is done: the installer quits the app, or `abort` restarts it
     Prepared,
 }
 
@@ -46,7 +46,7 @@ pub enum Refusal {
     Confirm(Snapshot),
     /// The app is already closing for this purpose
     Closing(Purpose),
-    /// `prepare` is done
+    /// `prepare` is done: the app waits for its installer
     Prepared,
 }
 
@@ -147,9 +147,9 @@ impl Works {
         let mut inner = self.lock();
         match (inner.phase, purpose) {
             (Phase::Running, _) => {}
-            // The installer did not start: restarting brings the app back
-            (Phase::Prepared, Purpose::Restart) => {}
-            (Phase::Prepared, _) => return Err(Refusal::Prepared),
+            // The installer did not start: prepare again, or restart to bring the app back
+            (Phase::Prepared, Purpose::Prepare | Purpose::Restart) => {}
+            (Phase::Prepared, Purpose::Exit) => return Err(Refusal::Prepared),
             (Phase::Closing(closing), _) => return Err(Refusal::Closing(closing)),
         }
         if !covers(&inner, confirmed) {
@@ -175,12 +175,13 @@ impl Works {
         }
     }
 
-    /// Goes on running after `prepare` (the installer did not start). False if not prepared.
-    pub fn resume(&self) -> bool {
+    /// Starts restarting after `prepare`, without asking about work: the installer did not start and has hidden the
+    /// windows. False if not prepared.
+    pub fn abort(&self) -> bool {
         let mut inner = self.lock();
         let prepared = inner.phase == Phase::Prepared;
         if prepared {
-            inner.phase = Phase::Running;
+            inner.phase = Phase::Closing(Purpose::Restart);
         }
         prepared
     }
@@ -282,19 +283,25 @@ mod tests {
     }
 
     #[test]
-    fn a_prepared_app_resumes_or_restarts() {
+    fn a_prepared_app_prepares_again_or_restarts() {
         let works = Works::new("a");
-        assert!(!works.resume());
+        assert!(!works.abort());
         assert_eq!(works.close(Purpose::Prepare, None), Ok(()));
         works.prepared();
         assert_eq!(works.phase(), Phase::Prepared);
         assert_eq!(works.close(Purpose::Exit, None), Err(Refusal::Prepared));
-        assert_eq!(works.close(Purpose::Prepare, None), Err(Refusal::Prepared));
-        assert!(works.resume());
-        assert_eq!(works.phase(), Phase::Running);
 
-        assert_eq!(works.close(Purpose::Prepare, None), Ok(()));
+        // Asked again about work that started since
+        works.start(WorkKind::Call);
+        let Err(Refusal::Confirm(seen)) = works.close(Purpose::Prepare, None) else {
+            panic!("work in progress");
+        };
+        assert_eq!(works.close(Purpose::Prepare, Some(&seen.mark)), Ok(()));
         works.prepared();
-        assert_eq!(works.close(Purpose::Restart, None), Ok(()));
+
+        // Restarting after a failed install does not ask
+        assert!(works.abort());
+        assert_eq!(works.phase(), Phase::Closing(Purpose::Restart));
+        assert!(!works.abort());
     }
 }

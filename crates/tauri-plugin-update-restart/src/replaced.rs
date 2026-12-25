@@ -1,13 +1,56 @@
-//! Whether the executable of the running process has been replaced (a package installed over it).
+//! Whether the executable of the running process has been replaced (a package installed over it), and whether the app
+//! may then restart by itself.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::deb::Installed;
+
 /// How long a new executable stays unchanged before the app restarts into it by itself, so that it does not restart
 /// while the package is still being installed
 pub const SETTLE: Duration = Duration::from_secs(10);
+/// How long after `install_deb` the app waits for `restart` before it may restart by itself
+const INSTALL_WAIT: Duration = Duration::from_secs(5 * 60);
+/// How long after what must not be lost could not be saved before the next try
+const SAVE_RETRY_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// What keeps the app from restarting by itself.
+#[derive(Debug, Default)]
+pub struct SelfRestart {
+    /// dpkg failed: only the app's `restart` restarts it, as the new version may not start
+    install_failed: bool,
+    not_before: Option<Instant>,
+}
+
+impl SelfRestart {
+    /// `install_deb` ran.
+    pub fn installed(&mut self, outcome: &Installed, now: Instant) {
+        match outcome {
+            // The app restarts after what it does with the new version
+            Installed::Done => {
+                self.install_failed = false;
+                self.not_before = Some(now + INSTALL_WAIT);
+            }
+            Installed::Failed(_) => self.install_failed = true,
+            Installed::Cancelled => {}
+        }
+    }
+
+    /// The app asked to restart.
+    pub fn asked(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn not_saved(&mut self, now: Instant) {
+        self.not_before = Some(now + SAVE_RETRY_WAIT);
+    }
+
+    pub fn allowed(&self, now: Instant) -> bool {
+        !self.install_failed && self.not_before.is_none_or(|at| now >= at)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
@@ -52,6 +95,10 @@ impl Watch {
         // The running file itself, even after the path points to another
         let running = fs::metadata("/proc/self/exe").ok()?;
         Some(Self::new(path, &running))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Whether the path now holds another file. False when it is gone (the package was removed).
@@ -113,5 +160,32 @@ mod tests {
     #[test]
     fn a_test_binary_is_not_watched() {
         assert!(Watch::of_current_exe().is_none());
+    }
+
+    #[test]
+    fn after_dpkg_failed_only_the_app_restarts_it() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(24 * 60 * 60);
+        let mut restart = SelfRestart::default();
+        assert!(restart.allowed(now));
+
+        restart.installed(&Installed::Failed("dpkg failed".to_owned()), now);
+        assert!(!restart.allowed(later));
+        // Trying again and dismissing the password prompt changes nothing
+        restart.installed(&Installed::Cancelled, now);
+        assert!(!restart.allowed(later));
+        restart.asked();
+        assert!(restart.allowed(now));
+
+        // An install that succeeds leaves the restart to the app for a while
+        restart.installed(&Installed::Failed("dpkg failed".to_owned()), now);
+        restart.installed(&Installed::Done, now);
+        assert!(!restart.allowed(now));
+        assert!(restart.allowed(later));
+
+        restart.asked();
+        restart.not_saved(now);
+        assert!(!restart.allowed(now));
+        assert!(restart.allowed(later));
     }
 }

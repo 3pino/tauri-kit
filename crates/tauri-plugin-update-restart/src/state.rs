@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::hooks::WindowHooks;
+use crate::logging::Log;
 use crate::protocol::WorkKind;
 use crate::restore::{RestoredWindow, Saved, Store};
 use crate::work::Works;
@@ -23,6 +24,7 @@ pub(crate) struct Shared<R: Runtime> {
     pub(crate) exe: PathBuf,
     pub(crate) works: Arc<Works>,
     pub(crate) store: Store,
+    pub(crate) log: Log,
     pub(crate) hooks: WindowHooks,
     pub(crate) save_hooks: Mutex<BTreeMap<String, SaveHook<R>>>,
     pub(crate) interrupt_hooks: Mutex<Vec<InterruptHook<R>>>,
@@ -66,6 +68,7 @@ impl<R: Runtime> Shared<R> {
         let instance = format!("{:x}-{:x}", std::process::id(), since_epoch().as_nanos());
         Self {
             app,
+            log: Log::of_app(&app_id),
             app_id,
             exe: std::env::current_exe().unwrap_or_default(),
             works: Arc::new(Works::new(instance)),

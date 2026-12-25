@@ -22,7 +22,7 @@ pub const OPTIONS: local::Options = local::Options {
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the client has to say that it has the reply before the app closes anyway
-const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const ACK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The app behind the endpoint.
 pub trait App: Send + Sync + 'static {

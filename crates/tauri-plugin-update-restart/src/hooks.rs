@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -12,6 +13,7 @@ use serde::Serialize;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
+use crate::logging::Log;
 use crate::restore::{Geometry, Saved, Store};
 
 /// How long saving may take before the app goes on without it.
@@ -168,42 +170,54 @@ fn ask(inner: Arc<Mutex<Inner>>, label: String, send: Sender, phase: HookPhase) 
     })
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Limits {
-    pub save: Duration,
-    pub interrupt: Duration,
-}
+/// What must not be lost (`keep`) could not be written, so the app did not go on closing.
+#[derive(Debug)]
+pub struct SaveError(io::Error);
 
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            save: SAVE_TIMEOUT,
-            interrupt: INTERRUPT_TIMEOUT,
-        }
+impl SaveError {
+    pub(crate) fn new(error: io::Error) -> Self {
+        Self(error)
     }
 }
 
-/// Saves, writes what the next start brings back, then interrupts.
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cannot save what must not be lost: {}", self.0)
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+/// Saves, writes what the next start brings back, then interrupts. If what must not be lost cannot be written, this
+/// fails and nothing is interrupted.
 pub async fn save_and_interrupt(
     store: &Store,
     now_ms: u64,
     geometry: Option<BTreeMap<String, Geometry>>,
     save: Vec<(Owner, Hook<Saved>)>,
     interrupt: Vec<(Owner, Hook<()>)>,
-    limits: Limits,
-) {
+    log: &Log,
+) -> Result<(), SaveError> {
     let mut windows = BTreeMap::new();
     let mut rust = BTreeMap::new();
-    for (owner, saved) in run("save", save, limits.save).await {
+    for (owner, saved) in run("save", save, SAVE_TIMEOUT, log).await {
         match owner {
             Owner::Window(label) => windows.insert(label, saved),
             Owner::Rust(name) => rust.insert(name, saved),
         };
     }
+    let must_write = windows
+        .values()
+        .chain(rust.values())
+        .any(|s| s.keep.is_some());
     if let Err(e) = store.write(now_ms, geometry, windows, rust) {
-        eprintln!("update restart: cannot save the state to restore: {e}");
+        if must_write {
+            return Err(SaveError(e));
+        }
+        log.warn(&format!("cannot save the state to restore: {e}"));
     }
-    run("interrupt", interrupt, limits.interrupt).await;
+    run("interrupt", interrupt, INTERRUPT_TIMEOUT, log).await;
+    Ok(())
 }
 
 /// Runs the hooks at the same time and returns what those that succeeded within `limit` returned.
@@ -211,6 +225,7 @@ async fn run<T: Send + 'static>(
     phase: &'static str,
     hooks: Vec<(Owner, Hook<T>)>,
     limit: Duration,
+    log: &Log,
 ) -> Vec<(Owner, T)> {
     let mut running = JoinSet::new();
     for (owner, hook) in hooks {
@@ -220,13 +235,13 @@ async fn run<T: Send + 'static>(
     while let Some(joined) = running.join_next().await {
         match joined {
             Ok((owner, Ok(Ok(value)))) => done.push((owner, value)),
-            Ok((owner, Ok(Err(e)))) => {
-                eprintln!("update restart: the {phase} hook {owner} failed: {e}");
-            }
+            Ok((owner, Ok(Err(e)))) => log.warn(&format!("the {phase} hook {owner} failed: {e}")),
             Ok((owner, Err(_))) => {
-                eprintln!("update restart: the {phase} hook {owner} did not finish in {limit:?}");
+                log.warn(&format!(
+                    "the {phase} hook {owner} did not finish in {limit:?}"
+                ));
             }
-            Err(e) => eprintln!("update restart: a {phase} hook failed: {e}"),
+            Err(e) => log.warn(&format!("a {phase} hook failed: {e}")),
         }
     }
     done
@@ -248,6 +263,13 @@ mod tests {
         Saved {
             state: Some(json!(value)),
             keep: None,
+        }
+    }
+
+    fn keep(value: &str) -> Saved {
+        Saved {
+            state: None,
+            keep: Some(json!(value)),
         }
     }
 
@@ -284,9 +306,10 @@ mod tests {
                     Ok(())
                 }),
             ],
-            Limits::default(),
+            &Log::default(),
         )
-        .await;
+        .await
+        .unwrap();
 
         let elapsed = started.elapsed();
         let limit = SAVE_TIMEOUT + INTERRUPT_TIMEOUT;
@@ -295,6 +318,40 @@ mod tests {
         let restored = Store::load(Some(path), 0);
         assert_eq!(restored.take_rust("works"), state("kept"));
         assert_eq!(restored.take_rust("fails"), Saved::default());
+    }
+
+    #[tokio::test]
+    async fn what_must_not_be_lost_and_cannot_be_written_stops_closing() {
+        // A file where the folder goes: nothing can be written there
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let store = Store::load(Some(file.join("update-restart.json")), 0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let close = |saved: Saved| {
+            let flag = interrupted.clone();
+            let store = &store;
+            async move {
+                save_and_interrupt(
+                    store,
+                    0,
+                    None,
+                    vec![hook("page", async move { Ok(saved) })],
+                    vec![hook("call", async move {
+                        flag.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })],
+                    &Log::default(),
+                )
+                .await
+            }
+        };
+
+        assert!(close(keep("draft")).await.is_err());
+        assert!(!interrupted.load(Ordering::SeqCst), "nothing is done");
+        // Losing only what is on screen does not keep the app from closing
+        assert!(close(state("tabs")).await.is_ok());
+        assert!(interrupted.load(Ordering::SeqCst));
     }
 
     /// A window that answers every request with `answer`, from its own task.
@@ -326,6 +383,7 @@ mod tests {
             "save",
             hooks.hooks(HookPhase::Save),
             Duration::from_secs(60),
+            &Log::default(),
         )
         .await;
         assert_eq!(done, [(Owner::Window("main".into()), state("tabs"))]);
@@ -353,6 +411,7 @@ mod tests {
             "save",
             hooks.hooks(HookPhase::Save),
             Duration::from_secs(60),
+            &Log::default(),
         )
         .await;
         assert!(done.is_empty());

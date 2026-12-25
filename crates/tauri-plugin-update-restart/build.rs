@@ -2,7 +2,6 @@ const COMMANDS: &[&str] = &[
     "set_work",
     "set_hooks",
     "finish_hook",
-    "take_restore",
     "status",
     "prepare",
     "abort",
