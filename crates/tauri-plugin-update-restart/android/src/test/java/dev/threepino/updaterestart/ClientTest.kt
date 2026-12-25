@@ -56,6 +56,14 @@ class ClientTest {
     }
 
     @Test
+    fun anAppWhoseProviderCannotBeReachedIsNotAnOldOne() {
+        val answer = UpdateRestartClient.exchange(10_000) {
+            UpdateRestartClient.callProvider(null, Contract.PREPARE, null)
+        }
+        assertEquals(Answer.Failed("cannot reach the provider"), answer)
+    }
+
+    @Test
     fun anAppWithoutTheMethodIsAnOldOne() {
         assertEquals(Answer.Unsupported, UpdateRestartClient.exchange(10_000) { null })
     }

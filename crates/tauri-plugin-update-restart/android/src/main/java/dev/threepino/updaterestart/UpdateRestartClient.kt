@@ -1,6 +1,6 @@
 package dev.threepino.updaterestart
 
-import android.content.ContentResolver
+import android.content.ContentProviderClient
 import android.content.Context
 import org.json.JSONException
 import org.json.JSONObject
@@ -48,8 +48,8 @@ object UpdateRestartClient {
         object NoReply : Answer()
 
         /**
-         * The app answered with an error, or ended while it was asked. To `status`: treated like [Unsupported]. To
-         * `prepare`: it did not save, so the update is not installed.
+         * The app answered with an error, ended while it was asked, or could not be reached. To `status`: treated like
+         * [Unsupported]. To `prepare`: it did not save, so the update is not installed.
          */
         data class Failed(val message: String) : Answer()
     }
@@ -84,7 +84,11 @@ object UpdateRestartClient {
     ): Answer {
         val authority = Contract.authority(pkg)
         val owner = context.packageManager.resolveContentProvider(authority, 0)?.packageName
-        return ask(pkg, owner, running, timeoutMs) { callProvider(context.contentResolver, authority, method, arg) }
+        return ask(pkg, owner, running, timeoutMs) {
+            // Unstable: with the stable reference of `ContentResolver.call`, Android ends the caller too when the app's
+            // process ends before it has answered
+            callProvider(context.contentResolver.acquireUnstableContentProviderClient(authority), method, arg)
+        }
     }
 
     /** [owner] is the package that has the app's authority, or null; [call] asks its provider for the `reply`. */
@@ -102,11 +106,11 @@ object UpdateRestartClient {
     }
 
     /**
-     * Through an unstable reference to the provider: with the stable one of `ContentResolver.call`, Android ends the
-     * caller too when the app's process ends before it has answered.
+     * The `reply` of the provider behind [client]. Throws when it cannot be reached: it is there, so the app is not one
+     * without it.
      */
-    private fun callProvider(resolver: ContentResolver, authority: String, method: String, arg: String?): String? {
-        val client = resolver.acquireUnstableContentProviderClient(authority) ?: return null
+    internal fun callProvider(client: ContentProviderClient?, method: String, arg: String?): String? {
+        checkNotNull(client) { "cannot reach the provider" }
         try {
             return client.call(method, arg, null)?.getString("reply")
         } finally {
