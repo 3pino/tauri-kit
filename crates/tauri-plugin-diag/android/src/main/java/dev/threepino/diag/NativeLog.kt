@@ -114,7 +114,7 @@ object NativeLog {
                 stackTrace.trimEnd('\r', '\n')
             }
             for (line in capped.lineSequence()) {
-                sb.append("  ").append(line).append('\n')
+                sb.append("  ").append(line.trimStart('\t')).append('\n')
             }
         }
         return sb.toString()
