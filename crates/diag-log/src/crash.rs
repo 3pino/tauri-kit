@@ -8,7 +8,7 @@
 use crate::redact;
 use crate::store::{
     acquire_lock_with_timeout, reject_secrets_path, reject_symlink, truncate_utf8_prefix,
-    CRASH_LOG_FILE, DEFAULT_LOCK_TIMEOUT,
+    CRASH_LOG_FILE, DEFAULT_LOCK_TIMEOUT, MAX_REDACT_INPUT_BYTES,
 };
 use crate::time;
 use crate::DiagError;
@@ -41,7 +41,8 @@ pub struct PanicHookOptions {
     /// App version string (e.g. `"0.3.16-beta.5"`).
     pub version: String,
     /// Whether to attach a forced backtrace (even in release builds without `RUST_BACKTRACE`).
-    /// Symbolication runs with a short timeout so the panic handler cannot stall indefinitely.
+    /// Symbolication runs on a helper thread with a 500 ms wait limit; if it times out, `diag-log`
+    /// stops waiting, though Rust's standard panic handler may still wait on its internal lock.
     pub capture_backtrace: bool,
 }
 
@@ -105,21 +106,22 @@ fn record_panic_safely(options: &PanicHookOptions, info: &PanicHookInfo<'_>) {
 ///
 /// When `capture_backtrace` is true, [`Backtrace::force_capture`] is used so stack traces are
 /// preserved in release builds without `RUST_BACKTRACE`. Symbol formatting runs on a helper
-/// thread with a short timeout ([`BACKTRACE_FORMAT_TIMEOUT`]) so slow debuginfo resolution
-/// cannot stall the panic handler.
+/// thread with a wait limit ([`BACKTRACE_FORMAT_TIMEOUT`]); if it times out, this function stops
+/// waiting, though the standard panic handler may still wait on std's internal backtrace lock.
 pub fn format_panic_info(
     info: &PanicHookInfo<'_>,
     app: &str,
     version: &str,
     capture_backtrace: bool,
 ) -> String {
-    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+    let payload_raw = if let Some(s) = info.payload().downcast_ref::<&str>() {
         (*s).to_owned()
     } else if let Some(s) = info.payload().downcast_ref::<String>() {
         s.clone()
     } else {
         "<non-string panic payload>".to_owned()
     };
+    let payload = truncate_utf8_prefix(&payload_raw, MAX_REDACT_INPUT_BYTES);
 
     let location = info
         .location()
@@ -218,7 +220,8 @@ pub fn record_crash_with_limits(
         "{ENTRY_HEADER_PREFIX}{}{ENTRY_HEADER_SUFFIX}",
         time::log_timestamp()
     );
-    let redacted = redact::redact(entry.trim_end());
+    let bounded_entry = truncate_utf8_prefix(entry.trim_end(), max_bytes);
+    let redacted = redact::redact(bounded_entry);
     let mut formatted = format!("{header}{redacted}\n");
     if formatted.len() > max_bytes {
         formatted = truncate_utf8_prefix(&formatted, max_bytes).to_owned();

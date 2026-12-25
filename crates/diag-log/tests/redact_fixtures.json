@@ -45,10 +45,22 @@
       "expected": "{\"token\":\"[REDACTED]\nnext line"
     },
     {
+      "name": "unclosed_bracket_and_contraction_do_not_swallow_next_lines",
+      "home": null,
+      "input": "password=[REDA\n2026-12-25T09:00:00.000+09:00 I [app] line2\ntoken: {err: can't open}\n2026-12-25T09:00:01.000+09:00 I [app] line3",
+      "expected": "password=[REDACTED]\n2026-12-25T09:00:00.000+09:00 I [app] line2\ntoken: [REDACTED]\n2026-12-25T09:00:01.000+09:00 I [app] line3"
+    },
+    {
       "name": "camel_case_and_tailscale_secret_keys",
       "home": null,
       "input": "{\"exitPassword\":\"ep1\",\"exitUser\":\"eu1\",\"deviceToken\":\"dt1\",\"clientSecret\":\"cs1\",\"sessionToken\":\"st1\",\"idToken\":\"it1\",\"passphrase\":\"pp1\",\"secret_key\":\"sk1\",\"secret_access_key\":\"sak1\",\"private_machine_key\":\"pmk1\",\"credential\":\"cr1\",\"PrivateNodeKey\":\"privkey:0123456789abcdef\"}",
       "expected": "{\"exitPassword\":\"[REDACTED]\",\"exitUser\":\"[REDACTED]\",\"deviceToken\":\"[REDACTED]\",\"clientSecret\":\"[REDACTED]\",\"sessionToken\":\"[REDACTED]\",\"idToken\":\"[REDACTED]\",\"passphrase\":\"[REDACTED]\",\"secret_key\":\"[REDACTED]\",\"secret_access_key\":\"[REDACTED]\",\"private_machine_key\":\"[REDACTED]\",\"credential\":\"[REDACTED]\",\"PrivateNodeKey\":\"[REDACTED]\"}"
+    },
+    {
+      "name": "env_plurals_and_rust_wrappers",
+      "home": null,
+      "input": "TS_AUTHKEY=myauthkey PGPASSWORD=mypgpass accessKey=myaccess tokens=[\"a1\",\"b2\"] ApiKeys=[\"k1\"] password: Ok(\"s3cr3t\") token: String(\"tok1\")",
+      "expected": "TS_AUTHKEY=[REDACTED] PGPASSWORD=[REDACTED] accessKey=[REDACTED] tokens=[REDACTED] ApiKeys=[REDACTED] password: Ok(\"[REDACTED]\") token: String(\"[REDACTED]\")"
     },
     {
       "name": "escaped_json_secret_key",
@@ -93,10 +105,10 @@
       "expected": "before\n[REDACTED]\nafter"
     },
     {
-      "name": "pem_private_key_truncated",
+      "name": "pem_private_key_truncated_and_inline_keep_next_lines",
       "home": null,
-      "input": "before\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
-      "expected": "before\n[REDACTED]"
+      "input": "pem parse: expected -----BEGIN PRIVATE KEY----- header\n2026-12-25T09:00:00.000+09:00 I [app] next1\n-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n2026-12-25T09:00:01.000+09:00 I [app] next2",
+      "expected": "pem parse: expected [REDACTED]\n2026-12-25T09:00:00.000+09:00 I [app] next1\n[REDACTED]\n2026-12-25T09:00:01.000+09:00 I [app] next2"
     },
     {
       "name": "header_style_authorization_and_cookie",
@@ -145,6 +157,18 @@
       "home": null,
       "input": "The password must contain at least 8 characters and a token expires soon. Contact alice@example.com about username policy and basic configuration or Basic Information.",
       "expected": "The password must contain at least 8 characters and a token expires soon. Contact alice@example.com about username policy and basic configuration or Basic Information."
+    },
+    {
+      "name": "no_over_redaction_schemeless_labels_versions_hosts_and_basic_prose",
+      "home": null,
+      "input": "from:alice@example.com pkg:npm@1.2.3 device:pixel@tailnet.ts.net git:main@origin.example url=http://h:1,mail=a@b.co basic GStreamer pipeline basic PipeWire node",
+      "expected": "from:alice@example.com pkg:npm@1.2.3 device:pixel@tailnet.ts.net git:main@origin.example url=http://h:1,mail=a@b.co basic GStreamer pipeline basic PipeWire node"
+    },
+    {
+      "name": "no_over_redaction_single_word_non_password_values",
+      "home": null,
+      "input": "failed to read token: No such file or directory (os error 2)\ninvalid token: expected 3 parts but got 2\nsecret: not found\ncredentials: loaded from keyring in 12ms",
+      "expected": "failed to read token: [REDACTED] such file or directory (os error 2)\ninvalid token: [REDACTED] 3 parts but got 2\nsecret: [REDACTED] found\ncredentials: [REDACTED] from keyring in 12ms"
     },
     {
       "name": "no_over_redaction_log_metadata_and_keys",

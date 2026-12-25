@@ -278,7 +278,7 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 - 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
 - `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
-- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、記号化には短い上限時間を設けます。
+- Rust の panic は `install_panic_hook` で `logs/crash.log`（最大 64 KiB・最新 5 件）に秘密を除去して記録し、元の panic 処理も呼びます。Backtrace は `Backtrace::force_capture()` を使い、別スレッドでの記号化待ちは 500 ms で打ち切ります（ただし元の標準 panic 処理が同じ内部ロックを待つ場合があります）。
 - 秘密の除去の共通フィクスチャは `crates/diag-log/tests/redact_fixtures.json` にあります。
 
 ## 開発

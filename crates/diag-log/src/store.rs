@@ -27,6 +27,8 @@ pub const CLEARED_MARKER_FILE: &str = ".cleared";
 pub const DEFAULT_APP_LOG_MAX_BYTES: u64 = 512 * 1024;
 /// Default maximum character length of a single log line (excluding `\n`).
 pub const DEFAULT_MAX_LINE_CHARS: usize = 2000;
+/// Maximum bytes passed into secret redaction per log line before truncating.
+pub const MAX_REDACT_INPUT_BYTES: usize = 16 * 1024;
 /// Default per-file limit for multi-process logs (256 KiB).
 pub const DEFAULT_MULTI_FILE_MAX_BYTES: u64 = 256 * 1024;
 /// Default total directory limit for multi-process logs (2 MiB).
@@ -204,9 +206,10 @@ fn format_multi_log_line(
 }
 
 fn format_prefixed_line(prefix: &str, message: &str) -> String {
-    // Redact before sanitizing newlines and truncating so multi-line secrets and long JSON
-    // lines are scrubbed completely before being cut to `DEFAULT_MAX_LINE_CHARS`.
-    let redacted = redact::redact(message);
+    // Cap raw input at 16 KiB before redacting so adversarial single lines stay fast,
+    // while still redacting before collapsing newlines and truncating to `DEFAULT_MAX_LINE_CHARS`.
+    let bounded = truncate_utf8_prefix(message, MAX_REDACT_INPUT_BYTES);
+    let redacted = redact::redact(bounded);
     let prefix_chars = prefix.chars().count();
     let msg_budget = DEFAULT_MAX_LINE_CHARS.saturating_sub(prefix_chars);
     let clean_msg = sanitize_text(&redacted, msg_budget);

@@ -359,6 +359,10 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
     assert!(crash.contains("app: pinohub 0.1.0"));
     assert!(crash.contains("boom password=[REDACTED]"));
     assert!(crash.contains("backtrace:"));
+    assert!(
+        !crash.contains("(unavailable"),
+        "expected captured backtrace, got:\n{crash}"
+    );
     assert!(!crash.contains("hunter2"));
 
     // Now point logs_dir at a regular file so recording fails; must not nest panics.
@@ -601,4 +605,48 @@ fn symlink_in_logs_is_rejected() {
         read_file_tail(&link, 1024),
         Err(DiagError::SecretsPathForbidden(_) | DiagError::SymlinkForbidden(_))
     ));
+}
+
+#[test]
+fn redaction_does_not_bleed_into_next_log_line() {
+    let cases = [
+        "password=[REDA",
+        "token={unclosed",
+        "password=\"unclosed",
+        "token: {err: can't open}",
+        "pem parse: expected -----BEGIN PRIVATE KEY----- header",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
+        "password: Ok(\"unclosed",
+        "token: String(\"unclosed",
+    ];
+    let sentinel = "2026-12-25T09:10:00.000+09:00 I [app] unrelated-next-line";
+    for prefix in cases {
+        let input = format!("{prefix}\n{sentinel}");
+        let out = redact_with_home(&input, None);
+        assert!(
+            out.contains(sentinel),
+            "next line was swallowed for input {prefix:?}:\n{out}"
+        );
+    }
+}
+
+#[test]
+fn adversarial_large_single_line_finishes_quickly() {
+    let inputs = [
+        "k:v,".repeat(80_000),                     // ~320 KB
+        "password=x ".repeat(30_000),             // ~330 KB
+        format!("password={}{}", " ".repeat(300_000), "secret"),
+        format!("token={}", "\\".repeat(300_000)),
+    ];
+    let start = std::time::Instant::now();
+    for msg in &inputs {
+        let line = diag_log::format_log_line(Level::Info, "perf", msg);
+        assert!(line.chars().count() <= diag_log::DEFAULT_MAX_LINE_CHARS + 1);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "adversarial large lines took too long: {:?}",
+        start.elapsed()
+    );
 }

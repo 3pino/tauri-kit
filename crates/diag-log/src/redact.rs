@@ -13,16 +13,23 @@ pub const REDACTED: &str = "[REDACTED]";
 const EXACT_SECRET_KEYS: &[&str] = &[
     "auth_key",
     "authkey",
+    "auth_keys",
     "password",
+    "passwords",
+    "pgpassword",
     "passwd",
     "pwd",
     "passphrase",
     "secret",
+    "secrets",
     "api_secret",
     "apisecret",
     "secret_key",
     "secret_access_key",
+    "access_key",
+    "access_keys",
     "token",
+    "tokens",
     "access_token",
     "accesstoken",
     "refresh_token",
@@ -31,7 +38,9 @@ const EXACT_SECRET_KEYS: &[&str] = &[
     "session_token",
     "device_token",
     "api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "cookie",
     "authorization",
     "private_key",
@@ -49,17 +58,24 @@ const EXACT_SECRET_KEYS: &[&str] = &[
 ];
 
 /// Suffixes matched on compound keys delimited by `_`
-/// (e.g., `x-api-key`, `set-cookie`, `db_password`, `exitPassword`, `clientSecret`).
+/// (e.g., `x-api-key`, `set-cookie`, `db_password`, `exitPassword`, `TS_AUTHKEY`).
 const SUFFIX_SECRET_KEYS: &[&str] = &[
     "auth_key",
+    "authkey",
+    "auth_keys",
     "password",
+    "passwords",
+    "pgpassword",
     "passwd",
     "pwd",
     "passphrase",
     "secret",
+    "secrets",
     "api_secret",
     "secret_key",
     "secret_access_key",
+    "access_key",
+    "access_keys",
     "token",
     "access_token",
     "refresh_token",
@@ -67,7 +83,9 @@ const SUFFIX_SECRET_KEYS: &[&str] = &[
     "session_token",
     "device_token",
     "api_key",
+    "api_keys",
     "apikey",
+    "apikeys",
     "cookie",
     "authorization",
     "private_key",
@@ -90,12 +108,15 @@ const SENSITIVE_URL_PARAMS: &[&str] = &[
     "device_token",
     "auth",
     "auth_key",
+    "authkey",
     "secret",
     "api_secret",
     "key",
     "apikey",
     "api_key",
+    "access_key",
     "password",
+    "pgpassword",
     "passwd",
     "pwd",
     "passphrase",
@@ -111,6 +132,14 @@ const SENSITIVE_URL_PARAMS: &[&str] = &[
     "private_key",
     "signing_key",
     "credential",
+];
+
+/// Non-credential field prefixes before `:` that commonly precede `@` in logs
+/// (e.g., `from:alice@example.com`, `pkg:npm@1.2.3`, `device:pixel@tailnet.ts.net`).
+const SCHEMELESS_SKIP_PREFIXES: &[&str] = &[
+    "mailto", "http", "https", "from", "to", "cc", "bcc", "sender", "contact", "mail", "email",
+    "author", "owner", "pkg", "package", "device", "node", "peer", "host", "git", "branch", "ref",
+    "tag",
 ];
 
 /// Redacts PEM private keys, home paths (from `HOME` / `USERPROFILE`), URL credentials/query
@@ -160,10 +189,7 @@ fn redact_pem_blocks(text: &str) -> String {
         let after_begin = &rest[pos + BEGIN_MARKER.len()..];
         let header_end_rel = after_begin.find('\n').unwrap_or(after_begin.len());
         let header_line = &after_begin[..header_end_rel];
-        let label_part = header_line
-            .split("-----")
-            .next()
-            .unwrap_or(header_line);
+        let label_part = header_line.split("-----").next().unwrap_or(header_line);
 
         if !label_part.to_ascii_uppercase().contains("PRIVATE KEY") {
             let advance = pos + BEGIN_MARKER.len();
@@ -175,41 +201,118 @@ fn redact_pem_blocks(text: &str) -> String {
         out.push_str(&rest[..pos]);
         out.push_str(REDACTED);
 
-        // Locate matching `-----END ...-----` line; if missing (truncated), redact to EOF.
-        let search_from = if let Some(close) = header_line.find("-----") {
-            pos + BEGIN_MARKER.len() + close + 5
-        } else {
-            // Header itself was truncated before closing `-----`.
-            return out;
+        // Header truncated before closing `-----`: redact only to the end of this line.
+        let Some(close) = header_line.find("-----") else {
+            let line_end = pos + BEGIN_MARKER.len() + header_end_rel;
+            let trimmed_end = line_end_without_cr(rest, line_end);
+            rest = &rest[trimmed_end..];
+            continue;
         };
-        let tail = &rest[search_from..];
-        let mut scan = 0usize;
-        let mut block_end = None;
-        while let Some(end_rel) = tail[scan..].find(END_MARKER) {
-            let abs = scan + end_rel;
-            let end_after = &tail[abs + END_MARKER.len()..];
-            let end_line_len = end_after.find('\n').unwrap_or(end_after.len());
-            let end_line = &end_after[..end_line_len];
-            let end_label = end_line.split("-----").next().unwrap_or(end_line);
-            if end_label.to_ascii_uppercase().contains("PRIVATE KEY") {
-                if let Some(close) = end_line.find("-----") {
-                    block_end = Some(abs + END_MARKER.len() + close + 5);
-                } else {
-                    block_end = Some(abs + END_MARKER.len() + end_line_len);
-                }
-                break;
+
+        let after_header_marker = pos + BEGIN_MARKER.len() + close + 5;
+        let same_line_tail = &rest[after_header_marker..pos + BEGIN_MARKER.len() + header_end_rel];
+
+        // If non-whitespace text follows on the same line (e.g. prose like
+        // `pem parse: expected -----BEGIN PRIVATE KEY----- header`, or a single-line PEM),
+        // stay on this line so subsequent unrelated log lines are never swallowed.
+        if !same_line_tail.trim_end_matches('\r').trim().is_empty() {
+            if let Some(end_offset) = find_end_marker_in_line(same_line_tail, END_MARKER) {
+                rest = &rest[after_header_marker + end_offset..];
+            } else {
+                let line_end = pos + BEGIN_MARKER.len() + header_end_rel;
+                let trimmed_end = line_end_without_cr(rest, line_end);
+                rest = &rest[trimmed_end..];
             }
-            scan = abs + END_MARKER.len();
+            continue;
         }
 
-        match block_end {
-            Some(end_offset) => rest = &tail[end_offset..],
-            None => return out,
+        // Standard multi-line PEM block: consume base64/header lines until matching END marker,
+        // stopping before any non-PEM line so an orphan BEGIN never wipes later logs.
+        let body_start = pos + BEGIN_MARKER.len() + header_end_rel;
+        let bytes = rest.as_bytes();
+        let mut cursor = body_start;
+        let mut end_pos = body_start;
+
+        while cursor < bytes.len() {
+            let nl_start = cursor;
+            while cursor < bytes.len() && matches!(bytes[cursor], b'\n' | b'\r') {
+                cursor += 1;
+            }
+            if cursor >= bytes.len() {
+                break;
+            }
+            let line_start = cursor;
+            let line_end = find_line_end(bytes, line_start);
+            let line = &rest[line_start..line_end];
+
+            if let Some(end_marker_rel) = find_end_marker_in_line(line, END_MARKER) {
+                end_pos = line_start + end_marker_rel;
+                break;
+            }
+            if line.trim().is_empty() {
+                // Only keep blank lines if a PEM body/END line follows.
+                let _ = nl_start;
+                cursor = line_end;
+                continue;
+            }
+            if is_pem_body_line(line) {
+                end_pos = line_end;
+                cursor = line_end;
+                continue;
+            }
+            // Unrelated line reached without seeing END: stop before it.
+            break;
         }
+
+        rest = &rest[end_pos..];
     }
 
     out.push_str(rest);
     out
+}
+
+fn line_end_without_cr(s: &str, end: usize) -> usize {
+    if end > 0 && s.as_bytes().get(end - 1) == Some(&b'\r') {
+        end - 1
+    } else {
+        end
+    }
+}
+
+fn find_end_marker_in_line(line: &str, end_marker: &str) -> Option<usize> {
+    let pos = line.find(end_marker)?;
+    let after = &line[pos + end_marker.len()..];
+    let label = after.split("-----").next().unwrap_or(after);
+    if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+        return None;
+    }
+    if let Some(close) = after.find("-----") {
+        Some(pos + end_marker.len() + close + 5)
+    } else {
+        Some(line.trim_end_matches('\r').len())
+    }
+}
+
+fn is_pem_body_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // PEM header fields (RFC 1421 / OpenSSH / PGP armor).
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("PROC-TYPE:")
+        || upper.starts_with("DEK-INFO:")
+        || upper.starts_with("VERSION:")
+        || upper.starts_with("COMMENT:")
+        || upper.starts_with("HASH:")
+        || upper.starts_with("CIPHER:")
+    {
+        return true;
+    }
+    // Contiguous base64/base64url body line with no internal whitespace.
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +355,6 @@ pub fn redact_home(text: &str, home: &str) -> String {
         push_unique(&mut variants, trimmed.to_owned(), false);
         let pct = percent_encode_path(trimmed);
         if pct != trimmed {
-            // Percent-encoded hex digits may appear in either upper or lower case.
             push_unique(&mut variants, pct, true);
         }
     }
@@ -438,14 +540,15 @@ fn is_under_works_root_secrets(path: &Path, works_root: &Path) -> bool {
             return false;
         }
     }
-    // Expect `<app>/secrets` immediately under `works_root`.
     let Some(_app) = p_it.next() else {
         return false;
     };
     let Some(leaf) = p_it.next() else {
         return false;
     };
-    leaf.as_os_str().to_string_lossy().eq_ignore_ascii_case("secrets")
+    leaf.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case("secrets")
 }
 
 fn has_works_secrets_segment(path: &Path) -> bool {
@@ -494,14 +597,17 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 fn redact_urls(text: &str) -> String {
     let bytes = text.as_bytes();
+    let last_at = bytes.iter().rposition(|&c| c == b'@');
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
 
     while i < bytes.len() {
+        let has_at_ahead = last_at.is_some_and(|pos| pos >= i);
+
         // Check for `<scheme>://`
         if let Some(scheme_len) = match_url_scheme_at(bytes, i) {
             let prefix_end = i + scheme_len + 3; // includes "://"
-            let url_end = find_scheme_url_end(bytes, prefix_end);
+            let url_end = find_scheme_url_end(bytes, prefix_end, has_at_ahead);
             out.push_str(&text[i..prefix_end]);
             out.push_str(&sanitize_url_body(&text[prefix_end..url_end]));
             i = url_end;
@@ -511,7 +617,7 @@ fn redact_urls(text: &str) -> String {
         // Check for protocol-relative `//user:pass@host` (avoid matching `// comment`).
         if bytes.get(i..i + 2) == Some(b"//") && is_proto_relative_start(bytes, i) {
             let body_start = i + 2;
-            let url_end = find_scheme_url_end(bytes, body_start);
+            let url_end = find_scheme_url_end(bytes, body_start, has_at_ahead);
             let body = &text[body_start..url_end];
             if has_userinfo(body) || body.contains(['?', '#']) {
                 out.push_str("//");
@@ -521,12 +627,14 @@ fn redact_urls(text: &str) -> String {
             }
         }
 
-        // Check for schemeless `user:pw@host` credentials.
-        if let Some((cred_end, total_end)) = match_schemeless_userinfo(text, i) {
-            out.push_str(REDACTED);
-            out.push_str(&text[cred_end..total_end]);
-            i = total_end;
-            continue;
+        // Check for schemeless `user:pw@host` credentials (only when an `@` exists ahead).
+        if has_at_ahead {
+            if let Some((cred_end, total_end)) = match_schemeless_userinfo(text, i) {
+                out.push_str(REDACTED);
+                out.push_str(&text[cred_end..total_end]);
+                i = total_end;
+                continue;
+            }
         }
 
         // Check for standalone relative/schemeless query strings (e.g. `/ws?session=abc&page=1`).
@@ -583,15 +691,12 @@ fn is_proto_relative_start(bytes: &[u8], i: usize) -> bool {
 
 /// Finds the end of a `<scheme>://...` URL, extending through unencoded `/`, `#`, `?`, `'`,
 /// or spaces when they belong to a `user:password@host` userinfo segment on the same line.
-fn find_scheme_url_end(bytes: &[u8], start: usize) -> usize {
+fn find_scheme_url_end(bytes: &[u8], start: usize, has_at_ahead: bool) -> usize {
     let basic_end = find_url_end(bytes, start);
-    if has_userinfo_bytes(&bytes[start..basic_end]) {
-        // Still look for another `@host` inside the same non-space URL? No, `basic_end` already
-        // covers up to whitespace/delimiter; `rfind('@')` in `sanitize_url_body` handles `p@ss`.
+    if !has_at_ahead || has_userinfo_bytes(&bytes[start..basic_end]) {
         return basic_end;
     }
 
-    // Look ahead to the end of the line (stopping before `"` so JSON string boundaries hold).
     let mut line_end = start;
     while let Some(&c) = bytes.get(line_end) {
         if matches!(c, b'\n' | b'\r' | b'"' | b'>' | b'`') {
@@ -603,7 +708,6 @@ fn find_scheme_url_end(bytes: &[u8], start: usize) -> usize {
         return basic_end;
     }
 
-    // Candidate must begin with `<user>:` before any `/`, `?`, `#`, or whitespace.
     let seg = &bytes[start..line_end];
     let Some(colon_pos) = seg.iter().position(|&c| c == b':') else {
         return basic_end;
@@ -616,8 +720,7 @@ fn find_scheme_url_end(bytes: &[u8], start: usize) -> usize {
         return basic_end;
     }
 
-    // Pick the `@<host>` terminating userinfo without swallowing a following token on the same line
-    // (e.g. `smb://alice:p/w@nas.local/share user:pw@host.local`).
+    // Pick the `@<host>` terminating userinfo without swallowing a following token on the same line.
     let mut candidate_at = None;
     let mut idx = colon_pos + 1;
     while idx < seg.len() {
@@ -644,17 +747,17 @@ fn find_scheme_url_end(bytes: &[u8], start: usize) -> usize {
         return basic_end;
     };
 
-    // Guard against matching `https://example.com:8443/path contact alice@example.com`.
+    // Guard against matching `https://example.com:8443/path contact alice@example.com`
+    // or `url=http://h:1,mail=a@b.co`.
     let between_colon_and_at = &seg[colon_pos + 1..at_pos];
-    if looks_like_port_then_prose(between_colon_and_at) {
+    if looks_like_port_then_separator(between_colon_and_at) {
         return basic_end;
     }
 
-    // End the URL at the standard URL delimiter after `@host`.
     find_url_end(bytes, start + at_pos + 1)
 }
 
-fn looks_like_port_then_prose(slice: &[u8]) -> bool {
+fn looks_like_port_then_separator(slice: &[u8]) -> bool {
     let digits_end = slice
         .iter()
         .position(|c| !c.is_ascii_digit())
@@ -663,8 +766,11 @@ fn looks_like_port_then_prose(slice: &[u8]) -> bool {
         return false;
     }
     let rest = &slice[digits_end..];
-    matches!(rest.first(), Some(b'/' | b'?' | b'#' | b' ' | b'\t'))
-        && rest.iter().any(u8::is_ascii_whitespace)
+    match rest.first() {
+        Some(b',' | b';') => true,
+        Some(b'/' | b'?' | b'#' | b' ' | b'\t') => rest.iter().any(u8::is_ascii_whitespace),
+        _ => false,
+    }
 }
 
 fn is_host_start(bytes: &[u8]) -> bool {
@@ -680,6 +786,9 @@ fn find_url_end(bytes: &[u8], start: usize) -> usize {
         if c == b'[' && bytes[j..].starts_with(REDACTED.as_bytes()) {
             j += REDACTED.len();
             continue;
+        }
+        if c == b',' && starts_kv_pair_after(bytes, j + 1) {
+            break;
         }
         if c.is_ascii_whitespace()
             || matches!(c, b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b'\\' | b'`')
@@ -730,7 +839,6 @@ fn match_schemeless_userinfo(text: &str, start: usize) -> Option<(usize, usize)>
     {
         return None;
     }
-    // Skip already-redacted markers.
     if text[start..].starts_with(REDACTED) {
         return None;
     }
@@ -749,26 +857,25 @@ fn match_schemeless_userinfo(text: &str, start: usize) -> Option<(usize, usize)>
         return None;
     }
     let user = &text[start..i];
-    if user.eq_ignore_ascii_case("mailto")
-        || user.eq_ignore_ascii_case("http")
-        || user.eq_ignore_ascii_case("https")
-    {
+    let lower_user = user.to_ascii_lowercase();
+    if SCHEMELESS_SKIP_PREFIXES.contains(&lower_user.as_str()) {
         return None;
     }
-    // Require non-empty password immediately after `:` (avoids `Contact: alice@example.com`).
     let pw_start = i + 1;
     let first_pw = *bytes.get(pw_start)?;
-    if first_pw.is_ascii_whitespace() || matches!(first_pw, b'/' | b':' | b'@' | b'"' | b'\'') {
+    if first_pw.is_ascii_whitespace() || matches!(first_pw, b'/' | b':' | b'@' | b'"' | b'\'' | b',')
+    {
         return None;
     }
 
     let token_end = find_url_end(bytes, pw_start);
     let seg = &bytes[pw_start..token_end];
+    // Avoid quadratic scans on comma-separated `k:v,k:v,...` lists with no `@` inside the token.
     let at_rel = seg.iter().rposition(|&c| c == b'@')?;
     let host_start = pw_start + at_rel + 1;
     let host_and_rest = &text[host_start..token_end];
     let host_end_rel = host_and_rest
-        .find(['/', '?', '#'])
+        .find(['/', '?', '#', ','])
         .unwrap_or(host_and_rest.len());
     let host = &host_and_rest[..host_end_rel];
     if !looks_like_host(host) {
@@ -787,17 +894,32 @@ fn looks_like_host(host: &str) -> bool {
     if host.eq_ignore_ascii_case("localhost") || host.starts_with("localhost:") {
         return true;
     }
-    if host.contains('.') || host.contains(':') {
-        let first = host.as_bytes()[0];
-        return first.is_ascii_alphanumeric();
+    let host_no_port = match host.rsplit_once(':') {
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => host,
+    };
+    if host_no_port.is_empty() || !host_no_port.as_bytes()[0].is_ascii_alphanumeric() {
+        return false;
     }
-    false
+    // Reject semver/version strings like `1.2.3` or `2.0.0-beta.1` while accepting IPv4 addresses.
+    if host_no_port
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        let octets: Vec<&str> = host_no_port.split('.').collect();
+        return octets.len() == 4 && octets.iter().all(|o| o.parse::<u8>().is_ok());
+    }
+    if let Some((prefix, _)) = host_no_port.split_once('-') {
+        if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return false;
+        }
+    }
+    host_no_port.contains('.') || host.contains(':')
 }
 
 fn sanitize_url_body(body: &str) -> String {
     let mut out = String::with_capacity(body.len());
 
-    // First split off userinfo using the last `@` followed by a plausible host.
     let (authority_and_rest, userinfo_redacted) =
         if let Some(at_pos) = find_userinfo_at(body) {
             (&body[at_pos + 1..], true)
@@ -843,7 +965,6 @@ fn sanitize_url_body(body: &str) -> String {
 
 fn find_userinfo_at(body: &str) -> Option<usize> {
     let bytes = body.as_bytes();
-    // Fast path: `@` inside authority (before first `/`, `?`, `#`).
     let auth_end = bytes
         .iter()
         .position(|&c| matches!(c, b'/' | b'?' | b'#'))
@@ -853,7 +974,6 @@ fn find_userinfo_at(body: &str) -> Option<usize> {
             return Some(at_pos);
         }
     }
-    // Extended path: unencoded `/`, `?`, `#`, `'`, or spaces inside `user:password@host`.
     let colon_pos = bytes[..auth_end].iter().position(|&c| c == b':')?;
     if colon_pos == 0 {
         return None;
@@ -939,16 +1059,17 @@ fn hex_val(c: u8) -> Option<u8> {
 
 // ---------------------------------------------------------------------------
 // Pass 4: JSON (including nested escaped JSON), YAML, `key=value`, `key: value`,
-// and Rust `Some(...)` secret masking
+// and Rust `Some(...)` / `Ok(...)` / `String(...)` secret masking
 // ---------------------------------------------------------------------------
 
 fn redact_key_values(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    let mut current_line_start = 0usize;
 
     while i < bytes.len() {
-        if let Some(m) = try_match_secret_kv(text, i) {
+        if let Some(m) = try_match_secret_kv(text, i, current_line_start) {
             out.push_str(&text[i..m.val_start]);
             let raw_val = &text[m.val_start..m.val_end];
             if should_skip_value(raw_val) {
@@ -957,13 +1078,34 @@ fn redact_key_values(text: &str) -> String {
                 out.push_str(REDACTED);
             }
             out.push_str(&text[m.val_end..m.total_end]);
+            // Keep `current_line_start` accurate across any matched newlines.
+            if let Some(rel_nl) = bytes[i..m.total_end]
+                .iter()
+                .rposition(|&c| c == b'\n' || c == b'\r')
+            {
+                current_line_start = i + rel_nl + 1;
+            }
             i = m.total_end;
             continue;
         }
 
+        // Skip long backslash runs in one step so adversarial inputs stay linear.
+        if bytes[i] == b'\\' {
+            let bs = count_backslashes(bytes, i);
+            if bytes.get(i + bs) != Some(&b'"') {
+                out.push_str(&text[i..i + bs]);
+                i += bs;
+                continue;
+            }
+        }
+
         let ch_len = next_char_len(text, i);
-        out.push_str(&text[i..i + ch_len]);
+        let chunk = &text[i..i + ch_len];
+        out.push_str(chunk);
         i += ch_len;
+        if chunk == "\n" || chunk == "\r" {
+            current_line_start = i;
+        }
     }
 
     out
@@ -975,12 +1117,10 @@ struct KvMatch {
     total_end: usize,
 }
 
-fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
+fn try_match_secret_kv(text: &str, start: usize, current_line_start: usize) -> Option<KvMatch> {
     let bytes = text.as_bytes();
     let mut i = start;
 
-    // Optional opening quote for JSON / nested-escaped JSON / dict keys.
-    // Record the exact number of leading backslashes before `"` so nested JSON matches symmetrically.
     let (quote_char, bs_depth): (Option<u8>, usize) = match bytes.get(i)? {
         b'\\' => {
             let bs = count_backslashes(bytes, i);
@@ -1023,7 +1163,6 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         return None;
     }
 
-    // Matching closing quote for quoted keys (with identical backslash escape depth).
     if let Some(q) = quote_char {
         if q == b'"' && bs_depth > 0 {
             let close_bs = count_backslashes(bytes, i);
@@ -1038,14 +1177,12 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         }
     }
 
-    // Optional horizontal whitespace before `:` or `=`.
     i = skip_hws(bytes, i);
 
     let sep = *bytes.get(i)?;
     if sep != b':' && sep != b'=' {
         return None;
     }
-    // Avoid matching `:=`, `==`, or `::` (Rust path separator).
     if sep == b':' && matches!(bytes.get(i + 1), Some(b':' | b'=')) {
         return None;
     }
@@ -1054,22 +1191,12 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
     }
     i += 1;
 
-    // Skip horizontal whitespace after `:` or `=`.
     i = skip_hws(bytes, i);
 
-    // Handle pretty-printed JSON / YAML where the value starts on the next line.
-    let key_indent = line_indent(bytes, start);
+    let key_indent = skip_hws(bytes, current_line_start) - current_line_start;
     let mut moved_to_next_line = false;
     if matches!(bytes.get(i), Some(b'\n' | b'\r')) {
-        let mut nl = i;
-        while let Some(&c) = bytes.get(nl) {
-            if matches!(c, b'\n' | b'\r') {
-                nl += 1;
-            } else {
-                break;
-            }
-        }
-        let next_line_start = nl;
+        let next_line_start = skip_newlines(bytes, i);
         let next_val = skip_hws(bytes, next_line_start);
         if next_val >= bytes.len() {
             return None;
@@ -1077,7 +1204,7 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         let next_indent = next_val - next_line_start;
         let next_byte = bytes[next_val];
         let starts_structured = matches!(next_byte, b'"' | b'\'' | b'[' | b'{' | b'\\')
-            || text[next_val..].starts_with("Some(");
+            || match_wrapper_prefix(&text[next_val..]).is_some();
         if starts_structured || next_indent > key_indent {
             i = next_val;
             moved_to_next_line = true;
@@ -1090,7 +1217,7 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         return None;
     }
 
-    // YAML block scalar indicators (`|`, `|-`, `|+`, `>`, `>-`, `>+`) followed by indented lines.
+    // YAML block scalar indicators (`|`, `|-`, `|+`, `>`, `>-`, `>+`).
     if sep == b':' && !moved_to_next_line && matches!(bytes[i], b'|' | b'>') {
         let mut j = i + 1;
         if matches!(bytes.get(j), Some(b'-' | b'+')) {
@@ -1110,9 +1237,9 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         }
     }
 
-    // Rust `Debug` wrapper: `Some("...")`, `Some('...')`, or `Some(secret)`.
-    if text[i..].starts_with("Some(") {
-        return match_some_value(text, i);
+    // Rust `Debug` wrappers: `Some(...)`, `Ok(...)`, `String(...)`.
+    if let Some(prefix_len) = match_wrapper_prefix(&text[i..]) {
+        return match_wrapper_value(text, i, prefix_len);
     }
 
     // Escaped JSON string value at matching backslash depth (`\"...\"`, `\\\"...\\\"`, etc.).
@@ -1128,7 +1255,6 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
                     total_end,
                 });
             }
-            // Unclosed / truncated escaped string: redact to end of line.
             let val_end = find_line_end(bytes, val_start);
             return Some(KvMatch {
                 val_start,
@@ -1149,7 +1275,6 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
                 total_end,
             });
         }
-        // Unclosed / truncated quoted string: redact to end of line (or EOF).
         let val_end = find_line_end(bytes, val_start);
         return Some(KvMatch {
             val_start,
@@ -1159,6 +1284,7 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
     }
 
     // Array or object value (`[...]`, `{...}`), keeping `[REDACTED]` idempotent.
+    // Never eat past the current line (and strictly indented continuation lines) when unclosed.
     if bytes[i] == b'[' || bytes[i] == b'{' {
         if bytes[i] == b'[' && text[i..].starts_with(REDACTED) {
             return Some(KvMatch {
@@ -1169,8 +1295,17 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         }
         let open = bytes[i];
         let close = if open == b'[' { b']' } else { b'}' };
-        let val_end = scan_balanced_container(bytes, i, open, close, bs_depth)
-            .unwrap_or(bytes.len());
+        let val_end = scan_balanced_container(bytes, i, open, close, bs_depth, key_indent)
+            .unwrap_or_else(|| {
+                let line_end = find_line_end(bytes, i);
+                let next_start = skip_newlines(bytes, line_end);
+                let indented_end = scan_indented_block(bytes, next_start, key_indent);
+                if indented_end > next_start {
+                    indented_end
+                } else {
+                    line_end
+                }
+            });
         return Some(KvMatch {
             val_start: i,
             val_end,
@@ -1178,9 +1313,13 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
         });
     }
 
-    // Unquoted value.
+    // Unquoted value:
+    // - Headers (`authorization`, `cookie`): mask to end of line.
+    // - Multi-word (`password`, `passphrase`, `pgpassword`): mask until `,`, `&`, `)`, ` key=`, etc.
+    // - Everything else (`token`, `secret`, `credential`, ...): single word only to avoid over-redacting logs.
     let val_start = i;
     let is_header = is_header_key(key);
+    let is_multiword = is_multiword_secret_key(key);
     let mut j = val_start;
 
     while let Some(&c) = bytes.get(j) {
@@ -1191,16 +1330,22 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
             if matches!(c, b',' | b'&' | b')' | b'"' | b'>' | b'<') {
                 break;
             }
-            // Stop before `;next_key=...` (e.g. `db_password=s3cr3t;host=localhost`)
-            // while still redacting `password=ab;cd`.
-            if c == b';' && starts_kv_pair_after(bytes, j + 1) {
-                break;
-            }
-            // Stop before whitespace followed by another `key=value` or `key: value` pair
-            // so `passwd=abc pwd=def` masks both separately while `password=correct horse`
-            // masks the entire multi-word value.
-            if (c == b' ' || c == b'\t') && starts_kv_pair_after(bytes, skip_hws(bytes, j)) {
-                break;
+            if !is_multiword {
+                if c.is_ascii_whitespace() || c == b';' || c == b'\'' {
+                    break;
+                }
+            } else {
+                if c == b';' && starts_kv_pair_after(bytes, j + 1) {
+                    break;
+                }
+                if c == b' ' || c == b'\t' {
+                    let ws_end = skip_hws(bytes, j);
+                    if starts_kv_pair_after(bytes, ws_end) {
+                        break;
+                    }
+                    j = ws_end;
+                    continue;
+                }
             }
         }
         j += 1;
@@ -1221,9 +1366,18 @@ fn try_match_secret_kv(text: &str, start: usize) -> Option<KvMatch> {
     })
 }
 
-fn match_some_value(text: &str, start: usize) -> Option<KvMatch> {
+fn match_wrapper_prefix(rest: &str) -> Option<usize> {
+    for prefix in ["Some(", "Ok(", "String("] {
+        if rest.starts_with(prefix) {
+            return Some(prefix.len());
+        }
+    }
+    None
+}
+
+fn match_wrapper_value(text: &str, start: usize, prefix_len: usize) -> Option<KvMatch> {
     let bytes = text.as_bytes();
-    let inner_start = skip_hws(bytes, start + "Some(".len());
+    let inner_start = skip_hws(bytes, start + prefix_len);
     if inner_start >= bytes.len() {
         return None;
     }
@@ -1334,8 +1488,6 @@ fn scan_escaped_json_string(
     None
 }
 
-/// Checks whether a run of `bs` backslashes before `"` closes a JSON string opened with
-/// `bs_depth` backslashes before `"` (handles 0, 1, 3, 7, ... nested JSON escaping).
 fn is_closing_escaped_quote(bs: usize, bs_depth: usize) -> bool {
     if bs < bs_depth {
         return false;
@@ -1357,17 +1509,36 @@ fn scan_balanced_container(
     open: u8,
     close: u8,
     bs_depth: usize,
+    base_indent: usize,
 ) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = start;
     while j < bytes.len() {
         let c = bytes[j];
+        if c == b'\n' || c == b'\r' {
+            let next_start = skip_newlines(bytes, j);
+            if next_start >= bytes.len() {
+                return None;
+            }
+            let content_start = skip_hws(bytes, next_start);
+            if content_start < bytes.len() {
+                let line_end = find_line_end(bytes, next_start);
+                if content_start < line_end {
+                    let indent = content_start - next_start;
+                    // Allow a closing bracket at `base_indent` (pretty-printed JSON/YAML),
+                    // otherwise stop so an unclosed bracket never consumes subsequent log lines.
+                    if indent <= base_indent && bytes[content_start] != close {
+                        return None;
+                    }
+                }
+            }
+            j = next_start;
+            continue;
+        }
         if c == b'\\' {
             let bs = count_backslashes(bytes, j);
             if bs_depth > 0 && bs == bs_depth && bytes.get(j + bs) == Some(&b'"') {
-                if let Some((_, after)) =
-                    scan_escaped_json_string(bytes, j + bs + 1, bs_depth)
-                {
+                if let Some((_, after)) = scan_escaped_json_string(bytes, j + bs + 1, bs_depth) {
                     j = after;
                     continue;
                 }
@@ -1376,8 +1547,17 @@ fn scan_balanced_container(
             j += bs;
             continue;
         }
-        if c == b'"' || c == b'\'' {
-            if let Some((_, after)) = scan_quoted_string(bytes, j + 1, c) {
+        if c == b'"' {
+            if let Some((_, after)) = scan_quoted_string(bytes, j + 1, b'"') {
+                j = after;
+                continue;
+            }
+            return None;
+        }
+        // Only treat `'` as a quote delimiter when not preceded by an alphanumeric char
+        // so contractions like `{err: can't open}` do not swallow the rest of the log.
+        if c == b'\'' && !(j > start && bytes[j - 1].is_ascii_alphanumeric()) {
+            if let Some((_, after)) = scan_quoted_string(bytes, j + 1, b'\'') {
                 j = after;
                 continue;
             }
@@ -1403,7 +1583,6 @@ fn scan_indented_block(bytes: &[u8], start: usize, base_indent: usize) -> usize 
         let line_end = find_line_end(bytes, pos);
         let content_start = skip_hws(bytes, pos);
         if content_start == line_end {
-            // Blank line inside a block scalar: continue checking subsequent lines.
             pos = skip_newlines(bytes, line_end);
             continue;
         }
@@ -1481,14 +1660,6 @@ fn find_line_end(bytes: &[u8], start: usize) -> usize {
     j
 }
 
-fn line_indent(bytes: &[u8], pos: usize) -> usize {
-    let mut line_start = pos;
-    while line_start > 0 && !matches!(bytes[line_start - 1], b'\n' | b'\r') {
-        line_start -= 1;
-    }
-    skip_hws(bytes, line_start) - line_start
-}
-
 /// Normalizes a key name for matching by splitting camelCase boundaries with `_`,
 /// replacing `-` with `_`, and ASCII-lowercasing.
 fn normalize_key(key: &str) -> String {
@@ -1538,6 +1709,14 @@ fn is_header_key(key: &str) -> bool {
         || norm.ends_with("_cookie")
 }
 
+fn is_multiword_secret_key(key: &str) -> bool {
+    let norm = normalize_key(key);
+    matches!(norm.as_str(), "password" | "passphrase" | "pgpassword")
+        || norm.ends_with("_password")
+        || norm.ends_with("_passphrase")
+        || norm.ends_with("_pgpassword")
+}
+
 fn should_skip_value(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == REDACTED || trimmed == "***" {
@@ -1559,36 +1738,31 @@ fn redact_tokens(text: &str) -> String {
     let mut i = 0;
 
     while i < bytes.len() {
-        // Bearer <16+ token chars>
         if let Some(end) = match_bearer(bytes, i) {
-            out.push_str(&text[i..i + 6]); // preserve original casing of "Bearer"
+            out.push_str(&text[i..i + 6]);
             out.push(' ');
             out.push_str(REDACTED);
             i = end;
             continue;
         }
-        // Basic <base64 credentials>
         if let Some(end) = match_basic_auth(bytes, i) {
-            out.push_str(&text[i..i + 5]); // preserve original casing of "Basic"
+            out.push_str(&text[i..i + 5]);
             out.push(' ');
             out.push_str(REDACTED);
             i = end;
             continue;
         }
-        // Tailscale private key: privkey:<6+ chars>
         if let Some(end) = match_privkey(bytes, i) {
-            out.push_str(&text[i..i + 8]); // preserve original casing of "privkey:"
+            out.push_str(&text[i..i + 8]);
             out.push_str(REDACTED);
             i = end;
             continue;
         }
-        // JWT: eyJ<10+>.eyJ<10+>.<10+>
         if let Some(end) = match_jwt(bytes, i) {
             out.push_str(REDACTED);
             i = end;
             continue;
         }
-        // Tailscale auth key: tskey-<6+ chars>
         if let Some(end) = match_tskey(bytes, i) {
             out.push_str(REDACTED);
             i = end;
@@ -1643,8 +1817,9 @@ fn match_basic_auth(bytes: &[u8], i: usize) -> Option<usize> {
     if i > 0 && is_ident_char(bytes[i - 1]) {
         return None;
     }
-    let prefix = bytes.get(i..i + 5)?;
-    if !prefix.eq_ignore_ascii_case(b"basic") {
+    // Match HTTP-style `Basic <base64>` (capital `B`) so prose like `basic GStreamer pipeline`
+    // or `basic PipeWire node` is preserved.
+    if bytes.get(i..i + 5) != Some(b"Basic") {
         return None;
     }
     let mut j = i + 5;
@@ -1671,12 +1846,10 @@ fn match_basic_auth(bytes: &[u8], i: usize) -> Option<usize> {
     if tok.len() < 8 {
         return None;
     }
-    // Distinguish real base64 credentials (e.g. `dXNlcjpwYXNz`, `YWRtaW46cGFzcw==`)
-    // from plain English prose (e.g. `basic configuration`, `Basic Information`).
-    let has_non_initial_upper = tok.iter().skip(1).any(u8::is_ascii_uppercase);
     let has_digit = tok.iter().any(u8::is_ascii_digit);
     let has_b64_sym = tok.iter().any(|&c| matches!(c, b'+' | b'/' | b'=' | b'_'));
-    if has_non_initial_upper || has_digit || has_b64_sym {
+    let has_non_initial_upper = tok.iter().skip(1).any(u8::is_ascii_uppercase);
+    if has_digit || has_b64_sym || (tok.len() >= 12 && has_non_initial_upper) {
         Some(j)
     } else {
         None
@@ -1791,6 +1964,9 @@ mod tests {
         assert_eq!(normalize_key("PrivateNodeKey"), "private_node_key");
         assert_eq!(normalize_key("APIKey"), "api_key");
         assert_eq!(normalize_key("x-api-key"), "x_api_key");
+        assert_eq!(normalize_key("TS_AUTHKEY"), "ts_authkey");
+        assert_eq!(normalize_key("PGPASSWORD"), "pgpassword");
+        assert_eq!(normalize_key("accessKey"), "access_key");
         assert!(!is_secret_key("token_count"));
         assert!(!is_secret_key("auth_key_len"));
         assert!(!is_secret_key("password_required"));
@@ -1803,6 +1979,11 @@ mod tests {
         assert!(is_secret_key("private_machine_key"));
         assert!(is_secret_key("passphrase"));
         assert!(is_secret_key("credential"));
+        assert!(is_secret_key("TS_AUTHKEY"));
+        assert!(is_secret_key("PGPASSWORD"));
+        assert!(is_secret_key("accessKey"));
+        assert!(is_secret_key("tokens"));
+        assert!(is_secret_key("ApiKeys"));
     }
 
     #[test]
