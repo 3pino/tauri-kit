@@ -6,7 +6,7 @@
 
 | クレート | 役目 |
 | --- | --- |
-| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元 |
+| [`tauri-kit`](crates/kit) | アプリの `lib.rs` の定型: 単一インスタンス・デスクトップの更新・デバイスの事実の注入・開発者ツール・ウィンドウの状態の復元・自前のタイトルバーのドラッグの不具合の回避（Windows） |
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
@@ -49,6 +49,8 @@ tauri::Builder::default()
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
 - `with_window_state()`: デスクトップで、`main` ウィンドウが、前に終わったときの大きさ・位置・最大化で開く（Android は何もしない）。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
 - `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。非原子的な書き込みで、空の従来の設定フォルダが作られる場合がある
+- `with_window_drag_fix()`: Windows で、`data-tauri-drag-region` や `startDragging` の場所を素早くクリック・タップした後も、ウィンドウをドラッグで移動できるようにする。自前のタイトルバーを持つ Tauri 2 のアプリで呼ぶ。他の OS では何もしない。権限（capabilities）は要らない
+  - tao 0.37.3 以降（0.38 系を含む）は、ボタンを離した後にドラッグの開始を要求されると、以後のドラッグをすべて無視する（[tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470)）。修正の [tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472) は未マージ。修正を含む tao を使うようになったら、この呼び出しを外す
 - `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）。`update_jsonc_field` は、`on_change` の中からは呼ばない
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 

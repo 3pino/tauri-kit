@@ -8,6 +8,7 @@
 //!     .with_platform("__MYAPP_PLATFORM__", &tauri_kit::platform::PlatformInfo::detect())
 //!     .with_updater()                                           // desktop only; no-op on Android
 //!     .with_window_state()                                      // desktop only: the main window keeps its size and place
+//!     .with_window_drag_fix()                                   // Windows only: own title bars stay draggable
 //!     .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
 //! ```
 //!
@@ -20,6 +21,8 @@ pub use app_paths;
 #[cfg(desktop)]
 pub mod config_watch;
 pub mod platform;
+#[cfg(windows)]
+mod window_drag;
 
 use std::path::PathBuf;
 
@@ -104,6 +107,13 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// Note: `tauri-plugin-window-state` writes non-atomically and may still create an empty
     /// `app_config_dir()`. No-op on Android.
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
+
+    /// Windows: a quick click or tap on a drag region (`data-tauri-drag-region`, `startDragging`) no longer
+    /// stops later drags of that window ([tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470), in
+    /// tao 0.37.3 and later, 0.38 included). No-op elsewhere. For every Tauri 2 app that draws its own title bar,
+    /// until a tao with the fix ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472)) is used; see
+    /// `window_drag.rs`.
+    fn with_window_drag_fix(self) -> Self;
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
@@ -159,6 +169,17 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
         #[cfg(not(desktop))]
         {
             let _ = path;
+            self
+        }
+    }
+
+    fn with_window_drag_fix(self) -> Self {
+        #[cfg(windows)]
+        {
+            self.plugin(window_drag::plugin())
+        }
+        #[cfg(not(windows))]
+        {
             self
         }
     }

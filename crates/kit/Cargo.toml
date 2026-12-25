@@ -25,5 +25,15 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-window-state = "2"
 
+# The window subclass of window_drag.rs
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 tempfile = "3"
+
+# The tests of window_drag.rs: windows of the tao that tauri runs (re-exported by tauri-runtime-wry, so it
+# cannot be another version), and a Tauri app without assets
+[target.'cfg(windows)'.dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tauri-runtime-wry = { version = "2", default-features = false }
