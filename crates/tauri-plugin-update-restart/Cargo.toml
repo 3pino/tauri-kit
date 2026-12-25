@@ -1,0 +1,34 @@
+[package]
+name = "tauri-plugin-update-restart"
+version = "0.1.0"
+description = "Quits a 3pino Works desktop app for an update and brings it back as it was (confirmation, save, restore)"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+links = "tauri-plugin-update-restart"
+
+[dependencies]
+app-paths = { path = "../app-paths" }
+diag-log = { path = "../diag-log" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["io-util", "rt", "sync", "time"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+dev-ipc = { path = "../dev-ipc" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tauri-plugin-updater = "2"
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }

@@ -10,6 +10,9 @@
 //!
 //! The app listens for as long as it runs, so no server means "not running". The protocol types
 //! compile on every target; the transport is desktop only.
+//!
+//! `local` is the same transport without the developer protocol, for another endpoint of an app
+//! (tauri-plugin-update-restart).
 
 use std::fmt;
 use std::time::Duration;
@@ -335,7 +338,7 @@ impl From<std::io::Error> for DevError {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use transport::{
-    DevServer, Endpoint, HandlerFuture, default_endpoint, new_secret, request, request_at,
+    DevServer, Endpoint, HandlerFuture, default_endpoint, local, new_secret, request, request_at,
 };
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -350,7 +353,7 @@ mod transport {
         AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
     };
     use tokio::sync::{Semaphore, watch};
-    use tokio::task::{JoinHandle, JoinSet};
+    use tokio::task::JoinSet;
 
     use super::{
         DevError, DevPayload, DevRequest, DevResponse, MAX_CONCURRENT_REQUESTS,
@@ -364,7 +367,132 @@ mod transport {
     pub type HandlerFuture = Pin<Box<dyn Future<Output = DevResponse> + Send>>;
     type Handler = Arc<dyn Fn(DevRequest) -> HandlerFuture + Send + Sync>;
 
-    pub use imp::{Endpoint, default_endpoint};
+    pub use imp::Endpoint;
+
+    /// The endpoint of the developer CLI of `app_id`.
+    pub fn default_endpoint(app_id: &str) -> Result<Endpoint, DevError> {
+        local::endpoint(app_id, "dev")
+    }
+
+    /// The transport without the developer protocol, for another local endpoint of a desktop app: the
+    /// same places and the same checks of who is on the other side (this user only), with the caller's
+    /// protocol on the connections.
+    pub mod local {
+        use std::future::Future;
+        use std::io;
+
+        use tokio::io::AsyncRead;
+        use tokio::sync::watch;
+        use tokio::task::JoinHandle;
+
+        use super::{DevError, LineError, imp};
+
+        pub use imp::{ClientStream, Endpoint, ServerStream};
+
+        /// How an endpoint is opened and checked.
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct Options {
+            /// Windows only. The app may run with the administrator's rights while the other side does
+            /// not: the pipe gets a medium integrity label, so that the same user's normal processes can
+            /// open it, and a client accepts a server whose process it may not open (the owner of the
+            /// pipe is checked either way).
+            pub across_elevation: bool,
+        }
+
+        /// The endpoint `<channel>` of `app_id`: `<runtime>/3pino-works/<app_id>/<channel>.sock`, or the
+        /// named pipe `\\.\pipe\3pino-works-<app_id>-<channel>-<user SID>`. The developer CLI's is `dev`.
+        pub fn endpoint(app_id: &str, channel: &str) -> Result<Endpoint, DevError> {
+            imp::endpoint(app_id, channel)
+        }
+
+        /// A listening endpoint. Dropping it stops listening.
+        pub struct Server {
+            stop: watch::Sender<bool>,
+            task: Option<JoinHandle<()>>,
+            endpoint: Endpoint,
+        }
+
+        impl Server {
+            /// Listens (call it inside a tokio runtime). Each connection of this user goes to `serve`
+            /// in a task of its own. `stopped` turns true when the server stops; open tasks are aborted.
+            pub fn bind<F, Fut>(
+                endpoint: Endpoint,
+                options: Options,
+                serve: F,
+            ) -> Result<Self, DevError>
+            where
+                F: Fn(ServerStream, watch::Receiver<bool>) -> Fut + Send + Sync + 'static,
+                Fut: Future<Output = ()> + Send + 'static,
+            {
+                let listener = imp::Listener::bind(&endpoint, options)?;
+                let (stop, stopped) = watch::channel(false);
+                let task = tokio::spawn(listener.run(serve, stopped));
+                Ok(Self {
+                    stop,
+                    task: Some(task),
+                    endpoint,
+                })
+            }
+
+            /// Stops accepting, aborts open connections and removes the socket.
+            pub fn shutdown(&mut self) {
+                if !self.stop.send_replace(true) {
+                    imp::remove_endpoint(&self.endpoint);
+                }
+            }
+
+            /// `shutdown`, then waits until the endpoint is released.
+            pub async fn close(mut self) {
+                self.shutdown();
+                if let Some(task) = self.task.take() {
+                    let _ = task.await;
+                }
+            }
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                self.shutdown();
+            }
+        }
+
+        /// Connects to the server of `endpoint` after checking that it is this user's.
+        pub async fn connect(endpoint: &Endpoint, options: Options) -> io::Result<ClientStream> {
+            imp::connect(endpoint, options).await
+        }
+
+        /// Whether a connection failed because nothing listens (the app is not running).
+        pub fn is_not_running(error: &io::Error) -> bool {
+            // 2: ERROR_FILE_NOT_FOUND
+            (cfg!(windows) && error.raw_os_error() == Some(2))
+                || matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                )
+        }
+
+        /// Reads one line of at most `max` bytes, without the newline. `None`: the stream ended.
+        pub async fn read_line<R: AsyncRead + Unpin>(
+            reader: &mut R,
+            max: usize,
+        ) -> io::Result<Option<Vec<u8>>> {
+            match super::read_line(reader, max).await {
+                Ok(line) => Ok(Some(line)),
+                Err(LineError::Closed) => Ok(None),
+                Err(LineError::TooLong) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "line is too long",
+                )),
+                Err(LineError::Io(e)) => Err(e),
+            }
+        }
+
+        /// Reads until the other side closes (at most 2 s), so that closing does not discard what was
+        /// sent.
+        pub async fn drain<S: AsyncRead + Unpin>(stream: &mut S) {
+            super::drain(stream).await;
+        }
+    }
 
     /// A cryptographically random 128-bit value as 32 hex digits.
     pub fn new_secret() -> io::Result<String> {
@@ -470,9 +598,7 @@ mod transport {
 
     /// A listening developer server. Dropping it stops listening.
     pub struct DevServer {
-        stop: watch::Sender<bool>,
-        task: Option<JoinHandle<()>>,
-        endpoint: Endpoint,
+        server: local::Server,
     }
 
     impl DevServer {
@@ -489,45 +615,29 @@ mod transport {
         where
             F: Fn(DevRequest) -> HandlerFuture + Send + Sync + 'static,
         {
-            let listener = imp::Listener::bind(&endpoint)?;
-            let (stop, stopped) = watch::channel(false);
-            let task = tokio::spawn(listener.run(Arc::new(handler), stopped));
-            Ok(Self {
-                stop,
-                task: Some(task),
+            let handler: Handler = Arc::new(handler);
+            let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+            let server = local::Server::bind(
                 endpoint,
-            })
+                local::Options::default(),
+                move |stream, stopped| serve(stream, handler.clone(), limiter.clone(), stopped),
+            )?;
+            Ok(Self { server })
         }
 
         /// Stops accepting, aborts open connections and removes the socket.
         pub fn shutdown(&mut self) {
-            if !self.stop.send_replace(true) {
-                imp::remove_endpoint(&self.endpoint);
-            }
+            self.server.shutdown();
         }
 
         /// `shutdown`, then waits until the endpoint is released.
-        pub async fn close(mut self) {
-            self.shutdown();
-            if let Some(task) = self.task.take() {
-                let _ = task.await;
-            }
-        }
-    }
-
-    impl Drop for DevServer {
-        fn drop(&mut self) {
-            self.shutdown();
+        pub async fn close(self) {
+            self.server.close().await;
         }
     }
 
     fn connect_error(e: io::Error) -> DevError {
-        // 2: ERROR_FILE_NOT_FOUND
-        let missing = (cfg!(windows) && e.raw_os_error() == Some(2))
-            || matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            );
+        let missing = local::is_not_running(&e);
         // 231: ERROR_PIPE_BUSY
         if cfg!(windows) && e.raw_os_error() == Some(231) {
             DevError::Remote {
@@ -597,7 +707,9 @@ mod transport {
     ) -> Result<DevPayload, DevError> {
         request.validate()?;
         tokio::time::timeout(timeout, async {
-            let stream = imp::connect(endpoint).await.map_err(connect_error)?;
+            let stream = local::connect(endpoint, local::Options::default())
+                .await
+                .map_err(connect_error)?;
             exchange(stream, request).await
         })
         .await
@@ -608,17 +720,20 @@ mod transport {
     mod imp {
         use std::ffi::{CString, OsString};
         use std::fs;
+        use std::future::Future;
         use std::io::{self, Read};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
         use std::path::{Path, PathBuf};
-        use std::sync::Arc;
         use std::time::Duration;
 
         use tokio::net::{UnixListener, UnixStream};
-        use tokio::sync::{Semaphore, watch};
+        use tokio::sync::watch;
 
-        use super::{DevError, Handler, JoinSet, MAX_CONCURRENT_REQUESTS, serve, validate_app_id};
+        use super::{DevError, JoinSet, local::Options, validate_app_id};
+
+        pub type ServerStream = UnixStream;
+        pub type ClientStream = UnixStream;
 
         /// The path of the socket.
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,8 +775,10 @@ mod transport {
             .ok_or_else(|| io::Error::other("no folder for the socket").into())
         }
 
-        pub fn default_endpoint(app_id: &str) -> Result<Endpoint, DevError> {
-            Ok(Endpoint(default_dir(app_id)?.join("dev.sock")))
+        pub(super) fn endpoint(app_id: &str, channel: &str) -> Result<Endpoint, DevError> {
+            Ok(Endpoint(
+                default_dir(app_id)?.join(format!("{channel}.sock")),
+            ))
         }
 
         pub(super) fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
@@ -758,7 +875,7 @@ mod transport {
         }
 
         impl Listener {
-            pub(super) fn bind(endpoint: &Endpoint) -> Result<Self, DevError> {
+            pub(super) fn bind(endpoint: &Endpoint, _options: Options) -> Result<Self, DevError> {
                 let path = &endpoint.0;
                 secure_parent(path, true)?;
                 match fs::symlink_metadata(path) {
@@ -794,8 +911,11 @@ mod transport {
                 })
             }
 
-            pub(super) async fn run(self, handler: Handler, mut stopped: watch::Receiver<bool>) {
-                let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+            pub(super) async fn run<F, Fut>(self, serve: F, mut stopped: watch::Receiver<bool>)
+            where
+                F: Fn(ServerStream, watch::Receiver<bool>) -> Fut,
+                Fut: Future<Output = ()> + Send + 'static,
+            {
                 let mut connections = JoinSet::new();
                 loop {
                     tokio::select! {
@@ -805,7 +925,7 @@ mod transport {
                         accepted = self.listener.accept() => match accepted {
                             Ok((stream, _)) => {
                                 if verify_uid(&stream, self.owner_uid).is_ok() && !*stopped.borrow() {
-                                    connections.spawn(serve(stream, handler.clone(), limiter.clone(), stopped.clone()));
+                                    connections.spawn(serve(stream, stopped.clone()));
                                 }
                             }
                             Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -816,7 +936,10 @@ mod transport {
             }
         }
 
-        pub(super) async fn connect(endpoint: &Endpoint) -> io::Result<UnixStream> {
+        pub(super) async fn connect(
+            endpoint: &Endpoint,
+            _options: Options,
+        ) -> io::Result<UnixStream> {
             secure_parent(&endpoint.0, false)?;
             let meta = fs::symlink_metadata(&endpoint.0)?;
             if !meta.file_type().is_socket() || meta.uid() != uid() || meta.mode() & 0o777 != 0o600
@@ -843,15 +966,15 @@ mod transport {
     #[cfg(windows)]
     mod imp {
         use std::ffi::c_void;
+        use std::future::Future;
         use std::io;
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-        use std::sync::Arc;
         use std::time::Duration;
 
         use tokio::net::windows::named_pipe::{
             ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
         };
-        use tokio::sync::{Semaphore, watch};
+        use tokio::sync::watch;
         use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
         use windows_sys::Win32::Security::Authorization::{
             ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -869,7 +992,10 @@ mod transport {
             GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
         };
 
-        use super::{DevError, Handler, JoinSet, MAX_CONCURRENT_REQUESTS, serve, validate_app_id};
+        use super::{DevError, JoinSet, local::Options, validate_app_id};
+
+        pub type ServerStream = NamedPipeServer;
+        pub type ClientStream = NamedPipeClient;
 
         /// The name of the pipe.
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -961,7 +1087,8 @@ mod transport {
             token_user_sid(unsafe { GetCurrentProcess() })
         }
 
-        fn verify_server_user(client: &NamedPipeClient, expected: &str) -> io::Result<()> {
+        /// The user of the process of the pipe's server.
+        fn server_process_user(client: &NamedPipeClient) -> io::Result<String> {
             let mut pid = 0;
             // SAFETY: the connected pipe is live and pid is an output u32.
             if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
@@ -974,10 +1101,24 @@ mod transport {
             }
             // SAFETY: OpenProcess returned a valid new handle.
             let process = unsafe { OwnedHandle::from_raw_handle(process) };
-            // Also check the connected object, independent of the lifetime/reuse of its PID.
-            if token_user_sid(process.as_raw_handle())? != expected
-                || pipe_owner(client)? != expected
-            {
+            token_user_sid(process.as_raw_handle())
+        }
+
+        fn verify_server_user(
+            client: &NamedPipeClient,
+            expected: &str,
+            across_elevation: bool,
+        ) -> io::Result<()> {
+            // The connected object itself, independent of the lifetime/reuse of the server's PID: another
+            // user cannot make a pipe that names this user as its owner
+            let owned = pipe_owner(client)? == expected;
+            let ours = match server_process_user(client) {
+                Ok(user) => owned && user == expected,
+                // 5: ERROR_ACCESS_DENIED. A server with the administrator's rights may refuse the query
+                Err(e) if across_elevation && e.raw_os_error() == Some(5) => owned,
+                Err(e) => return Err(e),
+            };
+            if !ours {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "the local IPC server belongs to another user",
@@ -986,11 +1127,11 @@ mod transport {
             Ok(())
         }
 
-        pub fn default_endpoint(app_id: &str) -> Result<Endpoint, DevError> {
+        pub(super) fn endpoint(app_id: &str, channel: &str) -> Result<Endpoint, DevError> {
             validate_app_id(app_id)?;
             let sid = user_sid()?;
             Ok(Endpoint(format!(
-                r"\\.\pipe\3pino-works-{app_id}-dev-{sid}"
+                r"\\.\pipe\3pino-works-{app_id}-{channel}-{sid}"
             )))
         }
 
@@ -1025,13 +1166,22 @@ mod transport {
         // SAFETY: as above.
         unsafe impl Sync for Security {}
 
-        fn sddl(sid: &str) -> String {
-            format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
+        fn sddl(sid: &str, across_elevation: bool) -> String {
+            let mut sddl = format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+            if across_elevation {
+                // Medium integrity, no write up: an elevated process's pipe is not writable by the same
+                // user's normal processes without this label. Low integrity processes still cannot write
+                sddl.push_str("S:(ML;;NW;;;ME)");
+            }
+            sddl
         }
 
         impl Security {
-            fn for_user(sid: &str) -> io::Result<Self> {
-                let sddl: Vec<u16> = sddl(sid).encode_utf16().chain(Some(0)).collect();
+            fn for_user(sid: &str, across_elevation: bool) -> io::Result<Self> {
+                let sddl: Vec<u16> = sddl(sid, across_elevation)
+                    .encode_utf16()
+                    .chain(Some(0))
+                    .collect();
                 let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
                 // SAFETY: `sddl` is NUL-terminated and `descriptor` is freed on drop.
                 let ok = unsafe {
@@ -1084,8 +1234,8 @@ mod transport {
         }
 
         impl Listener {
-            pub(super) fn bind(endpoint: &Endpoint) -> Result<Self, DevError> {
-                let mut security = Security::for_user(&user_sid()?)?;
+            pub(super) fn bind(endpoint: &Endpoint, options: Options) -> Result<Self, DevError> {
+                let mut security = Security::for_user(&user_sid()?, options.across_elevation)?;
                 // first: a pipe of that name that already exists is not ours
                 let server = security.create(&endpoint.0, true)?;
                 Ok(Self {
@@ -1095,12 +1245,11 @@ mod transport {
                 })
             }
 
-            pub(super) async fn run(
-                mut self,
-                handler: Handler,
-                mut stopped: watch::Receiver<bool>,
-            ) {
-                let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+            pub(super) async fn run<F, Fut>(mut self, serve: F, mut stopped: watch::Receiver<bool>)
+            where
+                F: Fn(ServerStream, watch::Receiver<bool>) -> Fut,
+                Fut: Future<Output = ()> + Send + 'static,
+            {
                 let mut connections = JoinSet::new();
                 loop {
                     tokio::select! {
@@ -1115,13 +1264,13 @@ mod transport {
                             let next = match self.security.create(&self.name, false) {
                                 Ok(next) => next,
                                 Err(e) => {
-                                    eprintln!("dev cli: cannot create the next pipe: {e}");
+                                    eprintln!("local ipc: cannot create the next pipe of {}: {e}", self.name);
                                     break;
                                 }
                             };
                             let stream = std::mem::replace(&mut self.server, next);
                             if connected.is_ok() {
-                                connections.spawn(serve(stream, handler.clone(), limiter.clone(), stopped.clone()));
+                                connections.spawn(serve(stream, stopped.clone()));
                             } else {
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
@@ -1132,7 +1281,10 @@ mod transport {
             }
         }
 
-        pub(super) async fn connect(endpoint: &Endpoint) -> io::Result<NamedPipeClient> {
+        pub(super) async fn connect(
+            endpoint: &Endpoint,
+            options: Options,
+        ) -> io::Result<NamedPipeClient> {
             let mut attempts = 0;
             loop {
                 match ClientOptions::new().open(&endpoint.0) {
@@ -1142,12 +1294,13 @@ mod transport {
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
                     Ok(client) => {
-                        verify_server_user(&client, &user_sid()?).map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("could not verify the local IPC server: {e}"),
-                            )
-                        })?;
+                        verify_server_user(&client, &user_sid()?, options.across_elevation)
+                            .map_err(|e| {
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("could not verify the local IPC server: {e}"),
+                                )
+                            })?;
                         return Ok(client);
                     }
                     Err(e) => return Err(e),
@@ -1166,25 +1319,32 @@ mod transport {
                     super::super::new_secret().unwrap()
                 );
                 let sid = user_sid().unwrap();
-                let _server = Security::for_user(&sid)
+                let _server = Security::for_user(&sid, false)
                     .unwrap()
                     .create(&name, true)
                     .unwrap();
                 let client = ClientOptions::new().open(name).unwrap();
-                assert!(verify_server_user(&client, &sid).is_ok());
-                assert_eq!(
-                    verify_server_user(&client, "S-1-0-0").unwrap_err().kind(),
-                    io::ErrorKind::PermissionDenied
-                );
+                for across_elevation in [false, true] {
+                    assert!(verify_server_user(&client, &sid, across_elevation).is_ok());
+                    assert_eq!(
+                        verify_server_user(&client, "S-1-0-0", across_elevation)
+                            .unwrap_err()
+                            .kind(),
+                        io::ErrorKind::PermissionDenied
+                    );
+                }
             }
 
             #[test]
             fn the_pipe_is_open_to_the_user_and_the_system_only() {
                 let sid = user_sid().unwrap();
                 assert!(sid.starts_with("S-1-"), "{sid}");
-                assert_eq!(sddl("S-1-5-1"), "O:S-1-5-1D:P(A;;GA;;;S-1-5-1)(A;;GA;;;SY)");
-                assert!(Security::for_user(&sid).is_ok());
-                assert!(Security::for_user("not a sid").is_err());
+                let plain = "O:S-1-5-1D:P(A;;GA;;;S-1-5-1)(A;;GA;;;SY)";
+                assert_eq!(sddl("S-1-5-1", false), plain);
+                assert_eq!(sddl("S-1-5-1", true), format!("{plain}S:(ML;;NW;;;ME)"));
+                assert!(Security::for_user(&sid, false).is_ok());
+                assert!(Security::for_user(&sid, true).is_ok());
+                assert!(Security::for_user("not a sid", false).is_err());
             }
         }
     }
@@ -1372,7 +1532,9 @@ mod transport {
         }
 
         async fn raw_request(endpoint: &Endpoint, bytes: &[u8]) -> DevResponse {
-            let mut stream = imp::connect(endpoint).await.unwrap();
+            let mut stream = local::connect(endpoint, local::Options::default())
+                .await
+                .unwrap();
             stream.write_all(bytes).await.unwrap();
             stream.flush().await.unwrap();
             let Ok(line) = read_line(&mut stream, MAX_RESPONSE_LINE_BYTES).await else {

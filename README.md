@@ -16,6 +16,7 @@
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
 | [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
+| [`tauri-plugin-update-restart`](crates/tauri-plugin-update-restart) | デスクトップで、更新のためにアプリを保存して終了し、新しい版で元の状態に戻す。Pinohub が終了を依頼する |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -336,6 +337,77 @@ let builder = builder.plugin(tauri_plugin_diag::init(diag));
 - **例外の本文**: `NativeLog.w` / `e` に渡した例外と `CrashHandler` の記録は、型とスタックの場所のみを書きます（原因の例外も同じ）。`org.json` などの例外の本文は、設定やデータの中身を引用するためです。本文に中身が入らないと分かる場合のみ、`includeErrorMessage = true`（`CrashHandler.install` では `includeMessage = true`）を渡します。`message` の引数はそのまま書くので、例外の本文やデータの中身を連結しないでください。logcat には例外の全体が出ます。
 - **Rust の panic**: メッセージを記録します。設定やデータの解析の結果に `unwrap` / `expect` を使うと、中身が入ることがあります。
 - **権限の範囲**: `diag:default` はウィンドウ単位で `diag_write`・`diag_write_batch`・`diag_set_context`・`diag_build`・`diag_clear`・`diag_send` を許可します。同じ画面で信頼できないスクリプトやプラグイン（Disnans のプラグインなど）を読み込むアプリでは、そのコードも利用者の操作なしで読み取り・削除・送信ができ、`diag_write` と組み合わせて任意の行を含むレポートを送れる点に注意してください。
+
+## tauri-plugin-update-restart の使い方
+
+Linux・Windows のアプリが、更新のときに保存して終了し、新しい版で元の状態に戻ります。通話などの作業の途中のときだけ、確認を求めます。
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-plugin-update-restart = { git = "https://github.com/3pino/tauri-kit", tag = "<タグ>" }
+```
+
+`src-tauri/src/lib.rs`: 単一インスタンスとウィンドウの状態のプラグインの後に `.plugin(tauri_plugin_update_restart::init("myapp"))` を足します（Android では何もしません）。`src-tauri/capabilities/*.json` に権限 `update-restart:default` を足します。
+
+### 作業の登録と保存（Rust）
+
+```rust
+use tauri_plugin_update_restart::{Saved, UpdateRestartExt, WorkKind};
+
+let update = app.update_restart();
+let transfer = update.begin(WorkKind::Transfer); // 捨てると、作業の終わりです
+update.on_save("queue", |_app| Ok(Saved { state: None, keep: None })); // 5 秒まで
+update.on_interrupt(|_app| Ok(())); // 通話の終了、コピーの中止と一時ファイルの削除など。10 秒まで
+let saved = update.take("queue"); // 開き直した後
+```
+
+- 作業の種類: `Call`（通話中）・`Send`（送信中）・`Transfer`（転送中）・`Files`（ファイル操作中）・`Download`（ダウンロード中）・`Unsaved`（未保存の編集あり）・`Display`（拡張画面の接続中）
+- `Saved` の `state` は画面の状態で、10 分より後の起動では戻りません。`keep` は未送信・未保存の内容で、受け取るまで残ります。受け取った後も必要な間は、保存のたびに返します
+- `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
+- `keep` を書けないとき（空き容量の不足など）は、終了しません
+- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します
+- `restored()` が `Some` の起動は、更新の後の開き直しです。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
+
+### JS から呼ぶコマンド（`plugin:update-restart|…`）
+
+| コマンド | 引数 | 返り値 |
+| --- | --- | --- |
+| `set_work` | `{ kind, active }` | なし。`kind` は `call` などの小文字です |
+| `set_hooks` | `{ save, interrupt, onRequest: Channel<{ id, phase }> }` | `{ restored, state, keep }`。このウィンドウが保存した内容を 1 回だけ返します。依頼（`phase` は `save`・`interrupt`）には `finish_hook` で答えます。`save` には、返った内容を反映してから答えます |
+| `finish_hook` | `{ id, saved?: { state?, keep? }, error? }` | なし |
+| `status` | なし | `{ work: [{ kind, label }], mark, … }` |
+| `prepare` | `{ confirmed }` | `{ result: "ready" \| "confirm" \| "busy", status? }`。保存して中断します。`keep` を書けないときはエラーです |
+| `abort` | なし | なし。`prepare` の後にインストーラーが起動しなかったときに呼びます。保存して再起動し、元の状態に戻します |
+| `restart` | `{ confirmed }` | `{ result: "restarting" \| "deferred" \| "confirm" \| "busy", status? }`。`deferred` は、作業が終わると自分で再起動します。`keep` を書けないときはエラーです |
+| `download_deb` | `{ rid, onEvent }` | deb の `rid`（Linux）。引数の `rid` は updater の `check()` の `Update` です |
+| `install_deb` | `{ rid, confirmed }` | `{ result: "installed" \| "cancelled" \| "confirm", status? }`（Linux。`pkexec dpkg -i`） |
+
+### アプリ内の更新ボタン
+
+- `status` の `work` があれば、`label` を並べて確認します。`confirmed` には、その `status` の `mark` を渡します。確認の後に始まった作業があれば、`confirm` が返ります
+- Windows: 確認 → ダウンロード → `prepare` → updater の `install()`。失敗したら `abort` します
+- Linux: 確認 → `download_deb` → `install_deb` → アプリの後処理 → `restart`
+- Linux は、手で deb を入れた場合などに実行ファイルが置き換わると、パッケージの設定が済み、作業が無くなってから自分で再起動します。`install_deb` で dpkg が失敗した場合は、`restart` を呼ぶまで再起動しません
+
+### 他のアプリから終了させる（Pinohub）
+
+```rust
+use tauri_plugin_update_restart::client;
+
+let status = client::status("fixplor").await?; // work があれば、確認します
+match client::exit("fixplor", Some(&status.mark)).await? {
+    client::Exit::Exited(before) => { /* インストールして開き直します。before.window_visible が偽なら --hidden */ }
+    client::Exit::Confirm(now) => { /* 確認の後に始まった作業です。確認して now.mark で呼び直します */ }
+}
+```
+
+- 起動していないアプリと、このプラグインの無い版は `Error::NotRunning` です。起動はしません
+- `keep` を書けないアプリは終了せず、`Error::StillRunning` になります
+- Linux は、インストールの後に `client::restart` を呼びます
+- `status.exe` がインストール先と違うアプリ（開発中のもの）は、終了させません
+- 自分のインストールの間は `hold_restart()` のガードを持ち、途中で再起動しないようにします
+- 依頼できるのは同じユーザーだけです。管理者として実行中の Windows のアプリにも届きます
 
 ## 開発
 
