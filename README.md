@@ -54,6 +54,24 @@ tauri::Builder::default()
 - `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）。`update_jsonc_field` は、`on_change` の中からは呼ばない
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 
+### アイコンの件数のバッジ（Linux）
+
+タスクバーとドックのアイコンに件数を出し、0 で消します。Linux 以外では何もしません。
+
+```rust
+#[cfg(any(windows, target_os = "linux"))]
+let builder = builder.plugin(tauri_kit::launcher_badge::plugin(&["disnans.desktop", "disnans-app.desktop"]));
+
+// 件数が変わるたびに呼びます。待たずに戻ります
+tauri_kit::launcher_badge::set(&app, count);
+```
+
+- 名前には、`.deb` が入れる `.desktop` のうち、Tauri が作る `<productName>.desktop`（アプリのメニューからピン留めしたアイコン）と、ウィンドウの app_id と同じ名前のもの（起動中のウィンドウと、そこからピン留めしたアイコン）を渡します。2 つが同じ名前なら 1 つです
+- KDE Plasma のタスクマネージャーや Ubuntu の Dock など、Unity の LauncherEntry を読むタスクバーとドックに出ます。それ以外では何も出ません。`libunity` と権限の追加は要りません
+- アプリが終了すると（異常終了でも）消えます。plasmashell を再起動したときは、自動で送り直します
+- 件数は保存しないので、起動のたびに `set` します。ウィンドウを閉じても、アプリが動いている間は残ります
+- KDE の通知の設定でタスクマネージャーのバッジをオフにしている場合と、通知を一時停止している間は出ません
+
 ## apk-updater の使い方
 
 `src-tauri/Cargo.toml`（Android だけで使う）:

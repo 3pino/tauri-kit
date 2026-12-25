@@ -26,6 +26,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+Linux の `cargo test` は、`launcher_badge` の試験で `dbus-daemon` を使います（試験用のバスを起動するので、画面には何も出ません）。
+
 push の前には、`.githooks/pre-push` が CI の検査のうちコンパイルの要らないものを動かします。
 
 Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works の `android.json` にそろえる（`check-pins` が確認する）。
