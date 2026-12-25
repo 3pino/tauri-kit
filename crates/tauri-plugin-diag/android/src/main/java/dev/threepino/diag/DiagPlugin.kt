@@ -80,16 +80,26 @@ class DiagPlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun nativeSections(invoke: Invoke) {
-        val sections = JSArray()
-        for (s in DiagSections.collect(activity)) {
-            val obj = JSObject()
-            obj.put("title", s.title)
-            obj.put("body", s.body)
-            sections.put(obj)
-        }
-        val ret = JSObject()
-        ret.put("sections", sections)
-        invoke.resolve(ret)
+        val worker = Thread({
+            runCatching {
+                val sections = JSArray()
+                for (s in DiagSections.collect(activity)) {
+                    val obj = JSObject()
+                    obj.put("title", s.title)
+                    obj.put("body", s.body)
+                    sections.put(obj)
+                }
+                val ret = JSObject()
+                ret.put("sections", sections)
+                ret
+            }.onSuccess { ret ->
+                invoke.resolve(ret)
+            }.onFailure { err ->
+                invoke.reject(err.message ?: "failed to collect native sections")
+            }
+        }, "diag-native-sections")
+        worker.isDaemon = true
+        worker.start()
     }
 
     @Command

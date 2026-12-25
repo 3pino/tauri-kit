@@ -11,6 +11,7 @@ import java.nio.file.Files
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 
 class DiagPluginLogicTest {
@@ -104,6 +105,32 @@ class DiagPluginLogicTest {
     }
 
     @Test
+    fun crashHandlerUpgradesStripBodyFromFalseToTrue() {
+        val tmp = Files.createTempDirectory("diag-crash-upgrade").toFile()
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        try {
+            CrashHandler.resetForTest()
+            Thread.setDefaultUncaughtExceptionHandler { _, _ -> }
+            assertTrue(CrashHandler.install(tmp, "fixplor", "0.1.77", "ui", stripBody = false))
+            // Second install returns false, but upgrades stripBody to true.
+            assertFalse(CrashHandler.install(tmp, "fixplor", "0.1.77", "ui", stripBody = true))
+            // A later false must not downgrade stripBody back to false.
+            assertFalse(CrashHandler.install(tmp, "fixplor", "0.1.77", "ui", stripBody = false))
+
+            val ex = IllegalStateException("/home/user/later-secret.txt")
+            Thread.getDefaultUncaughtExceptionHandler()?.uncaughtException(Thread.currentThread(), ex)
+            val logsDir = CrashHandler.logsDirFor(tmp, "fixplor")!!
+            val saved = File(logsDir, CrashHandler.CRASH_LOG_FILE).readText(Charsets.UTF_8)
+            assertTrue(saved.contains("body: (omitted)"))
+            assertFalse(saved.contains("later-secret.txt"))
+        } finally {
+            CrashHandler.resetForTest()
+            Thread.setDefaultUncaughtExceptionHandler(prev)
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
     fun nativeLogWritesDeduplicatesAndClears() {
         val tmp = Files.createTempDirectory("diag-native-log").toFile()
         try {
@@ -126,6 +153,47 @@ class DiagPluginLogicTest {
     }
 
     @Test
+    fun nativeLogKeepsMultilineStackTrace() {
+        val tmp = Files.createTempDirectory("diag-native-stack").toFile()
+        try {
+            NativeLog.clear()
+            NativeLog.initDir(tmp, processTag = "core", maxBytes = 64 * 1024)
+            NativeLog.e("hub", "boom", IllegalStateException("bad state"))
+            val content = NativeLog.read()
+            assertTrue(content.contains("E [hub] [core] boom: IllegalStateException: bad state\n"))
+            assertTrue(content.contains("  at "), "expected indented stack trace lines:\n$content")
+        } finally {
+            NativeLog.clear()
+            tmp.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun nativeLogSlidingDedupAndWindowLimitWork() {
+        NativeLog.clear()
+        try {
+            var emitted = 0
+            // Simulate repeating the same error every 2 seconds for 10 minutes.
+            for (step in 0 until 300) {
+                val (ok, _) = NativeLog.checkRateLimit("E|net|reset", step * 2_000L)
+                if (ok) emitted++
+            }
+            assertEquals(1, emitted)
+
+            NativeLog.clear()
+            var numbered = 0
+            // Simulate 100 distinct numbered lines inside a single 10-second window.
+            for (i in 0 until 100) {
+                val (ok, _) = NativeLog.checkRateLimit("I|net|retry #$i", 1_000L + i * 10L)
+                if (ok) numbered++
+            }
+            assertEquals(60, numbered)
+        } finally {
+            NativeLog.clear()
+        }
+    }
+
+    @Test
     fun diagSectionsCollectsSortedAndIsolatesErrors() {
         val collected = DiagSections.collectEntries(
             mapOf(
@@ -139,6 +207,33 @@ class DiagPluginLogicTest {
         assertEquals("first section", collected[0].body)
         assertTrue(collected[1].body.contains("read failed: RuntimeException"))
         assertEquals("last section", collected[2].body)
+    }
+
+    @Test
+    fun diagSectionsTimesOutHungProviderAndContinues() {
+        val gate = CountDownLatch(1)
+        try {
+            val start = System.currentTimeMillis()
+            val collected = DiagSections.collectEntries(
+                mapOf(
+                    "alpha" to { "ok-before" },
+                    "hung" to {
+                        gate.await()
+                        "never"
+                    },
+                    "zebra" to { "ok-after" },
+                ),
+                timeoutMs = 150L,
+            )
+            val elapsed = System.currentTimeMillis() - start
+            assertTrue("expected timeout within deadline, took ${elapsed}ms", elapsed < 2_000L)
+            assertEquals(listOf("alpha", "hung", "zebra"), collected.map { it.title })
+            assertEquals("ok-before", collected[0].body)
+            assertEquals("(timeout)", collected[1].body)
+            assertEquals("ok-after", collected[2].body)
+        } finally {
+            gate.countDown()
+        }
     }
 
     @Test

@@ -32,10 +32,22 @@ static NEXT_REPORT_ID: AtomicU64 = AtomicU64::new(1);
 const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_WEB_CONTEXT_ENTRIES: usize = 32;
 const MAX_WEB_CONTEXT_KEY_CHARS: usize = 64;
-const MAX_WEB_CONTEXT_VALUE_CHARS: usize = 512;
+const MAX_WEB_CONTEXT_VALUE_CHARS: usize = 2048;
 const NATIVE_LOG_FILE: &str = "native.log";
 const NATIVE_LOG_PREV_FILE: &str = "native.1.log";
-const NATIVE_LOG_EXCERPT_BYTES: usize = 256 * 1024;
+const NATIVE_LOG_EXCERPT_BYTES: usize = 128 * 1024;
+
+struct ProgressGuard(Arc<SharedHandleInner>);
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        self.0.set_progress(false, None, "");
+    }
+}
+
+fn call_hook<T, F: FnOnce() -> T>(f: F) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "panic".to_owned())
+}
 
 /// Progress snapshot returned by `diag_progress`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +425,7 @@ async fn diag_progress<R: Runtime>(app: AppHandle<R>) -> Result<DiagProgress, St
 async fn diag_build<R: Runtime>(app: AppHandle<R>) -> Result<ReportPreview, String> {
     let state = app.state::<PluginState<R>>().0.clone();
     state.shared.set_progress(true, Some(10), "情報を集めています");
+    let _progress_guard = ProgressGuard(state.shared.clone());
 
     #[cfg(target_os = "android")]
     let android_sections = {
@@ -476,14 +489,20 @@ async fn diag_build<R: Runtime>(app: AppHandle<R>) -> Result<ReportPreview, Stri
             }
         });
 
-        let device = cfg.device_label.as_ref().and_then(|f| f(&ctx));
+        let device = cfg
+            .device_label
+            .as_ref()
+            .and_then(|f| call_hook(|| f(&ctx)).ok().flatten());
         let web_context = build_state
             .core
             .web_context
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let rust_context = cfg.context.as_ref().and_then(|f| f(&ctx));
+        let rust_context = cfg.context.as_ref().and_then(|f| match call_hook(|| f(&ctx)) {
+            Ok(v) => v,
+            Err(_) => Some("(read failed: panic)".to_owned()),
+        });
         let merged_context = merge_context_sections(rust_context, &web_context);
 
         let meta = ReportMeta::new(
@@ -494,7 +513,16 @@ async fn diag_build<R: Runtime>(app: AppHandle<R>) -> Result<ReportPreview, Stri
             os_label,
         );
 
-        let mut extra_logs = cfg.extra_logs.as_ref().map(|f| f(&ctx)).unwrap_or_default();
+        let mut extra_logs = match cfg.extra_logs.as_ref() {
+            Some(f) => call_hook(|| f(&ctx)).unwrap_or_else(|_| {
+                vec![ExtraLog::Inline {
+                    title: "extra_logs".to_owned(),
+                    content: "(read failed: panic)".to_owned(),
+                    max_bytes: None,
+                }]
+            }),
+            None => Vec::new(),
+        };
         if let Some(dir) = &build_state.shared.logs_dir {
             for (name, title) in [
                 (NATIVE_LOG_PREV_FILE, "native_log_prev"),
@@ -513,14 +541,25 @@ async fn diag_build<R: Runtime>(app: AppHandle<R>) -> Result<ReportPreview, Stri
 
         let mut sections = android_sections;
         if let Some(extra_fn) = &cfg.extra_sections {
-            sections.extend(extra_fn(&ctx));
+            match call_hook(|| extra_fn(&ctx)) {
+                Ok(list) => sections.extend(list),
+                Err(_) => sections.push(ReportSection {
+                    title: "extra_sections".to_owned(),
+                    body: "(read failed: panic)".to_owned(),
+                }),
+            }
         }
 
         let mut input = ReportInput::new(meta);
         input.max_bytes = cfg.max_report_bytes;
         input.home_override = cfg.home_override.clone();
         input.context = merged_context;
-        input.crash_extra = cfg.crash_extra.as_ref().map(|f| f(&ctx)).unwrap_or_default();
+        input.crash_extra = match cfg.crash_extra.as_ref() {
+            Some(f) => {
+                call_hook(|| f(&ctx)).unwrap_or_else(|_| vec!["(read failed: panic)".to_owned()])
+            }
+            None => Vec::new(),
+        };
         input.extra_logs = extra_logs;
         input.extra_sections = sections;
         input.device = device.clone();
@@ -546,7 +585,7 @@ async fn diag_build<R: Runtime>(app: AppHandle<R>) -> Result<ReportPreview, Stri
         let summary = cfg
             .summary_fn
             .as_ref()
-            .map(|f| f(&ctx, &initial.text))
+            .and_then(|f| call_hook(|| f(&ctx, &initial.text)).ok())
             .unwrap_or_default();
         let built = if !summary.trim().is_empty() {
             input.summary = Some(summary.clone());
@@ -938,6 +977,13 @@ mod tests {
         );
         let merged = merge_context_sections(Some("server: ok".into()), &sanitized).unwrap();
         assert_eq!(merged, "server: ok\nchat status: connected  user=alice");
+    }
+
+    #[test]
+    fn call_hook_isolates_panic() {
+        assert_eq!(call_hook(|| 42), Ok(42));
+        let err = call_hook::<(), _>(|| panic!("boom"));
+        assert_eq!(err, Err("panic".to_owned()));
     }
 
     #[test]

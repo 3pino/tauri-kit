@@ -40,13 +40,15 @@ object CrashHandler {
     @Volatile
     private var installed = false
 
+    @Volatile
+    private var stripBody = false
+
     private class DiagUncaughtHandler(
         private val previous: Thread.UncaughtExceptionHandler?,
         private val logsDir: File,
         private val appId: String,
         private val version: String,
         private val processTag: String?,
-        private val stripBody: Boolean,
     ) : Thread.UncaughtExceptionHandler {
         override fun uncaughtException(thread: Thread, throwable: Throwable) {
             if (inCrashHandler.get() != true) {
@@ -98,6 +100,11 @@ object CrashHandler {
         processTag: String? = null,
         stripBody: Boolean = false,
     ): Boolean {
+        if (stripBody) {
+            // Never downgrade stripBody back to false, and let a later strict caller (e.g.
+            // Fixplor's strip_crash_body(true)) tighten an earlier default installation.
+            CrashHandler.stripBody = true
+        }
         if (installed) return false
         val dir = logsDirFor(filesDir, appId) ?: return false
         val current = Thread.getDefaultUncaughtExceptionHandler()
@@ -107,7 +114,6 @@ object CrashHandler {
             appId = appId,
             version = version,
             processTag = processTag?.takeIf { it.isNotBlank() },
-            stripBody = stripBody,
         )
         Thread.setDefaultUncaughtExceptionHandler(wrapped)
         installed = true
@@ -118,6 +124,7 @@ object CrashHandler {
     @Synchronized
     internal fun resetForTest() {
         installed = false
+        stripBody = false
     }
 
     /** Detects a short process tag (e.g. `core` for `dev.pinohub.app:core`), or null for main. */

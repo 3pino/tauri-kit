@@ -90,16 +90,30 @@ impl LogRateLimiter {
             }
         }
 
-        // Prune expired dedup entries.
-        self.recent
-            .retain(|(_, ts)| now.duration_since(*ts) < self.config.dedup_window);
+        // Prune expired dedup entries from the front (entries stay sorted by last-seen time).
+        while let Some((_, ts)) = self.recent.front() {
+            if now.duration_since(*ts) >= self.config.dedup_window {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
 
-        let is_duplicate = self
+        if let Some(pos) = self
             .recent
             .iter()
-            .any(|((l, s, m), _)| *l == level && s == scope && m == message);
+            .position(|((l, s, m), _)| *l == level && s == scope && m == message)
+        {
+            // Refresh last-seen timestamp and move to back so continuous duplicates stay
+            // suppressed instead of leaking one body line every dedup_window.
+            if let Some((key, _)) = self.recent.remove(pos) {
+                self.recent.push_back((key, now));
+            }
+            self.suppressed = self.suppressed.saturating_add(1);
+            return RateDecision::Suppress;
+        }
 
-        if is_duplicate || self.window_count >= self.config.max_lines_per_window {
+        if self.window_count >= self.config.max_lines_per_window {
             self.suppressed = self.suppressed.saturating_add(1);
             return RateDecision::Suppress;
         }
@@ -357,8 +371,25 @@ mod tests {
                 }
             }
         }
-        assert!(emitted < 620, "emitted too many lines: {emitted}");
+        assert_eq!(emitted, 2, "expected only initial A and B lines, got {emitted}");
         assert!(summaries <= 4, "emitted too many summary lines: {summaries}");
+    }
+
+    #[test]
+    fn rate_limiter_suppresses_same_error_every_two_seconds() {
+        let base = Instant::now();
+        let mut limiter = LogRateLimiter::new(RateLimitConfig::default(), base);
+        let mut emitted = 0usize;
+        for step in 0..300u64 {
+            let now = base + Duration::from_secs(step * 2);
+            if matches!(
+                limiter.check(Level::Error, "net", "connection reset", now),
+                RateDecision::Emit { .. }
+            ) {
+                emitted += 1;
+            }
+        }
+        assert_eq!(emitted, 1, "repeating error every 2s should only emit once: {emitted}");
     }
 
     #[test]

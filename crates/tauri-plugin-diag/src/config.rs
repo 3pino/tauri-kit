@@ -72,7 +72,7 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            dedup_window: Duration::from_secs(2),
+            dedup_window: Duration::from_secs(10),
             recent_keys: 8,
             window: Duration::from_secs(10),
             max_lines_per_window: 60,
@@ -193,8 +193,8 @@ impl<R: Runtime> DiagConfig<R> {
             strip_crash_body: false,
             android_process_tag: None,
             android_notification_channels: Vec::new(),
-            max_report_bytes: diag_log::MAX_REPORT_BYTES,
-            log_excerpt_bytes: diag_log::DEFAULT_LOG_EXCERPT_BYTES,
+            max_report_bytes: diag_log::CLIPBOARD_SAFE_REPORT_BYTES,
+            log_excerpt_bytes: 256 * 1024,
             rate_limit: RateLimitConfig::default(),
             server_url: None,
             proxy_url: None,

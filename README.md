@@ -304,12 +304,12 @@ let builder = builder.plugin(tauri_plugin_diag::init(diag));
 
 `src-tauri/capabilities/*.json`: 権限 `diag:default` を追加します。Web 側は `@3pino/app-kit-web/diag` を使います。
 
-- `diag_build` で秘密を除去した本文を Rust 内に保持して `reportId` を返します。`diag_send`・`diag_save`・`diag_share` は `reportId` のみを受け取り、引数として任意の本文やパスを渡せません。`device` と `summary` も `===== app =====` に入ります。
+- `diag_build` で秘密を除去した本文を Rust 内に保持して `reportId` を返します。既定の上限は 384 KiB（UTF-16 で 40 万文字未満）で、主なログの最低量と異常終了の記録を優先して残します。`diag_send`・`diag_save`・`diag_share` は `reportId` のみを受け取り、引数として任意の本文やパスを渡せません。`device` と `summary` も `===== app =====` に入ります。
 - `diag_server_status` は `GET /pinohub/api/me` の `reports: true` を確認し、`diag_send` は Rust から `POST /pinohub/api/reports` へ送信します（リダイレクト不可、既定は `no_proxy`）。Pinohub のように SOCKS5 を通すアプリは `.proxy(|ctx| ...)` を渡します。
-- 書き込みは専用スレッドと上限付きのキューで行い、直近の複数キーの重複と過剰なログを抑止し、抑制の記録も間隔を伸ばします。アプリの終了時（`RunEvent::Exit` / `ExitRequested`）に flush します。
-- `DiagConfig` の各コールバックには `DiagHookContext`（`app` と `logs_dir`）が渡ります。`multi_process`・`logs_dir_override`・`write_filter`・`strip_crash_body`・`context`・`extra_logs`・`extra_sections`・`crash_extra`・`clear_extra`・`open_saved`・`android_process_tag`・`android_notification_channels` を差し込めます。
-- Fixplor のように本文やパスを残さないアプリは `.strip_crash_body(true)` と `.write_filter(...)` を併用します（panic・Android 異常終了・終了理由の説明から本文・位置・スタックを除きます）。
-- Android では専用の `DiagFileProvider`（`${applicationId}.diag.fileprovider`）で共有し、未捕捉例外の記録（`CrashHandler.install`、プロセス内のフラグで二重登録を防止）・サービスや別プロセスから書ける `NativeLog`（`native.log`）・アプリが独自セクションを登録する `DiagSections`・終了の理由（`ExitReasons`）・デバイスの状態（`DeviceState`）を提供します。裏のサービスのみで起動するプロセスでは `Application` で `CrashHandler.install` と `NativeLog.init` を呼びます。
+- 書き込みは専用スレッドと上限付きのキューで行い、直近の複数キーの重複（最後の出現時刻を更新して抑止）と過剰なログを抑止し、抑制の記録も間隔を伸ばします。アプリの終了時（`RunEvent::Exit` / `ExitRequested`）に flush します。
+- `DiagConfig` の各コールバックには `DiagHookContext`（`app` と `logs_dir`）が渡ります。`multi_process`・`logs_dir_override`・`write_filter`・`strip_crash_body`・`context`・`extra_logs`・`extra_sections`・`crash_extra`・`clear_extra`・`open_saved`・`android_process_tag`・`android_notification_channels` を差し込めます。レポート作成中のコールバックの panic は個別に隔離します。
+- Fixplor のように本文やパスを残さないアプリは `.strip_crash_body(true)` と `.write_filter(...)` を併用します（panic・Android 異常終了・終了理由の説明から本文・位置・スタックを除きます）。Android で先に `CrashHandler.install(..., stripBody = false)` が呼ばれていても、後からの `stripBody = true` が反映されます。
+- Android では専用の `DiagFileProvider`（`${applicationId}.diag.fileprovider`）で共有し、未捕捉例外の記録（`CrashHandler.install`、プロセス内のフラグで二重登録を防止）・サービスや別プロセスから書ける `NativeLog`（`native.log`、スタック付き、重複抑止と期間上限あり）・アプリが独自セクションを登録する `DiagSections`（別スレッドで項目ごとに既定 5 秒の時間上限付き）・終了の理由（`ExitReasons`）・デバイスの状態（`DeviceState`）を提供します。裏のサービスのみで起動するプロセスでは `Application` で `CrashHandler.install` と `NativeLog.init` を呼びます。
 - **権限の範囲**: `diag:default` はウィンドウ単位で `diag_write`・`diag_write_batch`・`diag_set_context`・`diag_build`・`diag_clear`・`diag_send` を許可します。同じ画面で信頼できないスクリプトやプラグイン（Disnans のプラグインなど）を読み込むアプリでは、そのコードも利用者の操作なしで読み取り・削除・送信ができ、`diag_write` と組み合わせて任意の行を含むレポートを送れる点に注意してください。
 
 ## 開発

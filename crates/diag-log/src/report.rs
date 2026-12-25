@@ -16,6 +16,10 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 /// Maximum report text size matching the 3pino Works Server limit (2 MiB).
 pub const MAX_REPORT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Default report size ceiling guaranteed to fit within Android's clipboard limit
+/// (~1 MB UTF-16) with wide margin: 384 KiB UTF-8 is always <= 393,216 UTF-16 code units.
+pub const CLIPBOARD_SAFE_REPORT_BYTES: usize = 384 * 1024;
+
 /// Minimum bytes reserved for the primary `log` section before trimming it below extra logs.
 const MIN_PRIMARY_LOG_BYTES: usize = 256 * 1024;
 
@@ -516,16 +520,14 @@ fn assemble_within_limit(
         text = render_sections(sections);
     }
 
-    // Phase 2: If still over budget, trim remaining KeepNewest sections (extra logs, crash, log).
+    // Phase 2: Trim TailEnd extra sections (indices 4..), then context (index 1), so the
+    // crash record and primary log floor survive oversized app sections.
     if text.len() > limit {
         let mut order: Vec<usize> = (4..sections.len())
-            .filter(|&i| sections[i].2 == TrimKind::KeepNewest)
+            .filter(|&i| sections[i].2 == TrimKind::TailEnd)
             .collect();
-        if sections.len() > 2 {
-            order.push(2);
-        }
-        if sections.len() > 3 {
-            order.push(3);
+        if sections.len() > 1 {
+            order.push(1);
         }
         for idx in order {
             if text.len() <= limit {
@@ -539,13 +541,14 @@ fn assemble_within_limit(
         }
     }
 
-    // Phase 3: Trim TailEnd extra sections, then context (index 1).
+    // Phase 3: Only if still over budget, trim crash (index 2) and primary log (index 3).
     if text.len() > limit {
-        let mut order: Vec<usize> = (4..sections.len())
-            .filter(|&i| sections[i].2 == TrimKind::TailEnd)
-            .collect();
-        if sections.len() > 1 {
-            order.push(1);
+        let mut order: Vec<usize> = Vec::new();
+        if sections.len() > 2 {
+            order.push(2);
+        }
+        if sections.len() > 3 {
+            order.push(3);
         }
         for idx in order {
             if text.len() <= limit {

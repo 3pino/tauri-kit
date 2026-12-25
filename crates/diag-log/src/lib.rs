@@ -19,7 +19,8 @@ pub use crash::{
 pub use redact::{current_home_dir, is_secrets_path, redact, redact_home, redact_with_home, REDACTED};
 pub use report::{
     build_report, export_filename, BuiltReport, ExtraLog, LogSource, ReportInput, ReportMeta,
-    ReportSection, ServerReportPayload, MAX_REPORT_BYTES, REPORT_SCHEMA_VERSION,
+    ReportSection, ServerReportPayload, CLIPBOARD_SAFE_REPORT_BYTES, MAX_REPORT_BYTES,
+    REPORT_SCHEMA_VERSION,
 };
 pub use store::{
     clear_logs_dir, clear_multi_dir, format_log_line, format_log_line_at, prune_multi_dir,

@@ -3,7 +3,9 @@ package dev.threepino.diag
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.io.PrintWriter
 import java.io.RandomAccessFile
+import java.io.StringWriter
 import java.nio.channels.FileLock
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -24,10 +26,13 @@ object NativeLog {
     const val LOCK_FILE = "native.lock"
     const val DEFAULT_MAX_BYTES = 512L * 1024L
     const val MAX_LINE_CHARS = 2000
+    const val MAX_STACK_CHARS = 4096
 
     private const val LOCK_TIMEOUT_MS = 200L
     private const val LOCK_POLL_MS = 10L
-    private const val DEDUP_WINDOW_MS = 2000L
+    private const val DEDUP_WINDOW_MS = 10_000L
+    private const val WINDOW_MS = 10_000L
+    private const val MAX_LINES_PER_WINDOW = 60
     private const val MAX_RECENT_KEYS = 8
 
     @Volatile private var logsDir: File? = null
@@ -35,8 +40,11 @@ object NativeLog {
     @Volatile private var maxFileBytes: Long = DEFAULT_MAX_BYTES
     @Volatile private var logcatTag: String = "3pino-diag"
 
-    private val lock = Any()
+    private val rateLock = Any()
+    private val fileLock = Any()
     private val recent = ArrayDeque<Pair<String, Long>>()
+    private var windowStartMs = Long.MIN_VALUE
+    private var windowCount = 0
     private var suppressed = 0
     private var lastSummaryMs = 0L
     private var backoffStep = 0
@@ -84,27 +92,77 @@ object NativeLog {
 
     fun e(scope: String, message: String, error: Throwable? = null) = write('E', scope, message, error)
 
-    /** Pure formatter matching `diag-log` ISO 8601 line format. */
+    /** Pure formatter matching `diag-log` ISO 8601 line format, with optional indented stack trace. */
     fun formatLine(
         epochMs: Long,
         level: Char,
         scope: String,
         processTag: String?,
         message: String,
+        stackTrace: String? = null,
     ): String {
         val ts = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(epochMs))
         val safeScope = scope.replace(Regex("[\\s\\[\\]]"), "_").take(64).ifEmpty { "native" }
         val procPart = if (!processTag.isNullOrBlank()) "[$processTag] " else ""
         val safeMsg = message.replace(Regex("[\\r\\n]+"), " ").take(MAX_LINE_CHARS)
-        return "$ts $level [$safeScope] $procPart$safeMsg\n"
+        val sb = StringBuilder()
+        sb.append("$ts $level [$safeScope] $procPart$safeMsg\n")
+        if (!stackTrace.isNullOrBlank()) {
+            val capped = if (stackTrace.length > MAX_STACK_CHARS) {
+                stackTrace.take(MAX_STACK_CHARS) + "\n...(truncated)"
+            } else {
+                stackTrace.trimEnd('\r', '\n')
+            }
+            for (line in capped.lineSequence()) {
+                sb.append("  ").append(line).append('\n')
+            }
+        }
+        return sb.toString()
     }
 
-    private fun checkRateLimit(key: String, nowMs: Long): Pair<Boolean, Int> {
-        synchronized(lock) {
+    internal fun formatStackTrace(error: Throwable, maxChars: Int = MAX_STACK_CHARS): String {
+        val fromAndroid = runCatching { Log.getStackTraceString(error) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+        val raw = fromAndroid ?: run {
+            val sw = StringWriter()
+            error.printStackTrace(PrintWriter(sw))
+            sw.toString()
+        }
+        return if (raw.length > maxChars) {
+            raw.take(maxChars) + "\n...(truncated)"
+        } else {
+            raw.trimEnd('\r', '\n')
+        }
+    }
+
+    internal fun checkRateLimit(key: String, nowMs: Long): Pair<Boolean, Int> {
+        synchronized(rateLock) {
+            if (windowStartMs == Long.MIN_VALUE || nowMs - windowStartMs >= WINDOW_MS) {
+                windowStartMs = nowMs
+                windowCount = 0
+                if (suppressed == 0 && lastSummaryMs != 0L) {
+                    val interval = backoffMs[backoffStep.coerceAtMost(backoffMs.lastIndex)]
+                    if (nowMs - lastSummaryMs >= interval) {
+                        backoffStep = 0
+                        lastSummaryMs = 0L
+                    }
+                }
+            }
+
             while (recent.isNotEmpty() && nowMs - recent.first().second >= DEDUP_WINDOW_MS) {
                 recent.removeFirst()
             }
-            if (recent.any { it.first == key }) {
+            val existingIdx = recent.indexOfFirst { it.first == key }
+            if (existingIdx >= 0) {
+                // Refresh last-seen timestamp and move to back so continuous duplicates stay
+                // suppressed instead of emitting one body line every dedup window.
+                recent.removeAt(existingIdx)
+                recent.addLast(key to nowMs)
+                suppressed++
+                return false to 0
+            }
+            if (windowCount >= MAX_LINES_PER_WINDOW) {
                 suppressed++
                 return false to 0
             }
@@ -117,12 +175,10 @@ object NativeLog {
                     lastSummaryMs = nowMs
                     if (backoffStep + 1 < backoffMs.size) backoffStep++
                 }
-            } else if (lastSummaryMs != 0L && nowMs - lastSummaryMs >= backoffMs[backoffStep.coerceAtMost(backoffMs.lastIndex)]) {
-                backoffStep = 0
-                lastSummaryMs = 0L
             }
             if (recent.size >= MAX_RECENT_KEYS) recent.removeFirst()
             recent.addLast(key to nowMs)
+            windowCount++
             return true to summaryCount
         }
     }
@@ -145,47 +201,50 @@ object NativeLog {
         val (emit, suppressedBefore) = checkRateLimit("$level|$scope|$fullMessage", nowMs)
         if (!emit) return
 
+        val stack = if (error != null) formatStackTrace(error) else null
         val chunk = buildString {
             if (suppressedBefore > 0) {
                 append(formatLine(nowMs, 'W', "diag", processTag, "suppressed $suppressedBefore repeated log lines"))
             }
-            append(formatLine(nowMs, level, scope, processTag, fullMessage))
+            append(formatLine(nowMs, level, scope, processTag, fullMessage, stack))
         }
         appendRaw(dir, chunk)
     }
 
     private fun appendRaw(dir: File, chunk: String) {
-        runCatching {
-            if (!dir.exists()) dir.mkdirs()
-            val lockFile = File(dir, LOCK_FILE)
-            val current = File(dir, CURRENT_FILE)
-            val previous = File(dir, PREVIOUS_FILE)
-            RandomAccessFile(lockFile, "rw").use { raf ->
-                val channel = raf.channel
-                val deadline = System.currentTimeMillis() + LOCK_TIMEOUT_MS
-                var fl: FileLock? = null
-                while (fl == null && System.currentTimeMillis() < deadline) {
-                    fl = runCatching { channel.tryLock() }.getOrNull()
-                    if (fl == null) runCatching { Thread.sleep(LOCK_POLL_MS) }
-                }
-                if (fl == null) return
-                try {
-                    if (current.isFile && current.length() + chunk.toByteArray(Charsets.UTF_8).size > maxFileBytes) {
-                        previous.delete()
-                        current.renameTo(previous)
+        synchronized(fileLock) {
+            runCatching {
+                if (!dir.exists()) dir.mkdirs()
+                val lockFile = File(dir, LOCK_FILE)
+                val current = File(dir, CURRENT_FILE)
+                val previous = File(dir, PREVIOUS_FILE)
+                RandomAccessFile(lockFile, "rw").use { raf ->
+                    val channel = raf.channel
+                    val deadline = System.currentTimeMillis() + LOCK_TIMEOUT_MS
+                    var fl: FileLock? = null
+                    while (fl == null && System.currentTimeMillis() < deadline) {
+                        fl = runCatching { channel.tryLock() }.getOrNull()
+                        if (fl == null) runCatching { Thread.sleep(LOCK_POLL_MS) }
                     }
-                    current.appendText(chunk, Charsets.UTF_8)
-                } finally {
-                    runCatching { fl.release() }
+                    if (fl == null) return
+                    try {
+                        if (current.isFile && current.length() + chunk.toByteArray(Charsets.UTF_8).size > maxFileBytes) {
+                            previous.delete()
+                            current.renameTo(previous)
+                        }
+                        current.appendText(chunk, Charsets.UTF_8)
+                    } finally {
+                        runCatching { fl.release() }
+                    }
                 }
             }
         }
     }
 
     /** Reads `native.1.log` then `native.log` (oldest first). Raw; redact before displaying/sending. */
-    fun read(): String {
+    fun read(): String = synchronized(fileLock) {
         val dir = logsDir ?: return ""
-        return runCatching {
+        runCatching {
             listOf(File(dir, PREVIOUS_FILE), File(dir, CURRENT_FILE))
                 .filter { it.isFile }
                 .joinToString("") { it.readText(Charsets.UTF_8) }
@@ -194,16 +253,20 @@ object NativeLog {
 
     /** Deletes `native.log` and `native.1.log` and resets rate-limit state. */
     fun clear() {
-        synchronized(lock) {
+        synchronized(rateLock) {
             recent.clear()
+            windowStartMs = Long.MIN_VALUE
+            windowCount = 0
             suppressed = 0
             lastSummaryMs = 0L
             backoffStep = 0
         }
-        val dir = logsDir ?: return
-        runCatching {
-            File(dir, PREVIOUS_FILE).delete()
-            File(dir, CURRENT_FILE).delete()
+        synchronized(fileLock) {
+            val dir = logsDir ?: return
+            runCatching {
+                File(dir, PREVIOUS_FILE).delete()
+                File(dir, CURRENT_FILE).delete()
+            }
         }
     }
 }
