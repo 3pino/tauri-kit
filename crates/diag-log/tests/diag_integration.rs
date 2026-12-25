@@ -416,9 +416,11 @@ fn panic_hook_records_calls_previous_and_survives_io_error() {
         include_body: true,
     });
 
-    let res = std::panic::catch_unwind(|| {
+    // on a thread that goes on: this one installed the hook, so its own panics count as ending the process
+    let res = std::thread::spawn(|| {
         panic!("boom password=hunter2");
-    });
+    })
+    .join();
     assert!(res.is_err());
     assert!(prev_called.load(Ordering::SeqCst), "previous hook must run");
 

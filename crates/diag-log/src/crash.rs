@@ -19,6 +19,7 @@ use std::io;
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Condvar, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 /// Default maximum size of `crash.log` (64 KiB).
@@ -29,8 +30,8 @@ pub const DEFAULT_CRASH_MAX_ENTRIES: usize = 5;
 const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
 // how long the `format_panic_info` functions wait for the symbols of a backtrace
 const BACKTRACE_FORMAT_TIMEOUT: Duration = Duration::from_millis(500);
-// How long a panic that ends the process waits for backtraces, on the thread that panicked (often the screen
-// thread). The first symbol resolution in a process can take a few seconds on a slow or busy device.
+// How long a panic that ends the process waits for backtraces, on the thread that panicked (often the one that
+// runs the app). The first symbol resolution in a process can take a few seconds on a slow or busy device.
 const BACKTRACE_BEFORE_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 // adding a backtrace can wait longer for `crash.lock` than a caller's thread should
 const BACKTRACE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -95,17 +96,20 @@ impl PanicHookOptions {
 /// and then calls the previously installed panic hook.
 ///
 /// The backtrace is added to the entry once its symbols are resolved, which can take seconds the first time.
-/// A thread that goes on after the panic (a tokio task, a spawned thread) does not wait for that: another
-/// thread adds it. A panic that ends the process (on the main thread, with `panic = "abort"`, or one that
-/// cannot unwind) waits for it, for up to 3 s.
+/// After a panic in a thread that goes on (a tokio task, a spawned thread), that thread does not wait: another
+/// one adds it. A panic that ends the process waits for it, for up to 3 s: one on the thread that called this
+/// function or on `main`, with `panic = "abort"`, or one that cannot unwind. So call this from the thread that
+/// runs the app, as a Tauri `setup` does.
 ///
 /// Recording errors and re-entrant panics are silently ignored. Because Rust aborts if a panic
 /// hook itself panics, all internal operations are non-panicking.
 pub fn install_panic_hook(options: PanicHookOptions) {
     let prev = panic::take_hook();
+    // on Android, Tauri runs the app on an unnamed thread and aborts when a panic unwinds it
+    let app_thread = std::thread::current().id();
     panic::set_hook(Box::new(move |info| {
         let backtrace = record_panic_safely(&options, info);
-        if ends_the_process(info) {
+        if ends_the_process(info, app_thread) {
             if let Some(backtrace) = backtrace {
                 backtrace.add_on_its_own_thread();
             }
@@ -132,10 +136,12 @@ pub fn wait_for_backtraces(timeout: Duration) -> bool {
 }
 
 /// Whether the process goes away with this panic, so that nothing more happens once the hook returns.
-fn ends_the_process(info: &PanicHookInfo<'_>) -> bool {
+fn ends_the_process(info: &PanicHookInfo<'_>, app_thread: ThreadId) -> bool {
+    let thread = std::thread::current();
     cfg!(panic = "abort")
-        // unwinding out of `main` ends the process
-        || std::thread::current().name() == Some("main")
+        // unwinding out of the thread that runs the app ends the process
+        || thread.id() == app_thread
+        || thread.name() == Some("main")
         // std runs the hook once more with one of these before it aborts, e.g. for a panic at an FFI boundary
         || panic_message(info).is_some_and(|message| {
             message.starts_with("panic in a function that cannot unwind")

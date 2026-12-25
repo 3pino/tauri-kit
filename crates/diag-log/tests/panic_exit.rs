@@ -12,6 +12,7 @@ fn main() {
         Ok(mode) => child(&mode),
         Err(_) => {
             check("main", 1);
+            check("app thread", 1);
             // the panic and the one std raises because it cannot unwind: both get a backtrace
             check("ffi", 2);
             println!("test a_panic_that_ends_the_process_records_its_backtrace ... ok");
@@ -21,18 +22,35 @@ fn main() {
 
 fn child(mode: &str) {
     let logs = std::env::var_os(LOGS).expect("logs dir");
-    diag_log::install_panic_hook(PanicHookOptions::new(logs, "child", "0.0.0"));
-    if mode == "main" {
-        panic!("main thread boom");
-    }
-    // a panic in a spawned thread that cannot unwind out of `extern "C"`: std runs the hook again and aborts
+    let options = PanicHookOptions::new(logs, "child", "0.0.0");
+    let install = move || diag_log::install_panic_hook(options);
+    // a panic that cannot unwind out of `extern "C"`: std runs the hook again and aborts
     extern "C" fn boundary() {
         panic!("ffi boom");
     }
-    let thread = std::thread::spawn(|| {
-        boundary();
-    });
-    let _ = thread.join();
+    match mode {
+        "main" => {
+            install();
+            panic!("main thread boom");
+        }
+        // as Tauri does on Android: the app is set up and runs on an unnamed thread, and aborts when a panic
+        // unwinds it
+        "app thread" => {
+            let app = std::thread::spawn(move || {
+                install();
+                let _ = std::panic::catch_unwind(|| panic!("app thread boom"));
+                std::process::abort();
+            });
+            let _ = app.join();
+        }
+        _ => {
+            install();
+            let thread = std::thread::spawn(|| {
+                boundary();
+            });
+            let _ = thread.join();
+        }
+    }
 }
 
 fn check(mode: &str, entries: usize) {
