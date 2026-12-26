@@ -68,6 +68,7 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
     #[cfg(any(windows, target_os = "linux"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::set_work,
+        commands::set_keep,
         commands::set_hooks,
         commands::finish_hook,
         commands::desktop::status,
@@ -80,6 +81,7 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
     #[cfg(not(any(windows, target_os = "linux")))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         commands::set_work,
+        commands::set_keep,
         commands::set_hooks,
         commands::finish_hook,
     ]);
@@ -120,7 +122,23 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
                     label,
                     event: WindowEvent::Destroyed,
                     ..
-                } => update.0.forget_window(label),
+                } => {
+                    update.0.forget_window(label);
+                    #[cfg(target_os = "linux")]
+                    update.0.window_destroyed(label);
+                }
+                #[cfg(target_os = "linux")]
+                RunEvent::WindowEvent {
+                    label,
+                    event: WindowEvent::Focused(focused),
+                    ..
+                } => update.0.window_changed(label, *focused),
+                #[cfg(target_os = "linux")]
+                RunEvent::WindowEvent {
+                    label,
+                    event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
+                    ..
+                } => update.0.window_changed(label, false),
                 RunEvent::Ready => {
                     update.0.store.started();
                     #[cfg(any(windows, target_os = "linux"))]

@@ -11,6 +11,11 @@ class PinohubWaitTest {
   }
 
   @Test
+  fun aHeldDownloadIsItsOwnStep() {
+    assertEquals(Step.Downloaded, PinohubWait.step("downloaded", "", 0))
+  }
+
+  @Test
   fun installingEndsTheWait() {
     assertEquals(Step.Installing, PinohubWait.step("installing", "", 0))
     assertEquals(Step.Installing, PinohubWait.step("done", "", 0))

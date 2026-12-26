@@ -5,9 +5,13 @@
 //! The values are read from the window once it stops changing, not taken from the plugin's cache: that follows every
 //! event, and can hold the size of a full screen or a maximized window as the window's own. They are written in the
 //! plugin's format, after the plugin's own write at exit, and the plugin restores from them at the next start.
+//!
+//! Until the window is first shown, GTK reports what it was made with. Without an entry from an earlier run, the one the
+//! plugin writes of such a window is taken out, so that the next start places the window as configured.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
@@ -147,6 +151,15 @@ fn write(path: &Path, record: Record) -> io::Result<()> {
     app_paths::fs::atomic_write(path, &serde_json::to_vec_pretty(&entries)?)
 }
 
+/// Takes the main window's entry out of the file. Other entries stay
+fn forget(path: &Path) -> io::Result<()> {
+    let mut entries = entries(path);
+    if entries.remove(MAIN_WINDOW).is_none() {
+        return Ok(());
+    }
+    app_paths::fs::atomic_write(path, &serde_json::to_vec_pretty(&entries)?)
+}
+
 /// Calls `settled` each time the changes stop for `delay`. Returns when nothing can send one any more
 fn settle(changes: Receiver<()>, delay: Duration, mut settled: impl FnMut()) {
     while changes.recv().is_ok() {
@@ -164,6 +177,8 @@ fn settle(changes: Receiver<()>, delay: Duration, mut settled: impl FnMut()) {
 struct Keeper {
     changed: Sender<()>,
     record: Mutex<Option<Record>>,
+    /// The file had the window's entry, or the window has been on screen
+    known: AtomicBool,
 }
 
 impl Keeper {
@@ -197,12 +212,30 @@ fn look<R: Runtime>(window: &Window<R>, closing: bool) -> tauri::Result<Look> {
     })
 }
 
+/// Notes that the main window has been on screen
+fn note_shown<R: Runtime>(app: &AppHandle<R>) {
+    let Some(keeper) = app.try_state::<Keeper>() else {
+        return;
+    };
+    let visible = || app.get_webview_window(MAIN_WINDOW).is_some_and(|w| w.is_visible().unwrap_or(false));
+    if !keeper.known.load(Ordering::Relaxed) && visible() {
+        keeper.known.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Writes the main window as it is now, or what was kept of it. Called on the main thread only, where the window
 /// answers at once
 fn keep<R: Runtime>(app: &AppHandle<R>, closing: bool) {
     let Some(keeper) = app.try_state::<Keeper>() else {
         return;
     };
+    note_shown(app);
+    if !keeper.known.load(Ordering::Relaxed) {
+        if let Some(Err(e)) = state_file(app).map(|path| forget(&path)) {
+            eprintln!("window state: cannot take out a window never shown: {e}");
+        }
+        return;
+    }
     let now = app.get_webview_window(MAIN_WINDOW).and_then(|window| look(&window.as_ref().window(), closing).ok());
     let record = {
         let mut record = keeper.record();
@@ -223,7 +256,7 @@ pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("window-state-keeper")
         .setup(|app, _api| {
             let (changed, changes) = channel();
-            app.manage(Keeper { changed, record: Mutex::default() });
+            app.manage(Keeper { changed, record: Mutex::default(), known: AtomicBool::new(false) });
             let app = app.clone();
             std::thread::spawn(move || {
                 settle(changes, SETTLED, move || {
@@ -243,9 +276,12 @@ pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
             };
             let app = window.app_handle().clone();
             // Before the first change: what the plugin restored from, or else the window as it was made
-            let first = state_file(&app)
-                .and_then(|path| read(&path))
-                .or_else(|| kept(None, &look(&window, true).ok()?));
+            let saved = state_file(&app).and_then(|path| read(&path));
+            if saved.is_some() {
+                keeper.known.store(true, Ordering::Relaxed);
+            }
+            note_shown(&app);
+            let first = saved.or_else(|| kept(None, &look(&window, true).ok()?));
             {
                 let mut record = keeper.record();
                 *record = record.or(first);
@@ -253,8 +289,10 @@ pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
             let changed = keeper.changed.clone();
             window.on_window_event(move |event| match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                    note_shown(&app);
                     let _ = changed.send(());
                 }
+                WindowEvent::Focused(true) => note_shown(&app),
                 // At once: the app may end right after, and the window may be gone when the changes settle
                 WindowEvent::CloseRequested { .. } => keep(&app, true),
                 _ => {}
@@ -354,6 +392,20 @@ mod tests {
         std::fs::write(&path, written.to_string()).unwrap();
         write(&path, usual()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), written.to_string());
+    }
+
+    #[test]
+    fn the_entry_of_a_window_never_shown_is_taken_out_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window-state.json");
+        // No file: nothing is made
+        forget(&path).unwrap();
+        assert!(!path.exists());
+
+        std::fs::write(&path, json!({"main": {"width": 1200}, "other": {"width": 1}}).to_string()).unwrap();
+        forget(&path).unwrap();
+        let left: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(left, json!({"other": {"width": 1}}));
     }
 
     #[test]

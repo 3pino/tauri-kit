@@ -161,6 +161,7 @@ impl<R: Runtime> Shared<R> {
             geometry,
             saving,
             interrupting,
+            |owner| matches!(owner, Owner::Window(label) if self.hooks.keeps(label)),
             &self.log,
         )
         .await;

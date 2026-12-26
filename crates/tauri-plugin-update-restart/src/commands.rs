@@ -22,6 +22,17 @@ pub(crate) fn set_work<R: Runtime>(
     update.0.works.set_window(webview.label(), kind, active);
 }
 
+/// Whether this webview holds what must not be lost (`keep`): while it does, the app does not close without the
+/// answer of its save hook, however late.
+#[tauri::command]
+pub(crate) fn set_keep<R: Runtime>(
+    webview: Webview<R>,
+    update: State<'_, UpdateRestart<R>>,
+    active: bool,
+) {
+    update.0.hooks.set_keep(webview.label(), active);
+}
+
 #[derive(Debug, Serialize)]
 pub struct Restore {
     /// This start brings back the app that quit for an update
@@ -49,6 +60,10 @@ pub(crate) fn set_hooks<R: Runtime>(
         .hooks
         .register(webview.label(), save, interrupt, send);
     let Saved { state, keep } = update.0.store.take_window(webview.label());
+    if keep.is_some() {
+        // Before the webview says so itself
+        update.0.hooks.set_keep(webview.label(), true);
+    }
     Restore {
         restored: update.0.store.launch().is_some(),
         state,
@@ -56,6 +71,8 @@ pub(crate) fn set_hooks<R: Runtime>(
     }
 }
 
+/// The answer to a request of `set_hooks`. `keep_failed` names what must not be lost and could not be saved: the app
+/// then does not close.
 #[tauri::command]
 pub(crate) fn finish_hook<R: Runtime>(
     webview: Webview<R>,
@@ -63,10 +80,15 @@ pub(crate) fn finish_hook<R: Runtime>(
     id: u64,
     saved: Option<Saved>,
     error: Option<String>,
+    keep_failed: Option<String>,
 ) -> Result<(), String> {
-    let answer = match error {
-        Some(error) => Err(error),
-        None => Ok(saved.unwrap_or_default()),
+    let answer = match (keep_failed, error) {
+        (Some(what), _) => {
+            update.0.hooks.set_keep(webview.label(), true);
+            Err(format!("cannot save what must not be lost: {what}"))
+        }
+        (None, Some(error)) => Err(error),
+        (None, None) => Ok(saved.unwrap_or_default()),
     };
     if update.0.hooks.finish(webview.label(), id, answer) {
         Ok(())

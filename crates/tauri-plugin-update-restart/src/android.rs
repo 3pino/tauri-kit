@@ -57,6 +57,9 @@ impl<R: Runtime> Shared<R> {
         // which the user makes by opening the app, to open none
         let windows = Some(windows).filter(|windows| !windows.is_empty());
         let saved = self.save_now(windows).await;
+        if let Err(e) = &saved {
+            self.log.warn(&e.detail());
+        }
         self.store.reopen();
         self.works.cancel(Purpose::Prepare);
         saved.map(|()| PrepareOutcome::Ready)
