@@ -9,12 +9,12 @@ use serde::Serialize;
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Runtime, Window};
 
-use crate::hooks::{Hook, HookPhase, Owner, SAVE_TIMEOUT, SaveError, save_and_interrupt};
-use crate::protocol::Status;
-use crate::restore::{Geometry, Saved};
+use crate::hooks::{SAVE_TIMEOUT, SaveError};
+use crate::protocol::{PrepareOutcome, Status};
+use crate::restore::Geometry;
 use crate::server::{self, App};
-use crate::state::{Shared, UpdateRestart, lock, now_ms};
-use crate::work::{Phase, Purpose, Refusal, Snapshot, Works};
+use crate::state::{Shared, UpdateRestart, lock};
+use crate::work::{Purpose, Refusal, Snapshot, Works};
 
 /// How long the event loop has to quit or restart before the process is made to. With saving and interrupting, this
 /// stays within the time that `client::exit` waits (asserted there)
@@ -29,18 +29,6 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// How long until dpkg is asked again about a package that is not set up
 #[cfg(target_os = "linux")]
 const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
-
-/// The outcome of `prepare`.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "result", rename_all = "camelCase")]
-pub enum PrepareOutcome {
-    /// Saved and interrupted: the installer may run now
-    Ready,
-    /// Work that was not confirmed is in progress: ask the user, then prepare again with `status.mark`
-    Confirm { status: Status },
-    /// The app is already quitting or restarting
-    Busy,
-}
 
 /// The outcome of `restart`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -175,18 +163,6 @@ fn apply_geometry<R: Runtime>(
     Ok(())
 }
 
-/// A hook that runs on a thread of its own.
-fn blocking<T: Send + 'static>(
-    run: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> Hook<T> {
-    Box::pin(async move {
-        match tokio::task::spawn_blocking(run).await {
-            Ok(result) => result,
-            Err(e) => Err(e.to_string()),
-        }
-    })
-}
-
 impl<R: Runtime> Shared<R> {
     /// Listens for requests, and on Linux watches for a new executable.
     pub(crate) fn start(self: &Arc<Self>) {
@@ -231,19 +207,7 @@ impl<R: Runtime> Shared<R> {
     }
 
     fn status_now(&self) -> Status {
-        let mut status = Status {
-            app_id: self.app_id.clone(),
-            version: self.app.package_info().version.to_string(),
-            pid: std::process::id(),
-            exe: self.exe.clone(),
-            window_visible: self.window_visible(),
-            work: Vec::new(),
-            mark: String::new(),
-            replaced: self.executable_replaced(),
-            closing: self.works.phase() != Phase::Running,
-        };
-        self.works.snapshot().apply(&mut status);
-        status
+        self.status_of(self.window_visible(), self.executable_replaced())
     }
 
     fn status_with(&self, snapshot: Snapshot) -> Status {
@@ -278,27 +242,6 @@ impl<R: Runtime> Shared<R> {
         }
     }
 
-    fn save_hooks_now(&self) -> Vec<(Owner, Hook<Saved>)> {
-        let mut hooks = self.hooks.hooks(HookPhase::Save);
-        for (name, hook) in lock(&self.save_hooks).iter() {
-            let (app, hook) = (self.app.clone(), hook.clone());
-            hooks.push((Owner::Rust(name.clone()), blocking(move || hook(&app))));
-        }
-        hooks
-    }
-
-    fn interrupt_hooks_now(&self) -> Vec<(Owner, Hook<()>)> {
-        let mut hooks: Vec<(Owner, Hook<()>)> = Vec::new();
-        for (owner, answer) in self.hooks.hooks(HookPhase::Interrupt) {
-            hooks.push((owner, Box::pin(async move { answer.await.map(|_| ()) })));
-        }
-        for (i, hook) in lock(&self.interrupt_hooks).iter().enumerate() {
-            let (app, hook) = (self.app.clone(), hook.clone());
-            hooks.push((Owner::Rust(i.to_string()), blocking(move || hook(&app))));
-        }
-        hooks
-    }
-
     /// Saves and interrupts, before closing for `purpose`.
     async fn save(&self, purpose: Purpose) -> Result<(), SaveError> {
         // Saving again after `prepare`: the installer hid them
@@ -322,19 +265,7 @@ impl<R: Runtime> Shared<R> {
                 .map(|(label, _)| label.clone())
                 .collect();
         }
-        let saving = self.save_hooks_now();
-        let interrupting = self.interrupt_hooks_now();
-        let saved = save_and_interrupt(
-            &self.store,
-            now_ms(),
-            geometry,
-            saving,
-            interrupting,
-            &self.log,
-        )
-        .await;
-        self.hooks.forget_waiting();
-        saved
+        self.save_now(geometry).await
     }
 
     /// Saves and interrupts, then quits or restarts (`prepare` stays). On a task of its own, so that it goes on when
@@ -463,7 +394,7 @@ impl<R: Runtime> Shared<R> {
     fn may_restart(&self) -> bool {
         self.holds.load(std::sync::atomic::Ordering::SeqCst) == 0
             && lock(&self.desktop.self_restart).allowed(std::time::Instant::now())
-            && self.works.phase() == Phase::Running
+            && self.works.phase() == crate::work::Phase::Running
             && self.works.check(None).is_ok()
     }
 

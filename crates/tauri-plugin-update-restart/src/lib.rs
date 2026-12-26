@@ -2,13 +2,16 @@
 //! and interrupting before quitting, restoring afterwards. Pinohub asks running apps with [`client`]; the app's own
 //! update button uses the commands.
 //!
+//! On Android nothing quits the app: it saves and interrupts, and the install replaces it. Pinohub asks through the
+//! content provider of the Android library (`android/`), whose Kotlin also answers the webview's `status` and
+//! `prepare`.
+//!
 //! ```ignore
 //! // after the single-instance and window-state plugins
 //! let builder = builder.plugin(tauri_plugin_update_restart::init("disnans"));
 //! ```
 //!
-//! Add `update-restart:default` to `src-tauri/capabilities/*.json`. On Android, work and hooks are accepted and nothing
-//! else happens yet.
+//! Add `update-restart:default` to `src-tauri/capabilities/*.json`.
 
 // Other targets keep the Rust API without the endpoint and restarting
 #![cfg_attr(
@@ -16,6 +19,8 @@
     allow(dead_code, unused_imports)
 )]
 
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod android;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod client;
 mod commands;
@@ -40,10 +45,15 @@ use tauri::plugin::{Builder, TauriPlugin};
 use tauri::webview::PageLoadEvent;
 use tauri::{Manager, RunEvent, Runtime, WindowEvent};
 
+#[cfg(not(target_os = "android"))]
+use logging::Log;
+
 #[cfg(any(windows, target_os = "linux"))]
-pub use desktop::{InstallOutcome, PrepareOutcome, RestartOutcome};
+pub use desktop::{InstallOutcome, RestartOutcome};
 #[cfg(any(windows, target_os = "linux"))]
 pub use hooks::SaveError;
+#[cfg(any(windows, target_os = "linux"))]
+pub use protocol::PrepareOutcome;
 pub use protocol::{Status, Work, WorkKind};
 pub use restore::{RestoredWindow, Saved};
 pub use state::{RestartHold, UpdateRestart, UpdateRestartExt, WorkGuard};
@@ -73,7 +83,7 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
         commands::set_hooks,
         commands::finish_hook,
     ]);
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "android"))]
     let builder = builder.on_window_ready(|window| {
         if let Some(update) = window.try_state::<UpdateRestart<R>>() {
             update.0.restore_window(&window);
@@ -81,10 +91,16 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
     });
     builder
         .setup(move |app, _api| {
-            let shared = Arc::new(Shared::new(app.clone(), app_id));
+            #[cfg(not(target_os = "android"))]
+            let (restore_file, log) = (state::restore_file(&app_id), Log::of_app(&app_id));
+            #[cfg(target_os = "android")]
+            let (restore_file, log) = android::register(&_api, &app_id)?;
+            let shared = Arc::new(Shared::new(app.clone(), app_id, restore_file, log));
             app.manage(UpdateRestart(shared.clone()));
             #[cfg(any(windows, target_os = "linux"))]
             shared.start();
+            #[cfg(target_os = "android")]
+            android::attach(shared);
             Ok(())
         })
         .on_page_load(|webview, payload| {

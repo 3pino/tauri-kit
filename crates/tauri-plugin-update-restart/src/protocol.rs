@@ -96,6 +96,18 @@ pub struct Status {
     pub closing: bool,
 }
 
+/// The outcome of `prepare`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "result", rename_all = "camelCase")]
+pub enum PrepareOutcome {
+    /// Saved and interrupted: the installer may run now
+    Ready,
+    /// Work that was not confirmed is in progress: ask the user, then prepare again with `status.mark`
+    Confirm { status: Status },
+    /// The app is already quitting, restarting or preparing
+    Busy,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "camelCase")]
 pub enum Command {
@@ -163,6 +175,24 @@ mod tests {
         assert_eq!(line, r#"{"v":1,"cmd":"exit","confirmed":"a:1"}"#);
         let request: Request = serde_json::from_str(r#"{"v":1,"cmd":"status"}"#).unwrap();
         assert_eq!(request.command, Command::Status);
+    }
+
+    /// Android's Kotlin names the kinds too, for the work of its native parts
+    #[test]
+    fn a_kind_is_the_same_in_kotlin() {
+        let kotlin = include_str!("../android/src/main/java/dev/threepino/updaterestart/Work.kt");
+        for kind in [
+            WorkKind::Call,
+            WorkKind::Send,
+            WorkKind::Transfer,
+            WorkKind::Files,
+            WorkKind::Download,
+            WorkKind::Unsaved,
+            WorkKind::Display,
+        ] {
+            let entry = format!("(\"{}\", \"{}\")", kind.id(), kind.label());
+            assert!(kotlin.contains(&entry), "{entry}");
+        }
     }
 
     #[test]

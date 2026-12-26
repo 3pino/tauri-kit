@@ -16,7 +16,7 @@
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
 | [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
-| [`tauri-plugin-update-restart`](crates/tauri-plugin-update-restart) | デスクトップで、更新のためにアプリを保存して終了し、新しい版で元の状態に戻す。Pinohub が終了を依頼する |
+| [`tauri-plugin-update-restart`](crates/tauri-plugin-update-restart) | 更新のためにアプリを保存して終了（Android は中断）し、新しい版で元の状態に戻す。Pinohub が依頼する |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -340,7 +340,7 @@ let builder = builder.plugin(tauri_plugin_diag::init(diag));
 
 ## tauri-plugin-update-restart の使い方
 
-Linux・Windows のアプリが、更新のときに保存して終了し、新しい版で元の状態に戻ります。通話などの作業の途中のときだけ、確認を求めます。
+Linux・Windows のアプリが、更新のときに保存して終了し、新しい版で元の状態に戻ります。通話などの作業の途中のときだけ、確認を求めます。Android のアプリは、保存して中断し、インストールで入れ替わります（[Android](#android)）。
 
 `src-tauri/Cargo.toml`:
 
@@ -348,7 +348,7 @@ Linux・Windows のアプリが、更新のときに保存して終了し、新�
 tauri-plugin-update-restart = { git = "https://github.com/3pino/tauri-kit", tag = "<タグ>" }
 ```
 
-`src-tauri/src/lib.rs`: 単一インスタンスとウィンドウの状態のプラグインの後に `.plugin(tauri_plugin_update_restart::init("myapp"))` を足します（Android では何もしません）。`src-tauri/capabilities/*.json` に権限 `update-restart:default` を足します。
+`src-tauri/src/lib.rs`: 単一インスタンスとウィンドウの状態のプラグインの後に `.plugin(tauri_plugin_update_restart::init("myapp"))` を足します（Android も同じ）。`src-tauri/capabilities/*.json` に権限 `update-restart:default` を足します。
 
 ### 作業の登録と保存（Rust）
 
@@ -408,6 +408,39 @@ match client::exit("fixplor", Some(&status.mark)).await? {
 - `status.exe` がインストール先と違うアプリ（開発中のもの）は、終了させません
 - 自分のインストールの間は `hold_restart()` のガードを持ち、途中で再起動しないようにします
 - 依頼できるのは同じユーザーだけです。管理者として実行中の Windows のアプリにも届きます
+
+### Android
+
+Android ではアプリを終了させず、保存して中断します（`prepare`）。アプリは、インストールで入れ替わるまで動き続けます。Kotlin のライブラリ（`android/`）は tauri が組み込み、マニフェストに provider（`<applicationId>.updaterestart`）を足します。provider が答えるのは、本物の Pinohub（パッケージ名と署名の証明書）のみです。
+
+- 作業の登録と、保存・中断のフックは、PC と同じ Rust の API と JS のコマンドです。ウィンドウの大きさなどは保存しません
+- JS のコマンドは `set_work`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
+- アプリ内の更新ボタン: 確認 → `prepare` → `tauri-plugin-apk-updater` の `download_and_install`（Pinohub に依頼します。無ければシステムのインストーラー）
+- 更新しなかった場合、`prepare` で保存した `keep` が戻るのは、30 分以内の起動のみです。ただし、起動しないまま別の更新が入ると、古い `keep` が戻ります
+- 中断（`on_interrupt`・JS の `interrupt`）では作業のみを終え、常駐の接続などは停止せず、アプリは使える状態のままにします。中断した送信は、動いている画面でも未送信にします
+- 画面の無いサービスが行う作業は、Kotlin で登録します。アプリのプラグインの `build.gradle.kts` に `implementation(project(":tauri-plugin-update-restart"))` を足します
+
+```kotlin
+val call = UpdateRestart.begin(WorkKind.CALL) { hangUp() } // 括弧の中は、更新の前の中断（10 秒まで）
+call.close() // 作業の終わり
+```
+
+Pinohub からは `UpdateRestartClient` を使います。止まるので、メインスレッドでは呼びません。マニフェストには、相手のパッケージの `<queries>` が要ります。
+
+```kotlin
+// 動いていないアプリには尋ねません（尋ねると、Android がプロセスを起動します）
+// pidof の終了コード 1 が「動いていない」です。判定できないときは、動いているとして尋ねます
+val running = { ShizukuShell.exec(listOf("pidof", pkg), timeoutSeconds = 5).exitCode != 1 }
+when (val answer = UpdateRestartClient.status(context, pkg, running)) {
+    is UpdateRestartClient.Answer.Running -> {} // answer.status.work があれば確認します
+    UpdateRestartClient.Answer.NotRunning -> {} // 確認も prepare も要りません
+    UpdateRestartClient.Answer.Unsupported -> {} // 仕組みの無い版です。今までどおり入れます
+    else -> {} // NoReply など。仕組みの無い版と同じ扱いにします
+}
+// インストールの前に、status.mark を渡して prepare します。Confirm なら確認し直します
+// Busy・NoReply・Failed なら、インストールせずに失敗にします
+UpdateRestartClient.prepare(context, pkg, mark, running)
+```
 
 ## 開発
 

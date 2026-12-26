@@ -90,4 +90,4 @@ jobs:
       - name: Fetch retry-transient.sh
         run: curl -fsSL https://raw.githubusercontent.com/3pino/works/v0.26.0/scripts/retry-transient.sh -o "$RUNNER_TEMP/retry-transient.sh"
       # Retries only on transient failures such as Maven's 429 (Too Many Requests)
-      - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest
+      - run: bash "$RUNNER_TEMP/retry-transient.sh" gradle --no-daemon -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest :tauri-plugin-update-restart:testDebugUnitTest

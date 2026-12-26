@@ -1,3 +1,4 @@
+// On Android, `status` and `prepare` are answered by the Kotlin plugin (android/), the others that exist there in Rust
 const COMMANDS: &[&str] = &[
     "set_work",
     "set_hooks",
@@ -11,7 +12,9 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
-    tauri_plugin::Builder::new(COMMANDS).build();
+    tauri_plugin::Builder::new(COMMANDS)
+        .android_path("android")
+        .build();
 
     // For `tests/plugin.rs`: a Tauri app imports `TaskDialogIndirect` (through muda), which needs common controls v6,
     // and test executables get no manifest of their own (an app gets one from tauri-build)

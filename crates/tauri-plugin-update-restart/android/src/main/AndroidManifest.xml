@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Reading pinohub's signature, to answer it only -->
+    <queries>
+        <package android:name="dev.pinohub.app" />
+    </queries>
+
+    <application>
+        <!-- What pinohub asks before it installs an update of this app: the work in progress, and to save and
+             interrupt it. Exported for pinohub; the provider itself refuses all but the genuine pinohub -->
+        <provider
+            android:name="dev.threepino.updaterestart.UpdateRestartProvider"
+            android:authorities="${applicationId}.updaterestart"
+            android:exported="true" />
+    </application>
+</manifest>

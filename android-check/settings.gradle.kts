@@ -8,6 +8,7 @@ val plugins = mapOf(
     ":tauri-plugin-haptics" to "../crates/haptics/android",
     ":tauri-plugin-pinohub" to "../crates/pinohub/android",
     ":tauri-plugin-shizuku" to "../crates/shizuku/android",
+    ":tauri-plugin-update-restart" to "../crates/tauri-plugin-update-restart/android",
 )
 for ((name, dir) in plugins) {
     include(name)
