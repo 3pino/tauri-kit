@@ -411,7 +411,7 @@ let update = app.update_restart();
 let transfer = update.begin(WorkKind::Transfer); // 捨てると、作業の終わりです
 update.on_save("queue", |_app| Ok(Saved { state: None, keep: None })); // 5 秒まで
 update.on_interrupt(|_app| Ok(())); // 通話の終了、コピーの中止と一時ファイルの削除など。10 秒まで
-let saved = update.take("queue"); // 開き直した後
+let saved = update.take("queue"); // 再起動の後
 ```
 
 - 作業の種類: `Call`（通話中）・`Send`（送信中）・`Transfer`（転送中）・`Files`（ファイル操作中）・`Download`（ダウンロード中）・`Unsaved`（未保存の編集あり）・`Display`（拡張画面の接続中）
@@ -454,7 +454,7 @@ use tauri_plugin_update_restart::client;
 
 let status = client::status("fixplor").await?; // work があれば、確認します
 match client::exit("fixplor", Some(&status.mark)).await? {
-    client::Exit::Exited(before) => { /* インストールして開き直します。before.window_visible が偽なら --hidden */ }
+    client::Exit::Exited(before) => { /* インストールして、もう一度起動します。before.window_visible が偽なら --hidden */ }
     client::Exit::Confirm(now) => { /* 確認の後に始まった作業です。確認して now.mark で呼び直します */ }
 }
 ```
