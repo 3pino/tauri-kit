@@ -47,4 +47,7 @@ object ApkRules {
   /** The leading magic of a zip (APK). The signature is checked by the installer ("same signature as the installed version"). */
   fun looksLikeApk(head: ByteArray): Boolean =
     head.size >= 4 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte() && head[2] == 3.toByte() && head[3] == 4.toByte()
+
+  /** Whether the downloaded APK is still there: Android clears the cache when storage runs short. */
+  fun stillThere(apk: java.io.File): Boolean = apk.isFile
 }

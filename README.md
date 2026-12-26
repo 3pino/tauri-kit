@@ -48,7 +48,7 @@ tauri::Builder::default()
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
-- `with_window_state()`: デスクトップで、`main` ウィンドウが、最後の大きさ・位置・最大化で開く（Android は何もしない）。保存するのは、変化が 1 秒止まったとき、閉じる操作のとき、アプリの終了のとき。最小化・全画面・非表示・画面の外の値は保存しない。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
+- `with_window_state()`: デスクトップで、`main` ウィンドウが、最後の大きさ・位置・最大化で開く（Android は何もしない）。保存するのは、変化が 1 秒止まったとき、閉じる操作のとき、アプリの終了のとき。最小化・全画面・非表示・画面の外の値は保存しない。前の記録が無く、一度も表示していないウィンドウも保存しない。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
 - `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。空の従来の設定フォルダが作られる場合がある
 - `with_window_drag_fix()`: Windows で、`data-tauri-drag-region` や `startDragging` の場所を素早くクリック・タップした後も、ウィンドウをドラッグで移動できるようにする。自前のタイトルバーを持つ Tauri 2 のアプリで呼ぶ。他の OS では何もしない。権限（capabilities）は要らない
   - tao 0.37.3 以降（0.38 系を含む）は、ボタンを離した後にドラッグの開始を要求されると、以後のドラッグをすべて無視する（[tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470)）。修正の [tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472) は未マージ。修正を含む tao を使うようになったら、この呼び出しを外す
@@ -101,13 +101,16 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `can_install` | なし | `{ granted, via }`（入れられるか。`via` は `pinohub`（Pinohub が入れる）か `installer`（「不明なアプリのインストール」の許可）） |
+| `can_install` | なし | `{ granted, via, split }`（入れられるか。`via` は `pinohub`（Pinohub が入れる）か `installer`（「不明なアプリのインストール」の許可）。`split` は `download`・`install` がある印） |
 | `open_install_settings` | なし | なし（その設定画面を開く） |
 | `latest_tag` | なし | `{ tag }`（GitHub の API を使わず、`releases/latest` の転送先から読む） |
+| `download` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ ready }`。インストールせずに取る。`false` は、何もせず、`download_and_install` を使う印 |
+| `install` | なし | `download` で取ったものを入れる。`{ via }`、または `{ again: true }`（`download` をやり直す） |
 | `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（Pinohub に頼んだか、取ってインストーラーを開いたか） |
 
-- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `development/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す
-- Pinohub に頼むのは、本物の Pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ
+- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `development/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す。`install` の後、Pinohub が `downloaded` のまま 30 秒たったときも失敗にする
+- `update_download` の無い Pinohub（v0.3.16-beta.10 以前）には、取得とインストールを分けて頼めない（`download` は `{ ready: false }`）
+- Pinohub に頼むのは、本物の Pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ。Pinohub 自身の更新は頼まない
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る
 - 取ったファイルが zip（APK）でなければ、インストーラーへ渡さずに捨てる
 - 署名の照合は Android のインストーラーが行う（今の版と同じ鍵の APK しか入らない）
@@ -365,8 +368,9 @@ let saved = update.take("queue"); // 開き直した後
 - 作業の種類: `Call`（通話中）・`Send`（送信中）・`Transfer`（転送中）・`Files`（ファイル操作中）・`Download`（ダウンロード中）・`Unsaved`（未保存の編集あり）・`Display`（拡張画面の接続中）
 - `Saved` の `state` は画面の状態で、10 分より後の起動では戻りません。`keep` は未送信・未保存の内容で、受け取るまで残ります。受け取った後も必要な間は、保存のたびに返します
 - `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
-- `keep` を書けないとき（空き容量の不足など）は、終了しません
-- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。全画面のウィンドウは、大きさと位置を残しません。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません
+- `keep` を持つ画面（`set_keep`）の保存が失敗するか 5 秒で終わらないときと、復元ファイルに `keep` を書けないときは、終了しません。画面に出すエラーは「入力中の内容を保存できません」です
+- Rust の `on_save` が失敗するか 5 秒で終わらないときは、その内容を除いて終了します
+- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。全画面のウィンドウは、大きさと位置を残しません。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません。Linux で一度も表示していないウィンドウは、大きさと位置を残しません（復元した値は残します）
 - `restored()` が `Some` の起動は、更新の後の再起動です。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
 
 ### JS から呼ぶコマンド（`plugin:update-restart|…`）
@@ -374,8 +378,9 @@ let saved = update.take("queue"); // 開き直した後
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
 | `set_work` | `{ kind, active }` | なし。`kind` は `call` などの小文字です |
+| `set_keep` | `{ active }` | なし。このウィンドウに、失えない内容（`keep`）があることを伝えます。`true` の間は、`save` の依頼に `finish_hook` が返らないと終了しません |
 | `set_hooks` | `{ save, interrupt, onRequest: Channel<{ id, phase }> }` | `{ restored, state, keep }`。このウィンドウが保存した内容を 1 回だけ返します。依頼（`phase` は `save`・`interrupt`）には `finish_hook` で答えます。`save` には、返った内容を反映してから答えます |
-| `finish_hook` | `{ id, saved?: { state?, keep? }, error? }` | なし |
+| `finish_hook` | `{ id, saved?: { state?, keep? }, error?, keepFailed? }` | なし。`keepFailed`（保存できなかった `keep` の名前）を渡すと、終了しません |
 | `status` | なし | `{ work: [{ kind, label }], mark, … }` |
 | `prepare` | `{ confirmed }` | `{ result: "ready" \| "confirm" \| "busy", status? }`。保存して中断します。`keep` を書けないときはエラーです |
 | `abort` | なし | なし。`prepare` の後にインストーラーが起動しなかったときに呼びます。保存して再起動し、元の状態に戻します。この保存に失敗しても再起動します（`prepare` で保存した内容が残ります） |
@@ -388,7 +393,7 @@ let saved = update.take("queue"); // 開き直した後
 - `status` の `work` があれば、`label` を並べて確認します。`confirmed` には、その `status` の `mark` を渡します。確認の後に始まった作業があれば、`confirm` が返ります
 - Windows: 確認 → ダウンロード → `prepare` → updater の `install()`。失敗したら `abort` します
 - Linux: 確認 → `download_deb` → `install_deb` → アプリの後処理 → `restart`
-- Linux は、手で deb を入れた場合などに実行ファイルが置き換わると、パッケージの設定が済み、作業が無くなってから自分で再起動します。`install_deb` で dpkg が失敗した場合は、`restart` を呼ぶか、Pinohub が再起動を依頼するまで再起動しません
+- Linux は、手で deb を入れた場合などに実行ファイルが置き換わると、パッケージの設定が済み、作業が無くなってから自分で再起動します。ウィンドウを表示していてフォーカスが無い間は待ち、フォーカスが来るか、すべてのウィンドウが非表示になってから再起動します。`install_deb` で dpkg が失敗した場合は、`restart` を呼ぶか、Pinohub が再起動を依頼するまで再起動しません
 
 ### 他のアプリから終了させる（Pinohub）
 
@@ -414,8 +419,8 @@ match client::exit("fixplor", Some(&status.mark)).await? {
 Android ではアプリを終了させず、保存して中断します（`prepare`）。アプリは、インストールで入れ替わるまで動き続けます。Kotlin のライブラリ（`android/`）は tauri が組み込み、マニフェストに provider（`<applicationId>.updaterestart`）を足します。provider が答えるのは、本物の Pinohub（パッケージ名と署名の証明書）のみです。
 
 - 作業の登録と、保存・中断のフックは、PC と同じ Rust の API と JS のコマンドです。ウィンドウの大きさなどは保存しません
-- JS のコマンドは `set_work`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
-- アプリ内の更新ボタン: 確認 → `prepare` → `tauri-plugin-apk-updater` の `download_and_install`（Pinohub に依頼します。無ければシステムのインストーラー）
+- JS のコマンドは `set_work`・`set_keep`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
+- アプリ内の更新ボタン: 確認 → `tauri-plugin-apk-updater` の `download` → `prepare`（新しい作業があれば、もう一度確認） → `install`（Pinohub に依頼します。無ければシステムのインストーラー）。`download` が `{ ready: false }` の場合は、`prepare` → `download_and_install`
 - 更新しなかった場合、`prepare` で保存した `keep` が戻るのは、30 分以内の起動のみです。ただし、起動しないまま別の更新が入ると、古い `keep` が戻ります
 - 中断（`on_interrupt`・JS の `interrupt`）では作業のみを終え、常駐の接続などは停止せず、アプリは使える状態のままにします。中断した送信は、動いている画面でも未送信にします
 - 画面の無いサービスが行う作業は、Kotlin で登録します。アプリのプラグインの `build.gradle.kts` に `implementation(project(":tauri-plugin-update-restart"))` を足します

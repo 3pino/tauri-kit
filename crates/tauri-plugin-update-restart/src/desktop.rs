@@ -1,6 +1,8 @@
 //! The desktop half: the endpoint, saving and quitting, restoring the windows, and on Linux installing and restarting.
 
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -68,6 +70,22 @@ pub(crate) struct Desktop {
     watch: Option<Mutex<crate::replaced::Watch>>,
     #[cfg(target_os = "linux")]
     self_restart: Mutex<crate::replaced::SelfRestart>,
+    /// Told when a window gets the focus: a restart that waits for it goes on
+    #[cfg(target_os = "linux")]
+    focused: tokio::sync::Notify,
+    #[cfg(target_os = "linux")]
+    places: Mutex<Places>,
+}
+
+/// Linux: what is known of the windows' sizes and positions. Until a window is first shown, tao reports what it was made
+/// with.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Places {
+    /// The windows that have been on screen
+    shown: BTreeSet<String>,
+    /// What the restore gave each window
+    restored: BTreeMap<String, Geometry>,
 }
 
 impl Desktop {
@@ -79,8 +97,40 @@ impl Desktop {
             watch: crate::replaced::Watch::of_current_exe().map(Mutex::new),
             #[cfg(target_os = "linux")]
             self_restart: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            focused: tokio::sync::Notify::new(),
+            #[cfg(target_os = "linux")]
+            places: Mutex::default(),
         }
     }
+}
+
+/// The geometry to save of a window, `read` from it. One that has not been shown keeps what the restore gave it, or
+/// nothing: what is read is not its own.
+#[cfg(target_os = "linux")]
+fn known(read: Geometry, shown: bool, restored: Option<Geometry>) -> Geometry {
+    if read.visible || shown {
+        return read;
+    }
+    Geometry {
+        visible: false,
+        minimized: false,
+        ..restored.unwrap_or_default()
+    }
+}
+
+/// Whether a restart takes the focus from no other app, by the (shown, focused) windows there are: this app has it, or
+/// shows no window. A minimized window counts as shown, as it is given the focus before it is minimized again.
+#[cfg(target_os = "linux")]
+fn takes_no_focus(windows: impl IntoIterator<Item = (bool, bool)>) -> bool {
+    let mut shown = false;
+    for (visible, focused) in windows {
+        if focused {
+            return true;
+        }
+        shown |= visible;
+    }
+    !shown
 }
 
 fn geometry_of_windows<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, Geometry> {
@@ -194,18 +244,66 @@ impl<R: Runtime> Shared<R> {
         });
     }
 
-    /// Whether a window is shown. True if the event loop does not answer in a moment: a frozen app keeps its window on
-    /// screen.
-    fn window_visible(&self) -> bool {
+    /// What `read` says of the app, asked on the main thread; `None` if the event loop does not answer in a moment.
+    fn ask_windows<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&AppHandle<R>) -> T + Send + 'static,
+    ) -> Option<T> {
         let (answer, answered) = mpsc::channel();
         let app = self.app.clone();
         // Runs at once if this is the main thread
         let _ = self.app.run_on_main_thread(move || {
-            let windows = app.webview_windows();
-            let visible = windows.values().any(|w| w.is_visible().unwrap_or(false));
-            let _ = answer.send(visible);
+            let _ = answer.send(read(&app));
         });
-        answered.recv_timeout(VISIBILITY_TIMEOUT).unwrap_or(true)
+        answered.recv_timeout(VISIBILITY_TIMEOUT).ok()
+    }
+
+    /// Whether a window is shown. True if the event loop does not answer in a moment: a frozen app keeps its window on
+    /// screen.
+    fn window_visible(&self) -> bool {
+        self.ask_windows(|app| {
+            let windows = app.webview_windows();
+            windows.values().any(|w| w.is_visible().unwrap_or(false))
+        })
+        .unwrap_or(true)
+    }
+
+    /// Whether restarting by itself now moves the focus away from no other app. The window manager gives a new window
+    /// the focus, and on Wayland an app cannot ask it not to.
+    #[cfg(target_os = "linux")]
+    fn restart_takes_no_focus(&self) -> bool {
+        self.ask_windows(|app| {
+            let windows = app.webview_windows();
+            takes_no_focus(windows.values().map(|w| {
+                let visible = w.is_visible().unwrap_or(true);
+                (visible, w.is_focused().unwrap_or(false))
+            }))
+        })
+        // A frozen app: not now
+        .unwrap_or(false)
+    }
+
+    /// Notes what a window's events tell: that it has been on screen, and that it has the focus.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn window_changed(&self, label: &str, focused: bool) {
+        if focused {
+            self.desktop.focused.notify_one();
+        }
+        if lock(&self.desktop.places).shown.contains(label) {
+            return;
+        }
+        let window = self.app.get_webview_window(label);
+        if window.is_some_and(|w| w.is_visible().unwrap_or(false)) {
+            lock(&self.desktop.places).shown.insert(label.to_owned());
+        }
+    }
+
+    /// Forgets a window that is gone: one made later under its name is another.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn window_destroyed(&self, label: &str) {
+        let mut places = lock(&self.desktop.places);
+        places.shown.remove(label);
+        places.restored.remove(label);
     }
 
     fn status_now(&self) -> Status {
@@ -259,6 +357,19 @@ impl<R: Runtime> Shared<R> {
                 None
             }
         };
+        #[cfg(target_os = "linux")]
+        let geometry = geometry.map(|windows| {
+            let places = lock(&self.desktop.places);
+            let as_known = |(label, read): (String, Geometry)| {
+                let shown = places.shown.contains(&label);
+                let restored = places.restored.get(&label).copied();
+                (label, known(read, shown, restored))
+            };
+            windows
+                .into_iter()
+                .map(as_known)
+                .collect::<BTreeMap<_, _>>()
+        });
         if purpose == Purpose::Prepare {
             *lock(&self.desktop.visible_at_prepare) = geometry
                 .iter()
@@ -275,7 +386,7 @@ impl<R: Runtime> Shared<R> {
     fn close(self: Arc<Self>, purpose: Purpose) -> JoinHandle<Result<(), SaveError>> {
         tauri::async_runtime::spawn(async move {
             if let Err(e) = self.save(purpose).await {
-                self.log.warn(&e.to_string());
+                self.log.warn(&e.detail());
                 self.keep_running(purpose);
                 return Err(e);
             }
@@ -293,7 +404,7 @@ impl<R: Runtime> Shared<R> {
     fn restart_after_abort(self: Arc<Self>) {
         tauri::async_runtime::spawn(async move {
             if let Err(e) = self.save(Purpose::Restart).await {
-                self.log.warn(&e.to_string());
+                self.log.warn(&e.detail());
             }
             self.quit(Purpose::Restart).await;
         });
@@ -348,6 +459,10 @@ impl<R: Runtime> Shared<R> {
         let Some(geometry) = self.store.take_geometry(window.label()) else {
             return;
         };
+        #[cfg(target_os = "linux")]
+        lock(&self.desktop.places)
+            .restored
+            .insert(window.label().to_owned(), geometry);
         if let Err(e) = apply_geometry(window, geometry, starting) {
             let label = window.label();
             self.log
@@ -355,8 +470,8 @@ impl<R: Runtime> Shared<R> {
         }
     }
 
-    /// Restarts by itself once the executable is replaced, its package is set up and nothing is in progress (installed
-    /// by hand, or by Pinohub while work was going on).
+    /// Restarts by itself once the executable is replaced, its package is set up, nothing is in progress and no other
+    /// app loses the focus by it (installed by hand, or by Pinohub while work was going on).
     #[cfg(target_os = "linux")]
     fn watch_replacement(self: Arc<Self>) {
         if self.desktop.watch.is_none() {
@@ -365,7 +480,9 @@ impl<R: Runtime> Shared<R> {
         tauri::async_runtime::spawn(async move {
             let mut wait = WATCH_INTERVAL;
             loop {
-                tokio::time::sleep(std::mem::replace(&mut wait, WATCH_INTERVAL)).await;
+                // Also at once when a window gets the focus, so that a restart that waited goes on as the user arrives
+                let next = std::mem::replace(&mut wait, WATCH_INTERVAL);
+                let _ = tokio::time::timeout(next, self.desktop.focused.notified()).await;
                 let exe = self.desktop.watch.as_ref().and_then(|watch| {
                     let mut watch = lock(watch);
                     let settled = watch.settled(std::time::Instant::now());
@@ -374,7 +491,7 @@ impl<R: Runtime> Shared<R> {
                 let Some(exe) = exe else {
                     continue;
                 };
-                if !self.may_restart() {
+                if !self.may_restart() || !self.restart_takes_no_focus() {
                     continue;
                 }
                 // Not while dpkg works on the package, nor after it failed
@@ -383,8 +500,11 @@ impl<R: Runtime> Shared<R> {
                     wait = RECHECK_INTERVAL;
                     continue;
                 }
-                // A hold or work may have started meanwhile
-                if self.may_restart() && self.works.close(Purpose::Restart, None).is_ok() {
+                // A hold or work may have started, or the focus left, meanwhile
+                if self.may_restart()
+                    && self.restart_takes_no_focus()
+                    && self.works.close(Purpose::Restart, None).is_ok()
+                {
                     // It logs why it could not, and tries again later
                     let _ = self.clone().close(Purpose::Restart).await;
                 }
@@ -514,6 +634,52 @@ impl<R: Runtime> UpdateRestart<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restarting_by_itself_takes_the_focus_from_no_other_app() {
+        // No window, or all hidden: nothing gets the focus
+        assert!(takes_no_focus([]));
+        assert!(takes_no_focus([(false, false), (false, false)]));
+        // The app has it
+        assert!(takes_no_focus([(true, false), (true, true)]));
+        // Shown (or minimized) while another app is used
+        assert!(!takes_no_focus([(true, false)]));
+        assert!(!takes_no_focus([(false, false), (true, false)]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_is_read_of_a_window_never_shown_is_not_saved() {
+        // As tao reports a hidden window that has never been on screen
+        let made = Geometry {
+            size: Some((1200, 800)),
+            position: Some((0, 0)),
+            ..Geometry::default()
+        };
+        assert_eq!(known(made, false, None), Geometry::default());
+        // What the restore gave it stays, hidden as it is now
+        let restored = Geometry {
+            visible: true,
+            maximized: true,
+            minimized: true,
+            size: Some((640, 480)),
+            position: Some((30, 40)),
+        };
+        let hidden = Geometry {
+            visible: false,
+            minimized: false,
+            ..restored
+        };
+        assert_eq!(known(made, false, Some(restored)), hidden);
+        // Shown before it was hidden, or shown now: its own
+        assert_eq!(known(made, true, Some(restored)), made);
+        let visible = Geometry {
+            visible: true,
+            ..made
+        };
+        assert_eq!(known(visible, false, Some(restored)), visible);
+    }
 
     fn geometry(visible: bool, minimized: bool) -> Geometry {
         Geometry {

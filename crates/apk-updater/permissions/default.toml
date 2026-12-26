@@ -2,4 +2,11 @@
 
 [default]
 description = "Allow downloading an APK and starting the installer"
-permissions = ["allow-can-install", "allow-open-install-settings", "allow-latest-tag", "allow-download-and-install"]
+permissions = [
+    "allow-can-install",
+    "allow-open-install-settings",
+    "allow-latest-tag",
+    "allow-download-and-install",
+    "allow-download",
+    "allow-install",
+]

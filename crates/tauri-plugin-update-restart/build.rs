@@ -1,6 +1,7 @@
 // On Android, `status` and `prepare` are answered by the Kotlin plugin (android/), the others that exist there in Rust
 const COMMANDS: &[&str] = &[
     "set_work",
+    "set_keep",
     "set_hooks",
     "finish_hook",
     "status",

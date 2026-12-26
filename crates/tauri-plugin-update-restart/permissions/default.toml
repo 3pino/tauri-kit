@@ -4,6 +4,7 @@
 description = "Allow the webview to register work in progress, save and restore its state, and update and restart the app"
 permissions = [
     "allow-set-work",
+    "allow-set-keep",
     "allow-set-hooks",
     "allow-finish-hook",
     "allow-status",
