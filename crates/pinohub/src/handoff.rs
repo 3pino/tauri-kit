@@ -216,11 +216,10 @@ mod imp {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn talks_to_a_pinohub() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
