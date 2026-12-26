@@ -25,7 +25,7 @@ pub const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long interrupting may take before the app goes on without it.
 pub const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a window that said what it holds gets to say that it got a request, before it is taken to be not running.
-const RECEIVE_TIMEOUT: Duration = Duration::from_secs(1);
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type Hook<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
