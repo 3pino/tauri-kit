@@ -155,7 +155,7 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
 | `status` | なし | `{ state, manager }`。`state` は `not_installed`・`not_running`・`too_old`・`no_permission`・`denied`・`ready`。`manager` は入っている Shizuku のパッケージ（無ければ null） |
-| `request` | なし | `status` と同じ（Shizuku の許可の画面を出し、答えを待つ） |
+| `request` | なし | `status` と同じ（Shizuku の許可の画面を出し、回答を待つ） |
 | `open_manager` | なし | `{ opened }`（Shizuku のアプリを開く） |
 | `check` | `{ items }` | `status` に `items: [{ id, ok, error }]` を足したもの |
 | `fix` | `{ items }` | `check` と同じ。足りないものを Shizuku で付けてから確認し直す（許可がまだなら、先に許可の画面を出す） |
@@ -192,7 +192,7 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 
 ## Pinohub の使い方
 
-3pino Works Server のアドレスの管理と通知の配達は、[Pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、Pinohub に尋ねる。Pinohub 側の決まりは、pinohub の [development/link.md](https://github.com/3pino/pinohub/blob/main/development/link.md)。
+3pino Works Server のアドレスの管理と通知の配達は、[Pinohub](https://github.com/3pino/pinohub) が引き受ける。アプリは、サーバーの設定を自分では持たず、Pinohub に尋ねる。Pinohub 側の仕様は、pinohub の [development/link.md](https://github.com/3pino/pinohub/blob/main/development/link.md)。
 
 `src-tauri/Cargo.toml`:
 
@@ -216,7 +216,7 @@ JS から呼ぶコマンド（`plugin:pinohub|…`）:
 
 ### メッセージを受ける（Android）
 
-Pinohub のブロードキャスト（サーバーからのメッセージ、サーバーの変更）は、ライブラリの `PushReceiver` が受け、アプリの `PinohubHandler` に渡す。`PushReceiver` は、Pinohub だけが送れる（署名レベルの権限で守る。Android 14 以降は、送り主のパッケージも見る）。
+Pinohub のブロードキャスト（サーバーからのメッセージ、サーバーの変更）は、ライブラリの `PushReceiver` が受け、アプリの `PinohubHandler` に渡す。`PushReceiver` は、Pinohub だけが送れる（署名レベルの権限で守る。Android 14 以降は、送信者のパッケージも確認する）。
 
 ```kotlin
 class MyHandler : PinohubHandler {
@@ -238,10 +238,10 @@ class MyHandler : PinohubHandler {
 
 ### サーバーに送る（Android）
 
-`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、Pinohub の接続に乗せて送る（pinohub の `development/link.md` の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの答えは、`onPush` に届く（このデバイスだけ）。
+`PinohubLink.up(context, json)` が、サーバーの自分の部分へのメッセージを、Pinohub の接続に乗せて送る（pinohub の `development/link.md` の「サーバーに送る」）。アプリが自分でサーバーにつなぐ代わり。サーバーの応答は、`onPush` に届く（このデバイスだけ）。
 
-- 答えは、送れたら `null`。だめなら理由: `absent`（Pinohub が無い）・`old_pinohub`（Pinohub が古い）・`denied`・`not_connected`（Pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
-- 送れなかったら、アプリは自分でサーバーにつなぐ。送れても、サーバーが受け取ったとは限らない。答えが来なければ、あとで送り直す
+- 戻り値は、送れたら `null`。だめなら理由: `absent`（Pinohub が無い）・`old_pinohub`（Pinohub が古い）・`denied`・`not_connected`（Pinohub がサーバーにつながっていない）・`server_old`（サーバーが古い）・`bad_json`・`too_large`（256 KiB まで）
+- 送れなかったら、アプリは自分でサーバーにつなぐ。送れても、サーバーが受け取ったとは限らない。応答が来なければ、あとで送り直す
 - 少しのあいだ止まるので、メインスレッドでは呼ばない
 
 ### 起動中に受け渡す（PC）
@@ -260,7 +260,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 ```
 
 - Pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
-- `up` の答えは、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの答えは `Event::Push` に届く
+- `up` の結果は、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの応答は `Event::Push` に届く
 - 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
 
 ## dev-ipc と tauri-plugin-dev の使い方
@@ -297,7 +297,7 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 Tauri に依存しない診断ログのクレートです。保存先は `app-paths` の `logs/` を使います。`secrets/` 配下のファイルとシンボリックリンクは読み書きしません。
 
 - 記録は `SingleProcessLog`（`app.log`・`app.1.log`、各 512 KiB、`app.lock` で排他、既定の待ち上限 200 ms）か、`MultiProcessLog`（`p-<開始 ms>-<pid>.log`・`.1.log`、各 256 KiB、全体 2 MiB / 40 ファイル、`.cleared` で削除時刻を記録）を使います。削除の `clear_logs_dir`・`clear_multi_dir` は `crash.log` も消します。
-- `MultiProcessLog` の `secrets/` の判定は、ファイルを開くときと切り替えるときに行います。ログのファイルを作れないフォルダでは、3 行続けて開けなければ、その後は開き直しを待ちません。
+- `MultiProcessLog` の `secrets/` の判定は、ファイルを開くときと切り替えるときに行います。ログのファイルを作れないフォルダでは、3 行続けて開けなければ、その後は待って再試行せず、1 行につき 1 回のみ開こうとします。
 - 1 行は `YYYY-MM-DDTHH:mm:ss.SSS+HH:MM I [scope] message` の形式で、複数プロセス記録では `[<プロセス名>:<pid>:<tid>]` が自動で付きます。秘密の除去は保存時（改行置換と 2,000 文字切り詰めの前）と `build_report` の両方で行います。
 - `build_report` が返した `BuiltReport.text` をそのままプレビュー・送信・保存・コピーに使います。サイズは 2 MiB 以下で、読めない追加のログは `(read failed: ...)` として本文に残します。
 - `server_payload(summary)` / `server_payload_with_device(summary, device)` で `POST /pinohub/api/reports` 用の JSON 構造体にできます。
@@ -367,7 +367,7 @@ let saved = update.take("queue"); // 開き直した後
 - `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
 - `keep` を書けないとき（空き容量の不足など）は、終了しません
 - ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません
-- `restored()` が `Some` の起動は、更新の後の開き直しです。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
+- `restored()` が `Some` の起動は、更新の後の再起動です。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
 
 ### JS から呼ぶコマンド（`plugin:update-restart|…`）
 
