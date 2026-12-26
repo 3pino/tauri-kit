@@ -48,8 +48,8 @@ tauri::Builder::default()
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
 - 名前（`__MYAPP_PLATFORM__`）は、既定の `platform::DEFAULT_GLOBAL_NAME`（`__APP_PLATFORM__`）にすれば、Web 側の `configurePlatform` が要らない
 - `open_devtools` は、配布版でも開発者ツールを開く（feature `devtools`。既定で有効）。Web 側は `invoke('open_devtools')`
-- `with_window_state()`: デスクトップで、`main` ウィンドウが、前に終わったときの大きさ・位置・最大化で開く（Android は何もしない）。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
-- `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。非原子的な書き込みで、空の従来の設定フォルダが作られる場合がある
+- `with_window_state()`: デスクトップで、`main` ウィンドウが、最後の大きさ・位置・最大化で開く（Android は何もしない）。保存するのは、変化が 1 秒止まったとき、閉じる操作のとき、アプリの終了のとき。最小化・全画面・非表示・画面の外の値は保存しない。見えるか・枠・全画面は残さない（トレイに隠すアプリや、自前のタイトルバーのアプリを壊さないため）。アプリが途中で開く他のウィンドウは、残さない（ラベルが毎回違い、使われない記録が増えるだけなので）。保存先はアプリの設定のフォルダの `.window-state.json`。アプリに権限（capabilities）は要らない
+- `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。空の従来の設定フォルダが作られる場合がある
 - `with_window_drag_fix()`: Windows で、`data-tauri-drag-region` や `startDragging` の場所を素早くクリック・タップした後も、ウィンドウをドラッグで移動できるようにする。自前のタイトルバーを持つ Tauri 2 のアプリで呼ぶ。他の OS では何もしない。権限（capabilities）は要らない
   - tao 0.37.3 以降（0.38 系を含む）は、ボタンを離した後にドラッグの開始を要求されると、以後のドラッグをすべて無視する（[tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470)）。修正の [tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472) は未マージ。修正を含む tao を使うようになったら、この呼び出しを外す
 - `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）。`update_jsonc_field` は、`on_change` の中からは呼ばない
@@ -366,7 +366,7 @@ let saved = update.take("queue"); // 開き直した後
 - `Saved` の `state` は画面の状態で、10 分より後の起動では戻りません。`keep` は未送信・未保存の内容で、受け取るまで残ります。受け取った後も必要な間は、保存のたびに返します
 - `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
 - `keep` を書けないとき（空き容量の不足など）は、終了しません
-- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません
+- ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。全画面のウィンドウは、大きさと位置を残しません。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません
 - `restored()` が `Some` の起動は、更新の後の再起動です。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
 
 ### JS から呼ぶコマンド（`plugin:update-restart|…`）

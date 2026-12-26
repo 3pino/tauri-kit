@@ -24,6 +24,8 @@ pub mod launcher_badge;
 pub mod platform;
 #[cfg(windows)]
 mod window_drag;
+#[cfg(desktop)]
+mod window_keep;
 
 use std::path::PathBuf;
 
@@ -97,7 +99,8 @@ pub trait BuilderExt<R: Runtime>: Sized {
     fn with_platform(self, global_name: &str, info: &impl Serialize) -> Self;
 
     /// Desktop: the main window (label `main`) comes back with the size, position and maximized state it
-    /// had when the app last ended. Other windows (an app that opens more of them) start as they are made.
+    /// last had. They are written once the window stops changing, when it is asked to close and when the app
+    /// ends (see `window_keep.rs`). Other windows (an app that opens more of them) start as they are made.
     /// No-op on Android. See [`window_state`]
     fn with_window_state(self) -> Self;
 
@@ -105,8 +108,7 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// absolute path (e.g. `app_paths.window_state_json()`) instead of
     /// `app_config_dir()/.window-state.json`. Ensures `path.parent()` exists first.
     ///
-    /// Note: `tauri-plugin-window-state` writes non-atomically and may still create an empty
-    /// `app_config_dir()`. No-op on Android.
+    /// Note: `tauri-plugin-window-state` may still create an empty `app_config_dir()`. No-op on Android.
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
 
     /// Windows: a quick click or tap on a drag region (`data-tauri-drag-region`, `startDragging`) no longer
@@ -154,7 +156,7 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
     fn with_window_state(self) -> Self {
         #[cfg(desktop)]
         {
-            self.plugin(window_state::plugin())
+            self.plugin(window_state::plugin()).plugin(window_keep::plugin())
         }
         #[cfg(not(desktop))]
         {
@@ -165,7 +167,7 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self {
         #[cfg(desktop)]
         {
-            self.plugin(window_state::plugin_at(path.into()))
+            self.plugin(window_state::plugin_at(path.into())).plugin(window_keep::plugin())
         }
         #[cfg(not(desktop))]
         {
@@ -208,7 +210,9 @@ pub mod window_state {
     }
 
     /// Default plugin using `tauri-plugin-window-state` (`<app_config_dir>/.window-state.json`).
-    /// Existing apps keep the exact same storage path when upgrading `tauri-kit`.
+    /// Existing apps keep the exact same storage path when upgrading `tauri-kit`. On its own it writes only when
+    /// the app ends; [`BuilderExt::with_window_state`](super::BuilderExt::with_window_state) also writes while
+    /// the app runs.
     pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
         Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
     }
@@ -230,8 +234,9 @@ pub mod window_state {
     /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
     ///
     /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
-    /// `with_filename`. Note: `tauri-plugin-window-state` writes non-atomically and may still
-    /// create an empty `app_config_dir()`.
+    /// `with_filename`. Note: `tauri-plugin-window-state` may still create an empty `app_config_dir()`. Like
+    /// [`plugin`], it writes only when the app ends without
+    /// [`BuilderExt::with_window_state_at`](super::BuilderExt::with_window_state_at).
     pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
         let filename = prepare_state_path(&path);
         Builder::new()

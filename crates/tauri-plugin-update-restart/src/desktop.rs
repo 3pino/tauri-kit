@@ -90,7 +90,9 @@ fn geometry_of_windows<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, Geome
             let visible = window.is_visible().unwrap_or(true);
             let maximized = window.is_maximized().unwrap_or(false);
             let minimized = window.is_minimized().unwrap_or(false);
-            let plain = !maximized && !minimized;
+            // A full screen's size is not the window's own, and the restored window is not full screen
+            let fullscreen = window.is_fullscreen().unwrap_or(false);
+            let plain = !maximized && !minimized && !fullscreen;
             let size = plain.then(|| window.inner_size().ok()).flatten();
             let position = plain.then(|| window.outer_position().ok()).flatten();
             let geometry = Geometry {

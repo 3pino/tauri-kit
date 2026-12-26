@@ -55,9 +55,9 @@ pub struct Geometry {
     pub visible: bool,
     pub maximized: bool,
     pub minimized: bool,
-    /// Inner size in physical pixels; absent when maximized or minimized
+    /// Inner size in physical pixels; absent when maximized, minimized or full screen
     pub size: Option<(u32, u32)>,
-    /// Outer position in physical pixels; absent when maximized or minimized (Wayland ignores it)
+    /// Outer position in physical pixels; absent when maximized, minimized or full screen (Wayland ignores it)
     pub position: Option<(i32, i32)>,
 }
 
