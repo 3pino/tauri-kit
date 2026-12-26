@@ -43,6 +43,32 @@ class ContractTest {
     }
 
     @Test
+    fun aRowOfANewPinohubCarriesItsTailnet() {
+        val row = mapOf(
+            "url" to "http://s:8100", "login" to "a@github", "state" to "connected", "error" to "",
+            "tailnet" to "running", "server_peer" to "online", "problem" to "",
+        )
+        val s = Server.of(1, "0.3.17") { row[it] }
+        assertEquals("running", s.tailnet)
+        assertEquals("online", s.serverPeer)
+        assertEquals("0.3.17", s.version)
+        assertEquals("online", s.toJson().getString("serverPeer"))
+        assertEquals("0.3.17", s.toJson().getString("version"))
+    }
+
+    @Test
+    fun aRowOfAnOlderPinohubHasNoTailnet() {
+        // pinohub v0.3.16
+        val row = mapOf("url" to "http://s:8100", "login" to "", "state" to "connecting", "error" to "")
+        val s = Server.of(1, "0.3.16") { row[it] }
+        assertEquals("http://s:8100", s.url)
+        assertEquals("connecting", s.state)
+        assertEquals("", s.tailnet)
+        assertEquals("unknown", s.serverPeer)
+        assertEquals("", s.problem)
+    }
+
+    @Test
     fun anUpAnswerIsNullWhenSentElseTheReason() {
         assertNull(Contract.upAnswer(true, ""))
         assertEquals("not_connected", Contract.upAnswer(false, "not_connected"))

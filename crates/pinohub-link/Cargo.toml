@@ -1,0 +1,19 @@
+[package]
+name = "pinohub-link"
+version = "0.1.0"
+description = "What an app or a CLI reads of pinohub: the server's address, and whether pinohub is installed, new enough and running (no Tauri dependency)"
+edition = "2021"
+publish = false
+
+[dependencies]
+app-paths = { path = "../app-paths" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+
+# The user's SID (the name of pinohub's pipe) and where pinohub's installer says it is
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Registry", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3"

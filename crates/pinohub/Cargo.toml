@@ -1,27 +1,23 @@
 [package]
 name = "tauri-plugin-pinohub"
 version = "0.1.0"
-description = "The link to pinohub: the server's address, and the messages pinohub hands to the app (Android receiver, desktop config file)"
+description = "The link to pinohub: the server's address and what stands in the way of it, and the messages pinohub hands to the app (Android receiver, desktop connection)"
 edition = "2021"
 publish = false
 links = "tauri-plugin-pinohub"
 
 [dependencies]
-app-paths = { path = "../app-paths" }
+pinohub-link = { path = "../pinohub-link" }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-dirs = "6"
 
-# PC: the connection to the running pinohub (handoff.rs)
+# PC: the connection to the running pinohub (handoff.rs), and opening its download page
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "rt"] }
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+open = "5"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 
 [build-dependencies]

@@ -1,6 +1,6 @@
-//! pinohub's config file on a PC.
+//! The server to use on a PC, and pinohub's files.
 //!
-//! Resolution order:
+//! The address is [`ENV_SERVER_URL`] when set (development), else what pinohub holds, read from its config file:
 //! 1. `PINOHUB_CONFIG_DIR` (if set; must be an absolute path).
 //! 2. Unified folder `~/.3pino-works/pinohub/` (or `$THREEPINO_WORKS_HOME/pinohub/`).
 //! 3. Legacy folder `<config dir>/pinohub/` (`$XDG_CONFIG_HOME` / `~/.config` on Linux,
@@ -9,6 +9,26 @@
 //! Inside a folder, `settings.jsonc` is checked before `config.json`. Readable without pinohub running.
 
 use std::path::{Path, PathBuf};
+
+/// The address a developer gives an app or a CLI in place of pinohub's (not shown on any screen).
+pub const ENV_SERVER_URL: &str = "PINOHUB_SERVER_URL";
+
+/// [`ENV_SERVER_URL`], when set: without a trailing slash, `http://` added when it has no scheme. A value that does
+/// not work fails to connect; it does not fall back to pinohub's (which may be the server in real use).
+pub fn override_url() -> Option<String> {
+    normalize_override(&std::env::var(ENV_SERVER_URL).ok()?)
+}
+
+fn normalize_override(value: &str) -> Option<String> {
+    let url = value.trim().trim_end_matches('/');
+    if url.is_empty() {
+        None
+    } else if url.contains("://") {
+        Some(url.to_string())
+    } else {
+        Some(format!("http://{url}"))
+    }
+}
 
 /// The folder pinohub keeps its config in (new unified folder if populated, else legacy).
 pub fn config_dir() -> Option<PathBuf> {
@@ -128,10 +148,31 @@ fn server_in_candidates(dirs: &[PathBuf]) -> Option<String> {
     None
 }
 
-/// The server pinohub holds on this PC (new unified folder first, then legacy folder).
-/// On Android there is no file: ask the plugin (`server`).
+/// The server to use on this PC: [`ENV_SERVER_URL`], else the one pinohub holds (new unified folder first, then
+/// legacy folder). On Android there is no file: ask the plugin (`server`).
 pub fn server_url() -> Option<String> {
+    override_url().or_else(file_server_url)
+}
+
+/// The address in pinohub's config file.
+pub(crate) fn file_server_url() -> Option<String> {
     server_in_candidates(&candidate_config_dirs())
+}
+
+/// The version pinohub last started as (`started_version`: `local/device.json`, or the old `config.json`). It
+/// writes it at each start of another version.
+pub fn started_version() -> Option<String> {
+    started_version_in(&candidate_config_dirs())
+}
+
+fn started_version_in(dirs: &[PathBuf]) -> Option<String> {
+    dirs.iter()
+        .flat_map(|dir| [dir.join("local").join("device.json"), dir.join("config.json")])
+        .find_map(|file| {
+            let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+            let version = value.get("started_version")?.as_str()?;
+            (!version.is_empty()).then(|| version.to_string())
+        })
 }
 
 #[cfg(test)]
@@ -143,6 +184,30 @@ mod tests {
             .prefix(&format!("tauri-kit-pinohub-{name}-"))
             .tempdir()
             .unwrap()
+    }
+
+    #[test]
+    fn the_developers_address_is_taken_as_given() {
+        assert_eq!(normalize_override(" http://dev:8100/ ").as_deref(), Some("http://dev:8100"));
+        assert_eq!(normalize_override("https://dev.example").as_deref(), Some("https://dev.example"));
+        assert_eq!(normalize_override("localhost:8100").as_deref(), Some("http://localhost:8100"));
+        assert_eq!(normalize_override(""), None);
+        assert_eq!(normalize_override("  "), None);
+    }
+
+    #[test]
+    fn the_started_version_is_read_from_the_new_folder_then_the_old() {
+        let unified = temp("started-new");
+        let legacy = temp("started-old");
+        let dirs = [unified.path().to_path_buf(), legacy.path().to_path_buf()];
+        assert_eq!(started_version_in(&dirs), None);
+        std::fs::write(legacy.path().join("config.json"), r#"{"started_version":"0.3.15"}"#).unwrap();
+        assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.15"));
+        std::fs::create_dir_all(unified.path().join("local")).unwrap();
+        std::fs::write(unified.path().join("local/device.json"), "not json").unwrap();
+        assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.15"));
+        std::fs::write(unified.path().join("local/device.json"), r#"{"device_id":"x","started_version":"0.3.16"}"#).unwrap();
+        assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.16"));
     }
 
     #[test]

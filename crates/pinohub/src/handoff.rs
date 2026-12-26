@@ -1,6 +1,7 @@
 //! PC: a running app connects to pinohub, gets its messages from the server, and sends its own (`up`)
 //! on pinohub's connection. pinohub's side: `app/src-tauri/src/server/handoff.rs` and its development/link.md
-//! ("起動しているアプリとの受け渡し（PC）").
+//! ("起動しているアプリとの受け渡し（PC）"). The screen's `plugin:pinohub|server` does not use this (it only reads:
+//! `pinohub_link::pc::watch`).
 //!
 //! ```ignore
 //! let link = tauri_plugin_pinohub::handoff::connect("offsave", |event| match event {
@@ -13,7 +14,8 @@
 //!
 //! Connects again by itself (2 s, then longer up to a minute) while pinohub is not running.
 
-use crate::{Server, INTERFACE_VERSION};
+use crate::Server;
+use pinohub_link::protocol::{self, Line};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,21 +24,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
-/// The longest line either side sends.
-pub const MAX_LINE: usize = 256 * 1024;
+pub use pinohub_link::protocol::{Push, MAX_LINE};
+
 const MIN_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const UP_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A message from the server, as pinohub hands it on.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Push {
-    pub v: u32,
-    pub app: String,
-    pub seq: i64,
-    pub at: i64,
-    pub data: Value,
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -135,7 +127,7 @@ where
 {
     let (r, mut w) = tokio::io::split(stream);
     let mut r = BufReader::new(r);
-    let hello = json!({"type": "hello", "app": app}).to_string();
+    let hello = protocol::hello(app);
     if w.write_all(format!("{hello}\n").as_bytes()).await.is_err() {
         return false;
     }
@@ -156,7 +148,7 @@ where
         let Ok(v) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
-        match parse(&v) {
+        match protocol::parse(&v) {
             Some(Line::Server(s)) => {
                 if !ready {
                     ready = true;
@@ -191,48 +183,6 @@ where
     ready
 }
 
-#[derive(Debug, PartialEq)]
-enum Line {
-    Server(Server),
-    Push(Push),
-    UpResult(u64, Result<(), String>),
-}
-
-fn parse(v: &Value) -> Option<Line> {
-    let str_of = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-    match v.get("type")?.as_str()? {
-        "ready" | "server" => Some(Line::Server(Server {
-            installed: true,
-            denied: false,
-            v: v.get("v").and_then(Value::as_u64).unwrap_or(0) as u32,
-            url: str_of("url"),
-            login: str_of("login"),
-            state: str_of("state"),
-            error: String::new(),
-        })),
-        "push" => {
-            let v_num = v.get("v").and_then(Value::as_u64).unwrap_or(0) as u32;
-            if !(1..=INTERFACE_VERSION).contains(&v_num) {
-                return None;
-            }
-            Some(Line::Push(Push {
-                v: v_num,
-                app: str_of("app"),
-                seq: v.get("seq").and_then(Value::as_i64).unwrap_or(-1),
-                at: v.get("at").and_then(Value::as_i64).unwrap_or(0),
-                data: v.get("data").cloned().unwrap_or_else(|| json!({})),
-            }))
-        }
-        "up_result" => {
-            let id = v.get("id")?.as_u64()?;
-            let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(false);
-            let reason = str_of("reason");
-            Some(Line::UpResult(id, if ok { Ok(()) } else { Err(if reason.is_empty() { "refused".into() } else { reason }) }))
-        }
-        _ => None,
-    }
-}
-
 /// Reads one line (without the newline). None: the end, or a line too long.
 async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>) -> Option<()> {
     buf.clear();
@@ -248,89 +198,27 @@ async fn read_line<R: AsyncRead + Unpin>(r: &mut BufReader<R>, buf: &mut Vec<u8>
 
 #[cfg(unix)]
 mod imp {
-    use std::path::PathBuf;
     use tokio::net::UnixStream;
 
-    /// `<runtime folder>/pinohub/link.sock` (`$XDG_RUNTIME_DIR`; without one, the config folder).
-    pub fn socket_path() -> Option<PathBuf> {
-        let base = dirs::runtime_dir().or_else(dirs::config_dir)?;
-        Some(base.join("pinohub").join("link.sock"))
-    }
-
     pub async fn open() -> std::io::Result<UnixStream> {
-        let path = socket_path().ok_or_else(|| std::io::Error::other("no folder for the socket"))?;
+        let path = pinohub_link::pc::socket_path()
+            .ok_or_else(|| std::io::Error::other("no folder for the socket"))?;
         UnixStream::connect(path).await
     }
 }
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::c_void;
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    /// The user's SID as text (`S-1-5-21-…`).
-    fn user_sid() -> std::io::Result<String> {
-        unsafe {
-            let mut token: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let mut len = 0u32;
-            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
-            let mut buf = vec![0u8; len as usize];
-            let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut c_void, len, &mut len);
-            CloseHandle(token);
-            if ok == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text as *mut c_void);
-            Ok(sid)
-        }
-    }
 
     pub async fn open() -> std::io::Result<NamedPipeClient> {
-        let name = format!(r"\\.\pipe\pinohub-link-{}", user_sid()?);
-        ClientOptions::new().open(name)
+        ClientOptions::new().open(pinohub_link::pc::pipe_name()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn pinohubs_lines_are_read() {
-        let s = json!({"type": "ready", "v": 1, "url": "http://s:8100", "state": "connected", "login": "a@github"});
-        let Some(Line::Server(s)) = parse(&s) else { panic!() };
-        assert!(s.installed);
-        assert_eq!((s.url.as_str(), s.state.as_str(), s.login.as_str()), ("http://s:8100", "connected", "a@github"));
-
-        let p = json!({"type": "push", "v": 1, "app": "offsave", "seq": 3, "at": 9, "data": {"n": 1}});
-        assert_eq!(
-            parse(&p),
-            Some(Line::Push(Push { v: 1, app: "offsave".into(), seq: 3, at: 9, data: json!({"n": 1}) }))
-        );
-        // A newer interface than this library reads
-        assert_eq!(parse(&json!({"type": "push", "v": 99, "app": "offsave"})), None);
-
-        assert_eq!(parse(&json!({"type": "up_result", "id": 4, "ok": true, "reason": ""})), Some(Line::UpResult(4, Ok(()))));
-        assert_eq!(
-            parse(&json!({"type": "up_result", "id": 4, "ok": false, "reason": "server_old"})),
-            Some(Line::UpResult(4, Err("server_old".into())))
-        );
-        assert_eq!(parse(&json!({"type": "what"})), None);
-    }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
