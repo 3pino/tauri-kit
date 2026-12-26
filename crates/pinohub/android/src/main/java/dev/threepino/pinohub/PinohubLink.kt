@@ -13,21 +13,28 @@ import java.security.MessageDigest
 object PinohubLink {
     private const val RELEASES = "https://github.com/3pino/pinohub/releases/latest"
 
-    /** The server pinohub holds. [Server.ABSENT] when pinohub is not installed (or is not the genuine one). */
+    /**
+     * The server pinohub holds. [Server.ABSENT] when pinohub is not installed (or is not the genuine one).
+     * Installed but without an answer (too old to have the provider, or it failed): `v` is 0.
+     */
     fun server(ctx: Context): Server {
-        // The authority is first come, first served: check who runs it before trusting an answer
-        val provider = ctx.packageManager.resolveContentProvider(Contract.AUTHORITY, 0)
-        if (provider == null || provider.packageName != Contract.PINOHUB_PACKAGE) return Server.ABSENT
         if (!Contract.isGenuine(signers(ctx, Contract.PINOHUB_PACKAGE))) return Server.ABSENT
+        val version = runCatching { ctx.packageManager.getPackageInfo(Contract.PINOHUB_PACKAGE, 0).versionName }.getOrNull() ?: ""
+        val unanswered = Server(installed = true, version = version)
+        // The authority is first come, first served: check who runs it before trusting an answer
+        val provider = ctx.packageManager.resolveContentProvider(Contract.AUTHORITY, 0) ?: return unanswered
+        if (provider.packageName != Contract.PINOHUB_PACKAGE) return Server.ABSENT
         return try {
             ctx.contentResolver.query(Uri.parse("content://${Contract.AUTHORITY}/server"), null, null, null, null)?.use { c ->
-                if (!c.moveToFirst()) return@use Server(installed = true)
-                fun str(name: String) = c.getColumnIndex(name).takeIf { it >= 0 }?.let { c.getString(it) } ?: ""
+                if (!c.moveToFirst()) return@use unanswered
                 val v = c.getColumnIndex("v").takeIf { it >= 0 }?.let { c.getInt(it) } ?: 0
-                Server(true, false, v, str("url"), str("login"), str("state").ifEmpty { "off" }, str("error"))
-            } ?: Server(installed = true)
+                Server.of(v, version) { name -> c.getColumnIndex(name).takeIf { it >= 0 }?.let { c.getString(it) } }
+            } ?: unanswered
         } catch (e: SecurityException) {
-            Server(installed = true, denied = true)
+            unanswered.copy(denied = true)
+        } catch (e: Exception) {
+            // pinohub went away while being asked
+            unanswered
         }
     }
 

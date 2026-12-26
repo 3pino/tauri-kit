@@ -1,70 +1,39 @@
 //! The link between an app and pinohub (3pino Works): pinohub keeps the address of 3pino Works
 //! Server and hands the apps their messages. The app has no server settings of its own.
 //!
-//! - **The server** (`plugin:pinohub|server`): the address, the login on it and the connection state.
-//!   Android asks pinohub's content provider (Kotlin, see `android/`); a PC reads pinohub's config file
-//!   ([`config`]). An app's code does not care which: it gets a [`Server`].
+//! - **The server** (`plugin:pinohub|server`): what stands between the app and the server ([`Phase`]: pinohub
+//!   missing, too old, stopped, no server set, or pinohub's own connection), the address and the login, and
+//!   pinohub's tailnet ([`Server`], the same on every OS). Android asks pinohub's content provider (Kotlin, see
+//!   `android/`); a PC keeps a connection to the running pinohub and tells the screen each change
+//!   ([`SERVER_EVENT`]).
 //! - **Messages** (Android): pinohub's broadcast reaches the library's `PushReceiver`, which calls the
-//!   app's `PinohubHandler` (named in the manifest). See the README. On a PC, a running app connects to
-//!   pinohub with [`handoff::connect`] (a local socket or pipe), which also sends the app's `up`.
-//! - `plugin:pinohub|open` opens pinohub (or its download page); `plugin:pinohub|setup` `{ server }`
-//!   hands pinohub an address the app used to keep (pinohub asks the user before using it). Android only.
+//!   app's `PinohubHandler` (named in the manifest). See the README. On a PC, an app that wants them connects
+//!   with [`handoff::connect`] (a local socket or pipe), which also sends the app's `up`.
+//! - `plugin:pinohub|open` opens pinohub (a PC: starts it), or its download page;
+//!   `plugin:pinohub|setup` `{ server }` hands pinohub an address the app used to keep (pinohub asks the user
+//!   before using it; Android only).
+//! - The environment variable [`ENV_SERVER_URL`] (a PC, development) replaces pinohub's address.
 //!
 //! Usage in an app: `.plugin(tauri_plugin_pinohub::init())` and the permission `pinohub:default`.
-//! A PC app that only needs the address (no webview command) can call [`config::server_url`] directly.
+//! A PC app that only needs the address (no webview command) can call [`config::server_url`] directly, and a
+//! CLI without Tauri uses the `pinohub-link` crate.
 
-pub mod config;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod handoff;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::{
     plugin::{Builder, TauriPlugin},
     AppHandle, Runtime,
 };
 
-/// The version of the interface this plugin speaks (pinohub's `Link.VERSION`).
-pub const INTERFACE_VERSION: u32 = 1;
+/// pinohub's config file and the server's address on a PC.
+pub use pinohub_link::config;
+pub use pinohub_link::{Phase, Server, ENV_SERVER_URL, INTERFACE_VERSION, MIN_VERSION};
 
-/// What pinohub says about the server. The same fields as the Kotlin side (`Server`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Server {
-    /// pinohub is there (Android: the genuine app is installed; a PC: its config file was read).
-    pub installed: bool,
-    /// pinohub refused the question (the app is not one of the 3pino Works apps it knows).
-    #[serde(default)]
-    pub denied: bool,
-    /// The interface version pinohub speaks (0: unknown).
-    #[serde(default)]
-    pub v: u32,
-    /// `http://host:8100`; empty when no server is set.
-    #[serde(default)]
-    pub url: String,
-    /// Who we are on the server (empty until connected).
-    #[serde(default)]
-    pub login: String,
-    /// `connected`, `connecting`, `off`; `unknown` when pinohub does not tell (a PC).
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub error: String,
-}
-
-impl Server {
-    /// pinohub is not there.
-    pub fn absent() -> Self {
-        Self { installed: false, denied: false, v: 0, url: String::new(), login: String::new(), state: "off".into(), error: String::new() }
-    }
-
-    /// What a PC knows from the config file alone.
-    pub fn from_config(url: Option<String>) -> Self {
-        match url {
-            Some(url) => Self { installed: true, v: INTERFACE_VERSION, url, state: "unknown".into(), ..Self::absent() },
-            None => Self::absent(),
-        }
-    }
-}
+/// The event a PC's screen hears when what pinohub says changes; the payload is a [`Server`]. Android has none
+/// (the screen asks again).
+pub const SERVER_EVENT: &str = "pinohub://server";
 
 #[derive(Serialize)]
 struct SetupArgs {
@@ -78,8 +47,17 @@ mod platform {
 
     pub struct Android<R: Runtime>(pub PluginHandle<R>);
 
-    pub fn server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
-        app.state::<Android<R>>().0.run_mobile_plugin("server", ()).map_err(|e| e.to_string())
+    pub fn current<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+        let answered: Server = app
+            .state::<Android<R>>()
+            .0
+            .run_mobile_plugin("server", ())
+            .map_err(|e| e.to_string())?;
+        Ok(pinohub_link::judge::android(answered))
+    }
+
+    pub async fn server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+        current(app)
     }
 
     pub fn open<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
@@ -91,17 +69,88 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "android"))]
+#[cfg(any(windows, target_os = "linux"))]
 mod platform {
-    use super::{Server, SetupArgs};
-    use tauri::{AppHandle, Runtime};
+    use super::{Server, SetupArgs, SERVER_EVENT};
+    use pinohub_link::{override_url, pc};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+    use tauri::{AppHandle, Emitter, Manager, Runtime};
+    use tokio::sync::watch;
 
-    pub fn server<R: Runtime>(_app: &AppHandle<R>) -> Result<Server, String> {
-        Ok(Server::from_config(crate::config::server_url()))
+    const RELEASES: &str = "https://github.com/3pino/pinohub/releases/latest";
+    /// How long the first question waits for the connection to pinohub.
+    const FIRST_ANSWER: Duration = Duration::from_millis(2500);
+
+    /// What the connection to pinohub last said. Started at the first question.
+    #[derive(Default)]
+    pub struct Watching(OnceLock<watch::Receiver<Option<Server>>>);
+
+    /// The name this app connects as: the second part of its identifier (`dev.disnans.app` -> `disnans`), which is
+    /// its name on the server.
+    pub(super) fn app_name(identifier: &str) -> String {
+        let part = identifier.split('.').nth(1).unwrap_or(identifier);
+        pinohub_link::protocol::client_name(part)
     }
 
+    fn watching<R: Runtime>(app: &AppHandle<R>) -> Option<watch::Receiver<Option<Server>>> {
+        let state = app.try_state::<Watching>()?;
+        let rx = state.0.get_or_init(|| {
+            let (tx, rx) = watch::channel(None);
+            let app = app.clone();
+            pc::watch(app_name(&app.config().identifier), move |server| {
+                tx.send_replace(Some(server.clone()));
+                let _ = app.emit(SERVER_EVENT, &server);
+            });
+            rx
+        });
+        Some(rx.clone())
+    }
+
+    /// Asks pinohub once, on a connection of its own.
+    fn ask<R: Runtime>(app: &AppHandle<R>) -> Server {
+        pc::status(&app_name(&app.config().identifier))
+    }
+
+    pub async fn server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+        if let Some(url) = override_url() {
+            return Ok(Server::overridden(url));
+        }
+        let told = match watching(app) {
+            Some(mut rx) => tokio::time::timeout(FIRST_ANSWER, rx.wait_for(Option::is_some))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|server| server.clone()),
+            None => None,
+        };
+        if let Some(server) = told {
+            return Ok(server);
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || ask(&app))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Without waiting on the runtime: what the connection said, or one question (up to two seconds).
+    pub fn current<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+        if let Some(url) = override_url() {
+            return Ok(Server::overridden(url));
+        }
+        let told = app
+            .try_state::<Watching>()
+            .and_then(|state| state.0.get().and_then(|rx| rx.borrow().clone()));
+        Ok(told.unwrap_or_else(|| ask(app)))
+    }
+
+    /// Starts pinohub (running already: its window opens); not installed: its download page.
     pub fn open<R: Runtime>(_app: &AppHandle<R>) -> Result<(), String> {
-        Err("opening pinohub is Android only".into())
+        if pc::installed().and_then(|i| i.program).is_some() {
+            pc::launch().map_err(|e| e.to_string())
+        } else {
+            open::that_detached(RELEASES).map_err(|e| e.to_string())
+        }
     }
 
     pub fn setup<R: Runtime>(_app: &AppHandle<R>, server: String) -> Result<(), String> {
@@ -110,15 +159,49 @@ mod platform {
     }
 }
 
-/// Returns the server information from pinohub (Android: content provider via Kotlin;
-/// PC: pinohub's config file). Usable from Rust commands and plugins such as `tauri-plugin-diag`.
+/// An OS pinohub has no app for: only its settings file, if there is one.
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+mod platform {
+    use super::{Phase, Server, SetupArgs};
+    use tauri::{AppHandle, Runtime};
+
+    pub fn current<R: Runtime>(_app: &AppHandle<R>) -> Result<Server, String> {
+        Ok(match crate::config::server_url() {
+            Some(url) => Server {
+                phase: Phase::Connected,
+                installed: true,
+                url,
+                state: "unknown".into(),
+                ..Server::absent()
+            },
+            None => Server::absent(),
+        })
+    }
+
+    pub async fn server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
+        current(app)
+    }
+
+    pub fn open<R: Runtime>(_app: &AppHandle<R>) -> Result<(), String> {
+        Err("there is no pinohub for this OS".into())
+    }
+
+    pub fn setup<R: Runtime>(_app: &AppHandle<R>, server: String) -> Result<(), String> {
+        let _ = SetupArgs { server };
+        Err("there is no pinohub for this OS".into())
+    }
+}
+
+/// Returns the server information from pinohub (Android: content provider via Kotlin; a PC: the connection to the
+/// running pinohub). Usable from Rust commands and plugins such as `tauri-plugin-diag`; it may block briefly. The
+/// address is filled on a PC also while pinohub does not run (from its config file).
 pub fn get_server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
-    platform::server(app)
+    platform::current(app)
 }
 
 #[tauri::command]
 async fn server<R: Runtime>(app: AppHandle<R>) -> Result<Server, String> {
-    platform::server(&app)
+    platform::server(&app).await
 }
 
 #[tauri::command]
@@ -141,7 +224,13 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
                 let handle = api.register_android_plugin("dev.threepino.pinohub", "PinohubPlugin")?;
                 app.manage(platform::Android(handle));
             }
-            #[cfg(not(target_os = "android"))]
+            #[cfg(any(windows, target_os = "linux"))]
+            {
+                use tauri::Manager;
+                app.manage(platform::Watching::default());
+                let _ = api;
+            }
+            #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
             let _ = (app, api);
             Ok(())
         })
@@ -153,30 +242,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pc_without_a_config_has_no_pinohub() {
-        assert_eq!(Server::from_config(None), Server::absent());
-        assert!(!Server::absent().installed);
-    }
-
-    #[test]
-    fn a_pc_with_a_config_knows_only_the_address() {
-        let s = Server::from_config(Some("http://100.64.0.1:8100".into()));
-        assert!(s.installed);
-        assert_eq!(s.url, "http://100.64.0.1:8100");
-        assert_eq!(s.state, "unknown");
-        assert_eq!(s.v, INTERFACE_VERSION);
-    }
-
-    #[test]
-    fn the_android_answer_deserializes() {
-        let s: Server = serde_json::from_str(
-            r#"{"installed":true,"v":1,"url":"http://s:8100","login":"a@github","state":"connected","error":""}"#,
+    fn the_android_answer_deserializes_and_is_judged() {
+        let answered: Server = serde_json::from_str(
+            r#"{"installed":true,"v":1,"url":"http://s:8100","login":"a@github","state":"connected","error":"",
+                "version":"0.3.16","tailnet":"running","serverPeer":"online","problem":""}"#,
         )
         .unwrap();
+        let s = pinohub_link::judge::android(answered);
+        assert_eq!((s.phase, s.tailnet.as_str(), s.server_peer.as_str()), (Phase::Connected, "running", "online"));
         assert!(s.installed && !s.denied);
         assert_eq!(s.login, "a@github");
         // pinohub missing: the Kotlin side sends only what it knows
         let s: Server = serde_json::from_str(r#"{"installed":false}"#).unwrap();
-        assert_eq!(s.url, "");
+        let s = pinohub_link::judge::android(s);
+        assert_eq!((s.phase, s.url.as_str(), s.server_peer.as_str()), (Phase::Missing, "", "unknown"));
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn an_app_connects_as_its_name_on_the_server() {
+        assert_eq!(platform::app_name("dev.disnans.app"), "disnans");
+        assert_eq!(platform::app_name("dev.kakiume.tool"), "kakiume");
+        assert_eq!(platform::app_name("dev.pinohub.app"), "app");
+        assert_eq!(platform::app_name("Some_App"), "someapp");
+        assert_eq!(platform::app_name("dev..app"), "app");
     }
 }

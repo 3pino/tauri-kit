@@ -10,7 +10,8 @@
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
-| [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスを尋ねる（Android は Pinohub に、PC は設定ファイル）。Android では、Pinohub が渡す通知を受ける |
+| [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスと状態を尋ねる。Pinohub を開く。Android では、Pinohub が渡す通知を受ける |
+| [`pinohub-link`](crates/pinohub-link) | CLI 向けに、サーバーのアドレスと Pinohub の状態を読む（Tauri に依存しない。`tauri-plugin-pinohub` の中身） |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
@@ -209,13 +210,59 @@ JS から呼ぶコマンド（`plugin:pinohub|…`）:
 
 | コマンド | 引数 | 返り値 |
 | --- | --- | --- |
-| `server` | なし | `{ installed, denied, v, url, login, state, error }`。Android は Pinohub に尋ねる。PC は Pinohub の設定ファイル（`PINOHUB_CONFIG_DIR`、無ければ `~/.3pino-works/pinohub/`、さらに無ければ従来の `<設定のフォルダ>/pinohub/`。各フォルダ内は `settings.jsonc` の次に `config.json`）を読む（`url` だけ。`state` は `unknown`） |
-| `open` | なし | なし（Android: Pinohub を開く。無ければダウンロードのページ） |
+| `server` | なし | 下の「状態」。Android は Pinohub に尋ねる。PC は起動している Pinohub につなぎ続ける |
+| `open` | なし | なし（Pinohub を開く。PC は起動する。無ければダウンロードのページ） |
 | `setup` | `{ server }` | なし（Android: 前に自分で持っていたアドレスを Pinohub に渡す。Pinohub が、利用者に尋ねてから使う） |
 
-- `url` が空なら、サーバーは未設定。`installed` が偽なら、Pinohub が無い（Android は、本物の Pinohub の署名まで確認する）。アプリは、その画面で「Pinohub で設定」を出す
-- アプリは、`url` に自分のパス（`/disnans`・`/offsave`）を足して使う
-- Rust だけで足りるとき（PC のアプリ）は、`tauri_plugin_pinohub::config::server_url()` が設定ファイルを直接読む
+PC では、状態が変わるたびに画面へイベント `pinohub://server`（中身は状態）を送る（受け取るには `core:event:default` の権限）。Android には無いので、画面が読み直す。画面では `@3pino/app-kit-web/pinohub` を使う。
+
+#### 状態
+
+PC と Android で同じ形。Rust では `tauri_plugin_pinohub::get_server(app)` が同じもの（`Server`）を返す。
+
+| 項目 | 値 |
+| --- | --- |
+| `phase` | 接続を妨げているもの。下の表 |
+| `installed` / `denied` | Pinohub がある（Android は、本物の Pinohub の署名まで確認する）／ Pinohub がこのアプリを拒んだ |
+| `url` | サーバーのアドレス。アプリは自分のパス（`/disnans`・`/offsave`）を足して使う |
+| `login` / `state` / `error` | Pinohub 自身の接続（`connected`・`connecting`・`off`）と、その失敗の文 |
+| `v` / `version` | 受け渡しの版 ／ Pinohub の版（分からなければ空） |
+| `tailnet` | `off`・`starting`・`login`・`approval`・`running`・`os`（OS の Tailscale に任せている） |
+| `serverPeer` | サーバーのデバイス: `online`・`offline`・`unknown` |
+| `problem` | このデバイスからの経路の問題の文（そのまま画面に出せる）。無ければ空 |
+| `overridden` | アドレスが `PINOHUB_SERVER_URL` から |
+
+古い Pinohub（v0.3.16）は `tailnet`・`serverPeer`・`problem` を返さない（空・`unknown`・空）。
+
+| `phase` | 意味 | アプリ |
+| --- | --- | --- |
+| `missing` | Pinohub が無い | 接続しない |
+| `old` | Pinohub が 0.3.16 より古い（`-beta` は除いて比べる。版が読めないときは古いとしない） | 接続しない |
+| `stopped` | Pinohub が停止中 | 接続しない |
+| `unset` | サーバーが未設定 | 接続しない |
+| `denied` | Pinohub がこのアプリを拒んだ | 接続しない |
+| `connecting` | Pinohub がサーバーに未接続 | 接続する |
+| `connected` | Pinohub がサーバーに接続済み | 接続する |
+
+- PC の Pinohub の有無は、Linux はプログラム `pinohub-app`、Windows はアンインストール情報で調べる。停止中は、`url` を Pinohub の設定ファイル（`PINOHUB_CONFIG_DIR`、無ければ `~/.3pino-works/pinohub/`、さらに無ければ従来の `<設定のフォルダ>/pinohub/`）から読む
+- PC の版は、Pinohub が記録する `started_version`（停止中はパッケージの版を優先）
+- PC の接続先は、Linux は `$XDG_RUNTIME_DIR`、`/run/user/<uid>`、設定のフォルダの順に `pinohub/link.sock` を探す（cron や `sudo -u` からでもつながる）。Windows のパイプは、所有者が本人（か管理者）の場合のみ使う
+- `stopped` は一時的なことがある（Pinohub より先にアプリが起動した、Android の v0.3.16 のコアの起動中）。画面はすぐに確定せず、読み取りを続ける（app-kit-web の部品は、少しの間「接続中」を出す）
+- 開発では、環境変数 `PINOHUB_SERVER_URL` が Pinohub のアドレスに代わる（PC。画面には出さない）。本番と分けるにはこれを使う。`PINOHUB_CONFIG_DIR` を指定しても、本番の Pinohub が起動中なら、画面と `pc::status` はそのアドレスを使う
+- アドレスだけが要る Rust のコードは、`tauri_plugin_pinohub::config::server_url()`（`PINOHUB_SERVER_URL`、無ければ設定ファイル）
+
+#### CLI
+
+Tauri を使わない CLI は、`pinohub-link` を使う。
+
+```toml
+pinohub-link = { git = "https://github.com/3pino/tauri-kit", tag = "v0.15.0" }
+```
+
+```rust
+let s = pinohub_link::pc::status("disnans"); // PINOHUB_SERVER_URL も見る。応答が無ければ最大 2 秒
+if s.phase.blocks() { /* missing・old・stopped・unset を伝える */ } else { /* s.url */ }
+```
 
 ### メッセージを受ける（Android）
 
@@ -238,6 +285,7 @@ class MyHandler : PinohubHandler {
 - アプリは起動していなくてもよい（このために、プロセスが起こされる）
 - 通知を出すのは、いつもアプリ。Pinohub は、アプリの代わりに通知を出さない
 - 画面（JS）には渡さない。画面があるときは、`server` を読み直す（アプリに戻ったときなど）
+- Kotlin の `PinohubLink.server(context)` は、上の項目のうち `phase` と `overridden` を除くものを返す（判定は Rust の側）
 
 ### サーバーに送る（Android）
 
@@ -265,6 +313,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 - Pinohub が動いていない間は、2 秒から 1 分まで、間を空けながらつなぎ直す
 - `up` の結果は、送れたら `Ok`。だめなら理由: `not_running`（Pinohub が動いていない）・`timeout`・`not_connected`・`server_old`・`bad_json`。サーバーの応答は `Event::Push` に届く
 - 受け取るのは、動いている間だけ。止まっている間のメッセージは届かない
+- 状態を読むだけなら不要。`server` コマンドは、別に接続を 1 本持つ（届いたメッセージは読み捨てる）
 
 ## dev-ipc と tauri-plugin-dev の使い方
 
