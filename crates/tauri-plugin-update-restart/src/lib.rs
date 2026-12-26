@@ -70,6 +70,8 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
         commands::set_work,
         commands::set_keep,
         commands::set_hooks,
+        commands::set_snapshot,
+        commands::ack_hook,
         commands::finish_hook,
         commands::desktop::status,
         commands::desktop::prepare,
@@ -83,6 +85,8 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
         commands::set_work,
         commands::set_keep,
         commands::set_hooks,
+        commands::set_snapshot,
+        commands::ack_hook,
         commands::finish_hook,
     ]);
     #[cfg(any(windows, target_os = "linux", target_os = "android"))]

@@ -127,7 +127,7 @@ impl<R: Runtime> Shared<R> {
     }
 
     fn save_hooks_now(&self) -> Vec<(Owner, Hook<Saved>)> {
-        let mut hooks = self.hooks.hooks(HookPhase::Save);
+        let mut hooks = self.hooks.hooks(HookPhase::Save, &self.log);
         for (name, hook) in lock(&self.save_hooks).iter() {
             let (app, hook) = (self.app.clone(), hook.clone());
             hooks.push((Owner::Rust(name.clone()), blocking(move || hook(&app))));
@@ -137,7 +137,7 @@ impl<R: Runtime> Shared<R> {
 
     fn interrupt_hooks_now(&self) -> Vec<(Owner, Hook<()>)> {
         let mut hooks: Vec<(Owner, Hook<()>)> = Vec::new();
-        for (owner, answer) in self.hooks.hooks(HookPhase::Interrupt) {
+        for (owner, answer) in self.hooks.hooks(HookPhase::Interrupt, &self.log) {
             hooks.push((owner, Box::pin(async move { answer.await.map(|_| ()) })));
         }
         for (i, hook) in lock(&self.interrupt_hooks).iter().enumerate() {

@@ -6,6 +6,8 @@ permissions = [
     "allow-set-work",
     "allow-set-keep",
     "allow-set-hooks",
+    "allow-set-snapshot",
+    "allow-ack-hook",
     "allow-finish-hook",
     "allow-status",
     "allow-prepare",
