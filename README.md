@@ -108,7 +108,7 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 | `install` | なし | `download` で取ったものを入れる。`{ via }`、または `{ again: true }`（`download` をやり直す） |
 | `download_and_install` | `{ url, onProgress: Channel<{ downloaded, total }> }` | `{ via }`（Pinohub に頼んだか、取ってインストーラーを開いたか） |
 
-- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `development/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す
+- [Pinohub](https://github.com/3pino/pinohub) が入っていて Shizuku が使えるときは、Pinohub に頼む（pinohub の `development/link.md` の「更新を頼む」）。Pinohub が入れるので、許可もインストーラーの画面も要らない。進み具合は `onProgress` に届き、入れ終わると Android がアプリを入れ替える。Pinohub が失敗したときは、許可があればインストーラーで入れ直す。`install` の後、Pinohub が `downloaded` のまま 30 秒たったときも失敗にする
 - `update_download` の無い Pinohub（v0.3.16-beta.10 以前）には、取得とインストールを分けて頼めない（`download` は `{ ready: false }`）
 - Pinohub に頼むのは、本物の Pinohub（パッケージ名と署名の証明書。`tauri-plugin-pinohub` と同じ確認の方法）のときだけ。Pinohub 自身の更新は頼まない
 - `url` は `https://github.com/<repo>/releases/download/…….apk` だけ通る

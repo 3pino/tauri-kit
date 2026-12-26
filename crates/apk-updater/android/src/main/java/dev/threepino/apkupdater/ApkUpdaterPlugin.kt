@@ -187,7 +187,7 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
 
   /**
    * Installs what `download` got ready. `{ via }` once pinohub installs it or the installer is opened. `{ again: true }`
-   * when pinohub could not install what it held: `download` again.
+   * when it is gone (pinohub could not install what it held, or Android cleared the cache): `download` again.
    */
   @Command
   fun install(invoke: Invoke) {
@@ -200,6 +200,11 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
       try {
         when (got) {
           is Ready.Apk -> {
+            if (!ApkRules.stillThere(got.file)) {
+              ready = null
+              invoke.resolve(JSObject().put("again", true))
+              return@Thread
+            }
             openInstaller(got.file)
             invoke.resolve(JSObject().put("via", "installer"))
           }
@@ -210,8 +215,7 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
               return@Thread
             }
             ready = null
-            // Else pinohub restarted or held it too long, and can download it again
-            if (why != "lost" && why != "not_downloaded") {
+            if (!PinohubWait.canDownloadAgain(why)) {
               installerTakesOver(why)
               pinohubGaveUp = got.url
             }
@@ -236,11 +240,16 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
    */
   private fun awaitPinohub(progress: Channel?, until: PinohubWait.Step): String? {
     var misses = 0
+    // Since when pinohub has answered `downloaded` without a break
+    var heldSince: Long? = null
     while (true) {
       Thread.sleep(POLL_MS)
       val status = PinohubUpdates.status(activity)
       misses = if (status == null) misses + 1 else 0
-      when (val step = PinohubWait.step(status?.state, status?.error, misses)) {
+      val now = System.nanoTime() / 1_000_000
+      heldSince = if (status?.state == "downloaded") heldSince ?: now else null
+      val heldMs = heldSince?.let { now - it } ?: 0
+      when (val step = PinohubWait.step(status?.state, status?.error, misses, heldMs)) {
         is PinohubWait.Step.Failed -> return step.reason
         until, PinohubWait.Step.Installing -> return null
         else -> if (status != null && status.state == "downloading") {

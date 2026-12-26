@@ -2,6 +2,8 @@ package dev.threepino.apkupdater
 
 import dev.threepino.apkupdater.PinohubWait.Step
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PinohubWaitTest {
@@ -13,6 +15,23 @@ class PinohubWaitTest {
   @Test
   fun aHeldDownloadIsItsOwnStep() {
     assertEquals(Step.Downloaded, PinohubWait.step("downloaded", "", 0))
+  }
+
+  @Test
+  fun aDownloadHeldTooLongIsNotBeingInstalled() {
+    assertEquals(Step.Downloaded, PinohubWait.step("downloaded", "", 0, PinohubWait.MAX_HELD_MS - 1))
+    assertEquals(Step.Failed("not_installing"), PinohubWait.step("downloaded", "", 0, PinohubWait.MAX_HELD_MS))
+    // Only that state is timed
+    assertEquals(Step.Wait, PinohubWait.step("downloading", "", 0, PinohubWait.MAX_HELD_MS))
+  }
+
+  @Test
+  fun onlyWhatPinohubNoLongerHoldsIsAskedForAgain() {
+    assertTrue(PinohubWait.canDownloadAgain("lost"))
+    assertTrue(PinohubWait.canDownloadAgain("not_downloaded"))
+    assertFalse(PinohubWait.canDownloadAgain("not_installing"))
+    assertFalse(PinohubWait.canDownloadAgain("install_failed"))
+    assertFalse(PinohubWait.canDownloadAgain("no_answer"))
   }
 
   @Test

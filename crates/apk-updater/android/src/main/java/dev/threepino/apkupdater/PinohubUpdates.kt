@@ -107,14 +107,26 @@ object PinohubWait {
   /** Answers pinohub may miss in a row (it is restarting, say) before the app stops waiting. */
   const val MAX_MISSES = 10
 
-  /** [state] is null when pinohub did not answer; [misses] counts those in a row, this one included. */
-  fun step(state: String?, error: String?, misses: Int): Step = when (state) {
+  /** How long a download may stay held once the app waits for the install. */
+  const val MAX_HELD_MS = 30_000L
+
+  /**
+   * [state] is null when pinohub did not answer; [misses] counts those in a row, this one included. [heldMs] is how
+   * long it has answered `downloaded` without a break.
+   */
+  fun step(state: String?, error: String?, misses: Int, heldMs: Long = 0): Step = when (state) {
     null -> if (misses >= MAX_MISSES) Step.Failed("no_answer") else Step.Wait
     "downloading" -> Step.Wait
-    "downloaded" -> Step.Downloaded
+    "downloaded" -> if (heldMs >= MAX_HELD_MS) Step.Failed("not_installing") else Step.Downloaded
     "installing", "done" -> Step.Installing
     "failed" -> Step.Failed(error?.ifEmpty { null } ?: "install_failed")
     // No install (pinohub restarted and forgot it)
     else -> Step.Failed("lost")
   }
+
+  /**
+   * Whether pinohub can be asked to download again what it could not install for [reason]: it no longer holds it. Else
+   * the app's own installer takes over.
+   */
+  fun canDownloadAgain(reason: String): Boolean = reason == "lost" || reason == "not_downloaded"
 }

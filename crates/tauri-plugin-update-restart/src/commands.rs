@@ -97,6 +97,86 @@ pub(crate) fn finish_hook<R: Runtime>(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use serde_json::json;
+    use tauri::ipc::InvokeResponseBody;
+    use tauri::test::MockRuntime;
+    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+    use super::*;
+    use crate::logging::Log;
+    use crate::restore::Store;
+    use crate::state::{Shared, now_ms};
+
+    /// The commands as a webview calls them
+    #[test]
+    fn a_window_that_restored_or_cannot_save_what_it_keeps_keeps_the_app_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("update-restart.json");
+        // As the version before left it
+        let draft = Saved {
+            state: None,
+            keep: Some(json!("draft")),
+        };
+        let windows = BTreeMap::from([("main".to_owned(), draft)]);
+        Store::load(Some(file.clone()), now_ms())
+            .write(now_ms(), None, windows, BTreeMap::new())
+            .unwrap();
+
+        let app = tauri::test::mock_app();
+        let shared = Arc::new(Shared::<MockRuntime>::new(
+            app.handle().clone(),
+            "kit-commands-test".to_owned(),
+            Some(file),
+            Log::default(),
+        ));
+        app.manage(UpdateRestart(shared.clone()));
+        let window = WebviewWindowBuilder::new(&app, "main", WebviewUrl::default())
+            .build()
+            .expect("window");
+        let webview = || window.as_ref().clone();
+
+        let (asked, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let on_request = Channel::new(move |body| {
+            if let InvokeResponseBody::Json(json) = body {
+                let request: Value = serde_json::from_str(&json).unwrap();
+                let _ = asked.send(request["id"].as_u64().unwrap());
+            }
+            Ok(())
+        });
+        let restored = set_hooks(webview(), app.state(), true, false, on_request);
+        assert_eq!(restored.keep, Some(json!("draft")));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // No answer, after what was to keep was given back
+            assert!(shared.save_now(None).await.is_err());
+            requests.recv().await.expect("asked");
+
+            // Nothing to keep any more: it closes without an answer
+            set_keep(webview(), app.state(), false);
+            assert!(shared.save_now(None).await.is_ok());
+            requests.recv().await.expect("asked");
+
+            // It answers that something could not be saved
+            let (saved, answered) = tokio::join!(shared.save_now(None), async {
+                let id = requests.recv().await.expect("asked");
+                let failed = Some("draft".to_owned());
+                finish_hook(webview(), app.state(), id, None, None, failed)
+            });
+            assert_eq!(answered, Ok(()));
+            assert!(saved.is_err());
+        });
+    }
+}
+
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod desktop {
     use serde::Serialize;
