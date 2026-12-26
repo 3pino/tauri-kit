@@ -417,7 +417,8 @@ let saved = update.take("queue"); // 開き直した後
 - 作業の種類: `Call`（通話中）・`Send`（送信中）・`Transfer`（転送中）・`Files`（ファイル操作中）・`Download`（ダウンロード中）・`Unsaved`（未保存の編集あり）・`Display`（拡張画面の接続中）
 - `Saved` の `state` は画面の状態で、10 分より後の起動では戻りません。`keep` は未送信・未保存の内容で、受け取るまで残ります。受け取った後も必要な間は、保存のたびに返します
 - `keep` の `None` はまだ受け取っていない内容を残し、`Some` は置き換えます。残すものが無ければ `None` を返します
-- `keep` を持つ画面（`set_keep`）の保存が失敗するか 5 秒で終わらないときと、復元ファイルに `keep` を書けないときは、終了しません。画面に出すエラーは「入力中の内容を保存できません」です
+- `keep` を持つ画面（`set_keep`）の保存が失敗するか 5 秒で終わらないときと、復元ファイルに `keep` を書けないときは、終了しません。画面に出すエラーは「入力中の内容を保存できません」です。失敗した画面と理由は、アプリのログに残り、Android では `prepare` の返り値の `detail` にも入ります
+- 背景の画面は、WebView が動かないことがあります。背景にある間は、持っている内容を先に渡します（`set_snapshot`）。依頼に 2 秒で `ack_hook` が返らないときは、その内容を保存の結果とし、中断は待ちません
 - Rust の `on_save` が失敗するか 5 秒で終わらないときは、その内容を除いて終了します
 - ウィンドウの大きさ・位置・最大化・最小化は、プラグインが戻します。全画面のウィンドウは、大きさと位置を残しません。表示の有無は、起動時にメインスレッドで作るウィンドウのみ戻します。起動が終わって 10 秒より後に作るウィンドウは、最小化しません。Linux で一度も表示していないウィンドウは、大きさと位置を残しません（復元した値は残します）
 - `restored()` が `Some` の起動は、更新の後の再起動です。`--hidden` やフォルダの指定などの起動時の引数は使わず、`restored()` で表示していたウィンドウだけを作って表示します
@@ -429,7 +430,9 @@ let saved = update.take("queue"); // 開き直した後
 | `set_work` | `{ kind, active }` | なし。`kind` は `call` などの小文字です |
 | `set_keep` | `{ active }` | なし。このウィンドウに、失えない内容（`keep`）があることを伝えます。`true` の間は、`save` の依頼に `finish_hook` が返らないと終了しません |
 | `set_hooks` | `{ save, interrupt, onRequest: Channel<{ id, phase }> }` | `{ restored, state, keep }`。このウィンドウが保存した内容を 1 回だけ返します。依頼（`phase` は `save`・`interrupt`）には `finish_hook` で答えます。`save` には、返った内容を反映してから答えます |
-| `finish_hook` | `{ id, saved?: { state?, keep? }, error?, keepFailed? }` | なし。`keepFailed`（保存できなかった `keep` の名前）を渡すと、終了しません |
+| `set_snapshot` | `{ saved: { state?, keep? } \| null }` | なし。背景にある間の、このウィンドウの内容です。前面に戻ったときと、内容を変える前に、`null` で取り下げます |
+| `ack_hook` | `{ id }` | なし。依頼を受け取ったことを、すぐ伝えます。伝えた依頼は、`finish_hook` を制限時間まで待ちます |
+| `finish_hook` | `{ id, saved?: { state?, keep? }, error?, keepFailed? }` | なし。`keepFailed`（保存できなかった `keep` の名前と理由）を渡すと、終了しません |
 | `status` | なし | `{ work: [{ kind, label }], mark, … }` |
 | `prepare` | `{ confirmed }` | `{ result: "ready" \| "confirm" \| "busy", status? }`。保存して中断します。`keep` を書けないときはエラーです |
 | `abort` | なし | なし。`prepare` の後にインストーラーが起動しなかったときに呼びます。保存して再起動し、元の状態に戻します。この保存に失敗しても再起動します（`prepare` で保存した内容が残ります） |
@@ -468,7 +471,7 @@ match client::exit("fixplor", Some(&status.mark)).await? {
 Android ではアプリを終了させず、保存して中断します（`prepare`）。アプリは、インストールで入れ替わるまで動き続けます。Kotlin のライブラリ（`android/`）は tauri が組み込み、マニフェストに provider（`<applicationId>.updaterestart`）を足します。provider が答えるのは、本物の Pinohub（パッケージ名と署名の証明書）のみです。
 
 - 作業の登録と、保存・中断のフックは、PC と同じ Rust の API と JS のコマンドです。ウィンドウの大きさなどは保存しません
-- JS のコマンドは `set_work`・`set_keep`・`set_hooks`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。`abort`・`restart` はありません
+- JS のコマンドは `set_work`・`set_keep`・`set_hooks`・`set_snapshot`・`ack_hook`・`finish_hook`・`status`・`prepare` です。`status` は `{ version, pid, windowVisible, work, mark, closing }`、`prepare` は `{ result: "ready" \| "confirm" \| "busy", status? }` を返します。保存できないときは `{ result: "error", message, detail }` です。`abort`・`restart` はありません
 - アプリ内の更新ボタン: 確認 → `tauri-plugin-apk-updater` の `download` → `prepare`（新しい作業があれば、もう一度確認） → `install`（Pinohub に依頼します。無ければシステムのインストーラー）。`download` が `{ ready: false }` の場合は、`prepare` → `download_and_install`
 - 更新しなかった場合、`prepare` で保存した `keep` が戻るのは、30 分以内の起動のみです。ただし、起動しないまま別の更新が入ると、古い `keep` が戻ります
 - 中断（`on_interrupt`・JS の `interrupt`）では作業のみを終え、常駐の接続などは停止せず、アプリは使える状態のままにします。中断した送信は、動いている画面でも未送信にします

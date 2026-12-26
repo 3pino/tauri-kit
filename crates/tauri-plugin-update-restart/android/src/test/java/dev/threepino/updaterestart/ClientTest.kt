@@ -26,6 +26,10 @@ class ClientTest {
         assertEquals(Answer.Ready, parse("""{"result":"ready"}"""))
         assertEquals(Answer.Busy, parse("""{"result":"busy"}"""))
         assertEquals(Answer.Failed("cannot save"), parse("""{"result":"error","message":"cannot save"}"""))
+        assertEquals(
+            Answer.Failed("cannot save / the window main"),
+            parse("""{"result":"error","message":"cannot save","detail":"the window main"}"""),
+        )
         assertTrue(parse("""{"result":"newer"}""") is Answer.Failed)
         assertTrue(parse("not JSON") is Answer.Failed)
     }

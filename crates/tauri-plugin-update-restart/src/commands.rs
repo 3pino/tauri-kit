@@ -71,8 +71,30 @@ pub(crate) fn set_hooks<R: Runtime>(
     }
 }
 
-/// The answer to a request of `set_hooks`. `keep_failed` names what must not be lost and could not be saved: the app
-/// then does not close.
+/// What this webview holds while it is in the background, where it may not run: saved in its place if it does not say
+/// that it got a save request (`ack_hook`). `None` withdraws it, as when the webview is in front again or what it holds
+/// is changing.
+#[tauri::command]
+pub(crate) fn set_snapshot<R: Runtime>(
+    webview: Webview<R>,
+    update: State<'_, UpdateRestart<R>>,
+    saved: Option<Saved>,
+) {
+    update.0.hooks.set_snapshot(webview.label(), saved);
+}
+
+/// The webview got the request `id` of `set_hooks`: its answer is waited for.
+#[tauri::command]
+pub(crate) fn ack_hook<R: Runtime>(
+    webview: Webview<R>,
+    update: State<'_, UpdateRestart<R>>,
+    id: u64,
+) {
+    update.0.hooks.received(webview.label(), id);
+}
+
+/// The answer to a request of `set_hooks`. `keep_failed` names what must not be lost and could not be saved, with why:
+/// the app then does not close.
 #[tauri::command]
 pub(crate) fn finish_hook<R: Runtime>(
     webview: Webview<R>,
@@ -85,7 +107,7 @@ pub(crate) fn finish_hook<R: Runtime>(
     let answer = match (keep_failed, error) {
         (Some(what), _) => {
             update.0.hooks.set_keep(webview.label(), true);
-            Err(format!("cannot save what must not be lost: {what}"))
+            Err(format!("cannot save {what}"))
         }
         (None, Some(error)) => Err(error),
         (None, None) => Ok(saved.unwrap_or_default()),
@@ -159,6 +181,23 @@ mod tests {
             // No answer, after what was to keep was given back
             assert!(shared.save_now(None).await.is_err());
             requests.recv().await.expect("asked");
+
+            // No answer, but it said what it holds before it stopped running
+            let held = Saved {
+                state: None,
+                keep: Some(json!("draft")),
+            };
+            set_snapshot(webview(), app.state(), Some(held));
+            assert!(shared.save_now(None).await.is_ok());
+            requests.recv().await.expect("asked");
+
+            // It runs (it says that it got the request), so it has to answer
+            let (saved, ()) = tokio::join!(shared.save_now(None), async {
+                let id = requests.recv().await.expect("asked");
+                ack_hook(webview(), app.state(), id);
+            });
+            assert!(saved.is_err());
+            set_snapshot(webview(), app.state(), None);
 
             // Nothing to keep any more: it closes without an answer
             set_keep(webview(), app.state(), false);

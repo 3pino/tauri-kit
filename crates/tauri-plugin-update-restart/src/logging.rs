@@ -7,7 +7,7 @@ use std::time::Duration;
 /// How long to wait for another writer of the log: short, so that closing stays in time
 const LOCK_TIMEOUT: Duration = Duration::from_millis(200);
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Log(Option<diag_log::SingleProcessLog>);
 
 impl Log {

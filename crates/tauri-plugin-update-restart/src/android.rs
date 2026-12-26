@@ -192,7 +192,13 @@ mod bridge {
             let confirmed = Some(confirmed.as_str()).filter(|mark| !mark.is_empty());
             match running.prepare(confirmed) {
                 Ok(outcome) => serde_json::to_string(&outcome),
-                Err(e) => Ok(error(&e.to_string())),
+                // With what could not be saved and why, for whoever asked to record
+                Err(e) => Ok(serde_json::json!({
+                    "result": "error",
+                    "message": e.to_string(),
+                    "detail": e.detail(),
+                })
+                .to_string()),
             }
         })
     }

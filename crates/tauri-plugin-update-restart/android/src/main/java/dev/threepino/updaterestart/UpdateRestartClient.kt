@@ -141,7 +141,10 @@ object UpdateRestartClient {
             "ready" -> Answer.Ready
             "confirm" -> Answer.Confirm(statusOf(json.getJSONObject("status")))
             "busy" -> Answer.Busy
-            "error" -> Answer.Failed(json.optString("message"))
+            // With what could not be saved and why (`detail`), for the asker's log
+            "error" -> Answer.Failed(
+                listOf(json.optString("message"), json.optString("detail")).filter { it.isNotEmpty() }.joinToString(" / "),
+            )
             else -> Answer.Failed("unknown result: $result")
         }
     } catch (e: JSONException) {

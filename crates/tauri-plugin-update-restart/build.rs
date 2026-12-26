@@ -3,6 +3,8 @@ const COMMANDS: &[&str] = &[
     "set_work",
     "set_keep",
     "set_hooks",
+    "set_snapshot",
+    "ack_hook",
     "finish_hook",
     "status",
     "prepare",

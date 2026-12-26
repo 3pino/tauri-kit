@@ -1,6 +1,9 @@
 //! The hooks run before the app closes: save, then interrupt, each with a time limit, so that a hook that hangs or
 //! fails does not keep the app from closing. Except the save of a window that holds what must not be lost: without it,
 //! the app does not close.
+//!
+//! The WebView of a window in the background may not run. So such a window says beforehand what it holds (its
+//! snapshot), and that is saved if it does not say in time that it got the request.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -21,6 +24,8 @@ use crate::restore::{Geometry, Saved, Store};
 pub const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long interrupting may take before the app goes on without it.
 pub const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a window that said what it holds gets to say that it got a request, before it is taken to be not running.
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type Hook<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 
@@ -65,14 +70,37 @@ struct Registration {
 
 type Answer = Result<Saved, String>;
 
+/// A request not answered yet.
+struct Waiting {
+    window: String,
+    done: oneshot::Sender<Answer>,
+    /// The window said that it got the request: it runs, so its answer is waited for
+    received: bool,
+}
+
 #[derive(Default)]
 struct Inner {
     windows: BTreeMap<String, Registration>,
     /// The windows that hold what must not be lost (`keep`)
     keeping: BTreeSet<String>,
-    /// Requests not answered yet: the window asked, and where the answer goes
-    waiting: HashMap<u64, (String, oneshot::Sender<Answer>)>,
+    /// What the windows in the background hold, as they last said it
+    snapshots: BTreeMap<String, Saved>,
+    waiting: HashMap<u64, Waiting>,
     latest: u64,
+}
+
+impl Inner {
+    fn waiting_for(&mut self, label: &str, id: u64) -> Option<&mut Waiting> {
+        self.waiting.get_mut(&id).filter(|w| w.window == label)
+    }
+
+    /// Stops waiting for the request `id` of a window that has not got it but has a snapshot, which is returned.
+    fn stand_in(&mut self, id: u64) -> Option<Saved> {
+        let waiting = self.waiting.get(&id).filter(|w| !w.received)?;
+        let saved = self.snapshots.get(&waiting.window)?.clone();
+        self.waiting.remove(&id);
+        Some(saved)
+    }
 }
 
 /// The hooks of the windows (JavaScript).
@@ -113,36 +141,48 @@ impl WindowHooks {
         lock(&self.inner).keeping.contains(label)
     }
 
+    /// What the window `label` holds while it is in the background, saved in its place if it cannot answer. `None`
+    /// withdraws it: the window is in front again, or what it holds is changing.
+    pub fn set_snapshot(&self, label: &str, saved: Option<Saved>) {
+        let mut inner = lock(&self.inner);
+        match saved {
+            Some(saved) => inner.snapshots.insert(label.to_owned(), saved),
+            None => inner.snapshots.remove(label),
+        };
+    }
+
+    /// The window `label` got the request `id`.
+    pub fn received(&self, label: &str, id: u64) {
+        if let Some(waiting) = lock(&self.inner).waiting_for(label, id) {
+            waiting.received = true;
+        }
+    }
+
     /// Forgets the hooks of a window (closed or reloaded), and stops waiting for its answers. What it held is gone
     /// with it.
     pub fn clear(&self, label: &str) {
         let mut inner = lock(&self.inner);
         inner.windows.remove(label);
         inner.keeping.remove(label);
-        inner
-            .waiting
-            .retain(|_, (window, _)| window.as_str() != label);
+        inner.snapshots.remove(label);
+        inner.waiting.retain(|_, w| w.window != label);
     }
 
     /// The answer of a window. False if no such request waits for this window.
     pub fn finish(&self, label: &str, id: u64, answer: Answer) -> bool {
         let mut inner = lock(&self.inner);
-        if !inner
-            .waiting
-            .get(&id)
-            .is_some_and(|(window, _)| window == label)
-        {
+        if inner.waiting_for(label, id).is_none() {
             return false;
         }
-        let Some((_, done)) = inner.waiting.remove(&id) else {
+        let Some(waiting) = inner.waiting.remove(&id) else {
             return false;
         };
-        let _ = done.send(answer);
+        let _ = waiting.done.send(answer);
         true
     }
 
     /// A hook per window that has one for `phase`; it asks the window when it first runs.
-    pub fn hooks(&self, phase: HookPhase) -> Vec<(Owner, Hook<Saved>)> {
+    pub fn hooks(&self, phase: HookPhase, log: &Log) -> Vec<(Owner, Hook<Saved>)> {
         let inner = lock(&self.inner);
         inner
             .windows
@@ -157,6 +197,7 @@ impl WindowHooks {
                     label.clone(),
                     registration.send.clone(),
                     phase,
+                    log.clone(),
                 );
                 (Owner::Window(label.clone()), hook)
             })
@@ -169,23 +210,49 @@ impl WindowHooks {
     }
 }
 
-fn ask(inner: Arc<Mutex<Inner>>, label: String, send: Sender, phase: HookPhase) -> Hook<Saved> {
+fn ask(
+    inner: Arc<Mutex<Inner>>,
+    label: String,
+    send: Sender,
+    phase: HookPhase,
+    log: Log,
+) -> Hook<Saved> {
     Box::pin(async move {
-        let (done, answer) = oneshot::channel();
+        let (done, mut answer) = oneshot::channel();
         let id = {
             let mut inner = lock(&inner);
             inner.latest += 1;
             let id = inner.latest;
-            inner.waiting.insert(id, (label, done));
+            let waiting = Waiting {
+                window: label.clone(),
+                done,
+                received: false,
+            };
+            inner.waiting.insert(id, waiting);
             id
         };
         if !send(HookRequest { id, phase }) {
             lock(&inner).waiting.remove(&id);
             return Err("the window cannot be asked".to_owned());
         }
-        answer
-            .await
-            .map_err(|_| "the window closed or reloaded".to_owned())?
+        let closed = |_| "the window closed or reloaded".to_owned();
+        if let Ok(answered) = tokio::time::timeout(RECEIVE_TIMEOUT, &mut answer).await {
+            return answered.map_err(closed)?;
+        }
+        // Read now and not as the request was sent: a window that runs withdraws it before what it holds changes
+        let stand_in = lock(&inner).stand_in(id);
+        if let Some(saved) = stand_in {
+            log.warn(&match phase {
+                HookPhase::Save => format!(
+                    "the window {label} does not answer: what it held in the background is saved"
+                ),
+                HookPhase::Interrupt => {
+                    format!("the window {label} does not answer: it is not interrupted")
+                }
+            });
+            return Ok(saved);
+        }
+        answer.await.map_err(closed)?
     })
 }
 
@@ -232,13 +299,16 @@ pub async fn save_and_interrupt(
     let mut windows = BTreeMap::new();
     let mut rust = BTreeMap::new();
     for (owner, saved) in run("save", save, SAVE_TIMEOUT, log).await {
-        let Some(saved) = saved else {
-            // Asked after the hooks ran: a window that closed meanwhile holds nothing any more
-            if keeps(&owner) {
-                let why = format!("the save hook {owner} gave nothing");
-                return Err(SaveError(io::Error::other(why)));
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(why) => {
+                // Asked after the hooks ran: a window that closed meanwhile holds nothing any more
+                if keeps(&owner) {
+                    let why = format!("the save hook {owner} {why}");
+                    return Err(SaveError(io::Error::other(why)));
+                }
+                continue;
             }
-            continue;
         };
         match owner {
             Owner::Window(label) => windows.insert(label, saved),
@@ -259,34 +329,36 @@ pub async fn save_and_interrupt(
     Ok(())
 }
 
-/// Runs the hooks at the same time and returns what each returned, `None` for one that failed or did not finish within
-/// `limit`.
+/// Runs the hooks at the same time and returns what each returned, or why it did not (it failed, or did not finish
+/// within `limit`).
 async fn run<T: Send + 'static>(
     phase: &'static str,
     hooks: Vec<(Owner, Hook<T>)>,
     limit: Duration,
     log: &Log,
-) -> Vec<(Owner, Option<T>)> {
+) -> Vec<(Owner, Result<T, String>)> {
     let mut running = JoinSet::new();
     for (owner, hook) in hooks {
         running.spawn(async move { (owner, tokio::time::timeout(limit, hook).await) });
     }
     let mut done = Vec::new();
     while let Some(joined) = running.join_next().await {
-        match joined {
-            Ok((owner, Ok(Ok(value)))) => done.push((owner, Some(value))),
-            Ok((owner, Ok(Err(e)))) => {
-                log.warn(&format!("the {phase} hook {owner} failed: {e}"));
-                done.push((owner, None));
+        let (owner, result) = match joined {
+            Ok(joined) => joined,
+            Err(e) => {
+                log.warn(&format!("a {phase} hook failed: {e}"));
+                continue;
             }
-            Ok((owner, Err(_))) => {
-                log.warn(&format!(
-                    "the {phase} hook {owner} did not finish in {limit:?}"
-                ));
-                done.push((owner, None));
-            }
-            Err(e) => log.warn(&format!("a {phase} hook failed: {e}")),
+        };
+        let result = match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(format!("failed: {e}")),
+            Err(_) => Err(format!("did not finish in {limit:?}")),
+        };
+        if let Err(why) = &result {
+            log.warn(&format!("the {phase} hook {owner} {why}"));
         }
+        done.push((owner, result));
     }
     done
 }
@@ -423,24 +495,25 @@ mod tests {
 
         assert!(
             hooks
-                .hooks(HookPhase::Interrupt)
+                .hooks(HookPhase::Interrupt, &Log::default())
                 .iter()
                 .all(|(owner, _)| *owner == Owner::Window("gone".into()))
         );
         let done = run(
             "save",
-            hooks.hooks(HookPhase::Save),
+            hooks.hooks(HookPhase::Save, &Log::default()),
             Duration::from_secs(60),
             &Log::default(),
         )
         .await;
         let answered = |label: &str| Owner::Window(label.into());
-        assert!(done.contains(&(answered("main"), Some(state("tabs")))));
-        assert!(done.contains(&(answered("gone"), None)));
+        assert!(done.contains(&(answered("main"), Ok(state("tabs")))));
+        let why = Err("failed: the window cannot be asked".to_owned());
+        assert!(done.contains(&(answered("gone"), why)));
 
         hooks.clear("main");
         hooks.clear("gone");
-        assert!(hooks.hooks(HookPhase::Save).is_empty());
+        assert!(hooks.hooks(HookPhase::Save, &Log::default()).is_empty());
     }
 
     #[tokio::test]
@@ -459,12 +532,98 @@ mod tests {
         );
         let done = run(
             "save",
-            hooks.hooks(HookPhase::Save),
+            hooks.hooks(HookPhase::Save, &Log::default()),
             Duration::from_secs(60),
             &Log::default(),
         )
         .await;
-        assert_eq!(done, [(Owner::Window("main".into()), None)]);
+        let why = Err("failed: the window closed or reloaded".to_owned());
+        assert_eq!(done, [(Owner::Window("main".into()), why)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_a_window_in_the_background_held_is_saved_when_it_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-restart.json");
+        let store = Store::load(Some(path.clone()), 0);
+        let hooks = Arc::new(WindowHooks::default());
+        let close = || {
+            let (store, hooks) = (&store, hooks.clone());
+            async move {
+                let started = tokio::time::Instant::now();
+                let closed = save_and_interrupt(
+                    store,
+                    0,
+                    None,
+                    hooks.hooks(HookPhase::Save, &Log::default()),
+                    hooks
+                        .hooks(HookPhase::Interrupt, &Log::default())
+                        .into_iter()
+                        .map(|(owner, answer)| {
+                            let done: Hook<()> = Box::pin(async move { answer.await.map(|_| ()) });
+                            (owner, done)
+                        })
+                        .collect(),
+                    |owner| matches!(owner, Owner::Window(label) if hooks.keeps(label)),
+                    &Log::default(),
+                )
+                .await;
+                (closed, started.elapsed())
+            }
+        };
+        hooks.register("main", true, true, Arc::new(|_: HookRequest| true));
+        hooks.set_keep("main", true);
+
+        // Without a snapshot, or once it is withdrawn: the window has to answer
+        hooks.set_snapshot("main", Some(keep("old")));
+        hooks.set_snapshot("main", None);
+        let (closed, _) = close().await;
+        let error = closed.unwrap_err();
+        assert!(
+            error
+                .detail()
+                .contains("of the window main did not finish in 5s"),
+            "{}",
+            error.detail()
+        );
+
+        // With one: it is saved, without the long waits for the save and the interrupt
+        hooks.set_snapshot("main", Some(keep("draft")));
+        let (closed, elapsed) = close().await;
+        closed.unwrap();
+        assert!(elapsed < RECEIVE_TIMEOUT * 3, "{elapsed:?}");
+        let restored = Store::load(Some(path), 0);
+        assert_eq!(restored.take_window("main"), keep("draft"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_got_the_request_is_waited_for_despite_its_snapshot() {
+        let hooks = Arc::new(WindowHooks::default());
+        let answering = hooks.clone();
+        hooks.register(
+            "main",
+            true,
+            false,
+            Arc::new(move |request: HookRequest| {
+                let answering = answering.clone();
+                tokio::spawn(async move {
+                    answering.received("another", request.id);
+                    answering.received("main", request.id);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    assert!(answering.finish("main", request.id, Ok(keep("new"))));
+                });
+                true
+            }),
+        );
+        hooks.set_snapshot("main", Some(keep("old")));
+        let done = run(
+            "save",
+            hooks.hooks(HookPhase::Save, &Log::default()),
+            SAVE_TIMEOUT,
+            &Log::default(),
+        )
+        .await;
+        assert_eq!(done, [(Owner::Window("main".into()), Ok(keep("new")))]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -481,7 +640,7 @@ mod tests {
                     store,
                     0,
                     None,
-                    hooks.hooks(HookPhase::Save),
+                    hooks.hooks(HookPhase::Save, &Log::default()),
                     vec![hook("call", async move {
                         flag.store(true, Ordering::SeqCst);
                         Ok(())
