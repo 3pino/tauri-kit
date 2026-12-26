@@ -52,13 +52,15 @@ struct Shared {
     next: AtomicU64,
 }
 
-/// Starts connecting to pinohub as [app] (its name on the server), in the background.
+/// Starts connecting to pinohub as [app] (its name on the server, sent as [`protocol::client_name`]), in the
+/// background.
 pub fn connect<F>(app: impl Into<String>, on_event: F) -> Handoff
 where
     F: Fn(Event) + Send + Sync + 'static,
 {
     let handoff = Handoff { shared: Arc::default() };
-    let app = app.into();
+    // As said to pinohub: its messages come addressed so
+    let app = protocol::client_name(&app.into());
     let shared = Arc::downgrade(&handoff.shared);
     tauri::async_runtime::spawn(async move {
         let mut backoff = MIN_BACKOFF;
@@ -201,9 +203,14 @@ mod imp {
     use tokio::net::UnixStream;
 
     pub async fn open() -> std::io::Result<UnixStream> {
-        let path = pinohub_link::pc::socket_path()
-            .ok_or_else(|| std::io::Error::other("no folder for the socket"))?;
-        UnixStream::connect(path).await
+        let mut failed = std::io::Error::other("no folder for the socket");
+        for path in pinohub_link::pc::socket_paths() {
+            match UnixStream::connect(path).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
     }
 }
 
@@ -211,8 +218,11 @@ mod imp {
 mod imp {
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
+    // tokio lets the server only learn who connects, not act as them (SECURITY_IDENTIFICATION)
     pub async fn open() -> std::io::Result<NamedPipeClient> {
-        ClientOptions::new().open(pinohub_link::pc::pipe_name()?)
+        let pipe = ClientOptions::new().open(pinohub_link::pc::pipe_name()?)?;
+        pinohub_link::pc::check_pipe(&pipe)?;
+        Ok(pipe)
     }
 }
 

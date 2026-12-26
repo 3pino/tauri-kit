@@ -246,7 +246,9 @@ PC と Android で同じ形。Rust では `tauri_plugin_pinohub::get_server(app)
 
 - PC の Pinohub の有無は、Linux はプログラム `pinohub-app`、Windows はアンインストール情報で調べる。停止中は、`url` を Pinohub の設定ファイル（`PINOHUB_CONFIG_DIR`、無ければ `~/.3pino-works/pinohub/`、さらに無ければ従来の `<設定のフォルダ>/pinohub/`）から読む
 - PC の版は、Pinohub が記録する `started_version`（停止中はパッケージの版を優先）
-- 開発では、環境変数 `PINOHUB_SERVER_URL` が Pinohub のアドレスに代わる（PC。画面には出さない）
+- PC の接続先は、Linux は `$XDG_RUNTIME_DIR`、`/run/user/<uid>`、設定のフォルダの順に `pinohub/link.sock` を探す（cron や `sudo -u` からでもつながる）。Windows のパイプは、所有者が本人（か管理者）の場合のみ使う
+- `stopped` は一時的なことがある（Pinohub より先にアプリが起動した、Android の v0.3.16 のコアの起動中）。画面はすぐに確定せず、読み取りを続ける（app-kit-web の部品は、少しの間「接続中」を出す）
+- 開発では、環境変数 `PINOHUB_SERVER_URL` が Pinohub のアドレスに代わる（PC。画面には出さない）。本番と分けるにはこれを使う。`PINOHUB_CONFIG_DIR` を指定しても、本番の Pinohub が起動中なら、画面と `pc::status` はそのアドレスを使う
 - アドレスだけが要る Rust のコードは、`tauri_plugin_pinohub::config::server_url()`（`PINOHUB_SERVER_URL`、無ければ設定ファイル）
 
 #### CLI
@@ -258,7 +260,7 @@ pinohub-link = { git = "https://github.com/3pino/tauri-kit", tag = "v0.15.0" }
 ```
 
 ```rust
-let s = pinohub_link::pc::status("disnans"); // PINOHUB_SERVER_URL も見る。最大 2 秒
+let s = pinohub_link::pc::status("disnans"); // PINOHUB_SERVER_URL も見る。応答が無ければ最大 2 秒
 if s.phase.blocks() { /* missing・old・stopped・unset を伝える */ } else { /* s.url */ }
 ```
 

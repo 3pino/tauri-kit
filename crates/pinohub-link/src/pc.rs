@@ -3,7 +3,8 @@
 //!
 //! - Installed: Linux, the program `pinohub-app` (the deb `pinohub`); Windows, the installer's uninstall entry
 //!   `pinohub`.
-//! - Running: it can be connected to (`<runtime folder>/pinohub/link.sock`, `\\.\pipe\pinohub-link-<SID>`).
+//! - Running: it can be connected to. Linux: `<runtime folder>/pinohub/link.sock` ([`socket_paths`]). Windows:
+//!   `\\.\pipe\pinohub-link-<SID>`, taken only when its owner is this user ([`check_pipe`]).
 
 use crate::protocol::{self, Line, MAX_LINE};
 use crate::{config, judge, Phase, Server};
@@ -15,6 +16,8 @@ use std::time::Duration;
 
 /// How long pinohub may take to say its first line.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long pinohub may take, after it listens, to record the version it started as.
+const RECORDING: Duration = Duration::from_millis(500);
 /// How soon [`watch`] tries again while pinohub cannot be connected to: it grows from the first to the second.
 const RETRY_FIRST: Duration = Duration::from_millis(500);
 const RETRY_LAST: Duration = Duration::from_secs(3);
@@ -74,16 +77,31 @@ pub fn status(app: &str) -> Server {
     if let Some(url) = config::override_url() {
         return Server::overridden(url);
     }
-    judge::pc(facts(ask(app)))
+    status_with(|| ask(app), facts)
+}
+
+fn status_with(
+    ask: impl Fn() -> Option<Server>,
+    facts: impl Fn(Option<Server>) -> judge::Pc,
+) -> Server {
+    let answer = ask();
+    let running = answer.is_some();
+    let server = judge::pc(facts(answer));
+    if running && server.phase == Phase::Old {
+        // Just after an update, the running pinohub may not have recorded its new version yet
+        std::thread::sleep(RECORDING);
+        return judge::pc(facts(ask()));
+    }
+    server
 }
 
 /// Where pinohub listens.
 #[cfg(unix)]
-pub use imp::socket_path;
+pub use imp::socket_paths;
 
-/// Where pinohub listens.
+/// Where pinohub listens, and whether what serves it can be trusted.
 #[cfg(windows)]
-pub use imp::pipe_name;
+pub use imp::{check_pipe, pipe_name};
 
 /// pinohub's first line, on a connection made for it.
 fn ask(app: &str) -> Option<Server> {
@@ -181,6 +199,7 @@ fn watch_with<S: Read + Write>(
 mod imp {
     use super::{Installed, ANSWER_TIMEOUT};
     use std::io;
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
@@ -191,15 +210,44 @@ mod imp {
     const PROGRAM: &str = "pinohub-app";
     const PACKAGE: &str = "pinohub";
 
-    /// `<runtime folder>/pinohub/link.sock` (`$XDG_RUNTIME_DIR`; without one, the config folder).
-    pub fn socket_path() -> Option<PathBuf> {
-        let base = dirs::runtime_dir().or_else(dirs::config_dir)?;
-        Some(base.join("pinohub").join("link.sock"))
+    /// Where pinohub may listen, the first that answers being it: `<runtime folder>/pinohub/link.sock` with
+    /// `$XDG_RUNTIME_DIR`, then `/run/user/<uid>` (a caller without the variable: cron, a system service,
+    /// `sudo -u`), then the config folder (a pinohub without a runtime folder).
+    pub fn socket_paths() -> Vec<PathBuf> {
+        // The owner of /proc/self is who this program runs as
+        let uid = std::fs::metadata("/proc/self").ok().map(|m| m.uid());
+        socket_candidates(dirs::runtime_dir(), uid, dirs::config_dir())
+    }
+
+    pub(super) fn socket_candidates(
+        runtime: Option<PathBuf>,
+        uid: Option<u32>,
+        config: Option<PathBuf>,
+    ) -> Vec<PathBuf> {
+        let usual = uid.map(|uid| PathBuf::from(format!("/run/user/{uid}")));
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for base in [runtime, usual, config].into_iter().flatten() {
+            let path = base.join("pinohub").join("link.sock");
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+
+    pub(super) fn connect_first(paths: &[PathBuf]) -> io::Result<UnixStream> {
+        let mut failed = io::Error::other("no folder for the socket");
+        for path in paths {
+            match UnixStream::connect(path) {
+                Ok(stream) => return Ok(stream),
+                Err(e) => failed = e,
+            }
+        }
+        Err(failed)
     }
 
     pub fn open() -> io::Result<UnixStream> {
-        let path = socket_path().ok_or_else(|| io::Error::other("no folder for the socket"))?;
-        UnixStream::connect(path)
+        connect_first(&socket_paths())
     }
 
     /// For one question: its thread ends when pinohub does not answer.
@@ -274,13 +322,21 @@ mod imp {
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, ERROR_SUCCESS, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        TOKEN_QUERY, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
     use windows_sys::Win32::System::Registry::{
         RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
     };
@@ -295,8 +351,26 @@ mod imp {
         text.encode_utf16().chain(Some(0)).collect()
     }
 
-    /// The user's SID as text (`S-1-5-21-…`).
-    fn user_sid() -> io::Result<String> {
+    /// What an elevated program's objects are owned by.
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+    /// A SID as text (`S-1-5-21-…`).
+    ///
+    /// # Safety
+    /// [sid] points to a SID.
+    unsafe fn sid_text(sid: PSID) -> io::Result<String> {
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut text) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text as *mut c_void);
+        Ok(sid)
+    }
+
+    /// The user's SID as text.
+    pub(super) fn user_sid() -> io::Result<String> {
         unsafe {
             let mut token: HANDLE = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -311,14 +385,51 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             let user = &*(buf.as_ptr() as *const TOKEN_USER);
-            let mut text: *mut u16 = std::ptr::null_mut();
-            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
-                return Err(io::Error::last_os_error());
+            sid_text(user.User.Sid)
+        }
+    }
+
+    /// Who owns the pipe: the account that made it first.
+    fn owner_sid(pipe: RawHandle) -> io::Result<String> {
+        unsafe {
+            let mut owner: PSID = std::ptr::null_mut();
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            let status = GetSecurityInfo(
+                pipe as HANDLE,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status as i32));
             }
-            let n = (0..).take_while(|&i| *text.add(i) != 0).count();
-            let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
-            LocalFree(text as *mut c_void);
-            Ok(sid)
+            // [owner] points into the descriptor
+            let text = sid_text(owner);
+            LocalFree(descriptor);
+            text
+        }
+    }
+
+    /// This user, or an administrator (who can do as this user anyway; a pinohub run elevated is owned so).
+    pub(super) fn trusted_owner(owner: &str, user: &str) -> bool {
+        owner == user || owner == ADMINISTRATORS
+    }
+
+    /// An error unless [pipe] (a connected client's end) is this user's pinohub: the pipe's name is known to every
+    /// account of the PC, and whoever makes it first serves it. A program that connects by itself asks this before
+    /// it reads or writes.
+    pub fn check_pipe(pipe: &impl AsRawHandle) -> io::Result<()> {
+        if trusted_owner(&owner_sid(pipe.as_raw_handle())?, &user_sid()?) {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pinohub's pipe is served by another account",
+            ))
         }
     }
 
@@ -328,16 +439,28 @@ mod imp {
     }
 
     pub fn open() -> io::Result<File> {
-        let name = pipe_name()?;
-        let open = || OpenOptions::new().read(true).write(true).open(&name);
-        match open() {
+        open_pipe(&pipe_name()?)
+    }
+
+    pub(super) fn open_pipe(name: &str) -> io::Result<File> {
+        // The server may only learn who connects, not act as them
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
+                .open(name)
+        };
+        let pipe = match open() {
             // Every instance is taken for a moment: pinohub makes the next one at once
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 std::thread::sleep(Duration::from_millis(100));
                 open()
             }
             opened => opened,
-        }
+        }?;
+        check_pipe(&pipe)?;
+        Ok(pipe)
     }
 
     pub fn open_to_ask() -> io::Result<File> {
@@ -388,10 +511,151 @@ mod imp {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(Some(0)).collect()
+    }
+
+    /// A pipe served by this program, with [sddl] (None: the defaults).
+    fn serve(name: &str, sddl: Option<&str>) -> OwnedHandle {
+        unsafe {
+            let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if let Some(sddl) = sddl {
+                let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide(sddl).as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    std::ptr::null_mut(),
+                );
+                assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let name = wide(name);
+            let pipe = CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE,
+                1,
+                4096,
+                4096,
+                0,
+                &attributes,
+            );
+            assert_ne!(pipe, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+            LocalFree(descriptor);
+            OwnedHandle::from_raw_handle(pipe)
+        }
+    }
+
+    #[test]
+    fn this_users_pipe_is_taken_and_no_other_accounts() {
+        let user = imp::user_sid().unwrap();
+        assert!(imp::trusted_owner(&user, &user));
+        assert!(imp::trusted_owner("S-1-5-32-544", &user));
+        // SYSTEM, the service accounts, another user
+        for other in ["S-1-5-18", "S-1-5-19", "S-1-5-20", "S-1-5-21-1-2-3-1001"] {
+            assert!(!imp::trusted_owner(other, &user), "{other}");
+        }
+        // Owned by the user, and owned as the runner's token says (an administrator's): both are opened
+        let owned = format!("O:{user}D:P(A;;GA;;;{user})");
+        for (i, sddl) in [Some(owned.as_str()), None].into_iter().enumerate() {
+            let name = format!(r"\\.\pipe\pinohub-link-test-{}-{i}", std::process::id());
+            let _server = serve(&name, sddl);
+            imp::open_pipe(&name).unwrap();
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn a_caller_without_a_runtime_folder_looks_in_the_users() {
+        let socket = |folder: &str| PathBuf::from(folder).join("pinohub/link.sock");
+        let config = || Some(PathBuf::from("/home/a/.config"));
+        // cron, a system service: no XDG_RUNTIME_DIR
+        assert_eq!(
+            imp::socket_candidates(None, Some(1000), config()),
+            [socket("/run/user/1000"), socket("/home/a/.config")]
+        );
+        // The usual one, once
+        assert_eq!(
+            imp::socket_candidates(Some("/run/user/1000".into()), Some(1000), config()),
+            [socket("/run/user/1000"), socket("/home/a/.config")]
+        );
+        assert_eq!(
+            imp::socket_candidates(Some("/tmp/r".into()), None, None),
+            [socket("/tmp/r")]
+        );
+        assert!(imp::socket_candidates(None, None, None).is_empty());
+        assert!(socket_paths()
+            .iter()
+            .any(|p| p.starts_with("/run/user")));
+    }
+
+    #[test]
+    fn the_first_socket_that_answers_is_pinohubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (nobody, there) = (dir.path().join("a.sock"), dir.path().join("b.sock"));
+        let _listener = UnixListener::bind(&there).unwrap();
+        assert!(imp::connect_first(&[nobody.clone(), there]).is_ok());
+        assert!(imp::connect_first(&[nobody]).is_err());
+        assert!(imp::connect_first(&[]).is_err());
+    }
+
+    #[test]
+    fn a_version_read_before_it_was_recorded_is_read_again() {
+        let asked = std::cell::Cell::new(0);
+        let server = status_with(
+            || {
+                asked.set(asked.get() + 1);
+                Some(Server {
+                    v: 1,
+                    url: "http://s:8100".into(),
+                    state: "connected".into(),
+                    ..Server::absent()
+                })
+            },
+            |handoff| judge::Pc {
+                handoff,
+                started_version: Some(if asked.get() == 1 { "0.3.15" } else { "0.3.17" }.into()),
+                ..judge::Pc::default()
+            },
+        );
+        assert_eq!((server.phase, asked.get()), (Phase::Connected, 2));
+        // Not running: asked once
+        asked.set(0);
+        let server = status_with(
+            || {
+                asked.set(asked.get() + 1);
+                None
+            },
+            |handoff| judge::Pc {
+                handoff,
+                installed: true,
+                installed_version: Some("0.3.15".into()),
+                ..judge::Pc::default()
+            },
+        );
+        assert_eq!((server.phase, asked.get()), (Phase::Old, 1));
+    }
 
     #[test]
     fn dpkg_says_only_an_installed_package() {

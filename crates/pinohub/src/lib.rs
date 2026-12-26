@@ -90,18 +90,7 @@ mod platform {
     /// its name on the server.
     pub(super) fn app_name(identifier: &str) -> String {
         let part = identifier.split('.').nth(1).unwrap_or(identifier);
-        let name: String = part
-            .chars()
-            .map(|c| c.to_ascii_lowercase())
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(32)
-            .collect();
-        // pinohub refuses its own name
-        if name.is_empty() || name == "pinohub" {
-            "app".into()
-        } else {
-            name
-        }
+        pinohub_link::protocol::client_name(part)
     }
 
     fn watching<R: Runtime>(app: &AppHandle<R>) -> Option<watch::Receiver<Option<Server>>> {

@@ -28,9 +28,25 @@ pub enum Line {
     UpResult(u64, Result<(), String>),
 }
 
-/// The first line: who connects ([app] is the app's name on the server).
+/// [app] in the form pinohub takes from a program that connects (and the server knows it by): `a-z`, `0-9` and
+/// `-`, up to 32. pinohub refuses any other form, and its own name; with nothing left, `app`.
+pub fn client_name(app: &str) -> String {
+    let name: String = app
+        .chars()
+        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect();
+    if name.is_empty() || name == "pinohub" {
+        "app".into()
+    } else {
+        name
+    }
+}
+
+/// The first line: who connects ([app] is the app's name on the server, sent as [`client_name`]).
 pub fn hello(app: &str) -> String {
-    json!({"type": "hello", "app": app}).to_string()
+    json!({"type": "hello", "app": client_name(app)}).to_string()
 }
 
 pub fn parse(v: &Value) -> Option<Line> {
@@ -117,6 +133,14 @@ mod tests {
 
     #[test]
     fn the_first_line_names_the_app() {
-        assert_eq!(serde_json::from_str::<Value>(&hello("disnans")).unwrap(), json!({"type": "hello", "app": "disnans"}));
+        let said = |app| serde_json::from_str::<Value>(&hello(app)).unwrap();
+        assert_eq!(said("disnans"), json!({"type": "hello", "app": "disnans"}));
+        // pinohub would answer any other form with an error, and it would read as stopped
+        assert_eq!(said("Disnans")["app"], "disnans");
+        assert_eq!(client_name("off_save CLI"), "offsavecli");
+        assert_eq!(client_name(&"a".repeat(40)).len(), 32);
+        for refused in ["pinohub", "Pinohub", "", "_"] {
+            assert_eq!(client_name(refused), "app", "{refused:?}");
+        }
     }
 }
