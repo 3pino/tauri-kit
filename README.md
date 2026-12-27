@@ -203,7 +203,7 @@ Android で、アプリの設定ファイルと、共有ストレージの `/sto
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-shared-settings = { git = "https://github.com/3pino/tauri-kit", tag = "v0.17.0" }
+tauri-plugin-shared-settings = { git = "https://github.com/3pino/tauri-kit", tag = "v0.16.0" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shared_settings::init())`（Android だけ）。画面から呼ぶときは、`src-tauri/capabilities/*.json` に権限 `shared-settings:default`。
