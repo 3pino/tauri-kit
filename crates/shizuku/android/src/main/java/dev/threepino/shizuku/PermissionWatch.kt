@@ -69,7 +69,8 @@ object PermissionWatch {
     fun takeOpenRequest(intent: Intent?): Boolean {
         if (intent?.getBooleanExtra(EXTRA_OPEN, false) != true) return false
         intent.removeExtra(EXTRA_OPEN)
-        return true
+        // Opened again from the recent apps, the intent of an earlier tap comes back: not a new tap
+        return intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
     }
 
     /** Whether the installed [PINOHUB_PACKAGE] is the genuine pinohub. */
