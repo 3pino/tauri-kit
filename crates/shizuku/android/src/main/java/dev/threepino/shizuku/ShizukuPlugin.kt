@@ -19,6 +19,17 @@ class ItemsArgs {
     var items: Array<String> = emptyArray()
 }
 
+@InvokeArg
+class WatchedArgs {
+    var id: String = ""
+    var name: String = ""
+}
+
+@InvokeArg
+class WatchArgs {
+    var items: Array<WatchedArgs> = emptyArray()
+}
+
 /**
  * Shizuku's state and the app's Android settings, for the screen (`plugin:shizuku|…`).
  * Shizuku is reached from this process, so the app's screen must run in the process that holds
@@ -30,6 +41,14 @@ class ShizukuPlugin(private val activity: Activity) : Plugin(activity) {
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "shizuku").apply { isDaemon = true } }
 
     private val ctx get() = activity.applicationContext
+
+    /** A new intent asked to show the missing settings, not yet taken by the screen. */
+    @Volatile
+    private var openRequested = false
+
+    override fun onNewIntent(intent: Intent) {
+        if (PermissionWatch.takeOpenRequest(intent)) openRequested = true
+    }
 
     private fun statusObject(state: ShizukuShell.State = ShizukuShell.state(ctx)): JSObject =
         JSObject()
@@ -71,6 +90,29 @@ class ShizukuPlugin(private val activity: Activity) : Plugin(activity) {
             val r = SettingChecks.fix(ctx, args.items.toList())
             invoke.resolve(statusObject(r.shizuku).put("items", outcomes(r.items)))
         }
+    }
+
+    /**
+     * The settings the app needs for what is on, kept for pinohub's notification. Resolves like check.
+     */
+    @Command
+    fun watch(invoke: Invoke) {
+        val args = invoke.parseArgs(WatchArgs::class.java)
+        val items = args.items.map { PermissionWatch.Watched(it.id, it.name) }
+        worker.execute {
+            PermissionWatch.save(ctx, items)
+            val outcomes = SettingChecks.check(ctx, items.map { it.id })
+            PermissionWatch.tellPinohub(ctx)
+            invoke.resolve(statusObject().put("items", outcomes(outcomes)))
+        }
+    }
+
+    /** `{ permissions }`: the app was opened to show the missing settings (pinohub's notification). Once. */
+    @Command
+    fun takeOpenRequest(invoke: Invoke) {
+        val asked = PermissionWatch.takeOpenRequest(activity.intent) || openRequested
+        openRequested = false
+        invoke.resolve(JSObject().put("permissions", asked))
     }
 
     /**

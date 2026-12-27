@@ -9,4 +9,6 @@ permissions = [
   "allow-check",
   "allow-fix",
   "allow-open-app-settings",
+  "allow-watch",
+  "allow-take-open-request",
 ]

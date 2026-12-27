@@ -165,6 +165,8 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | `check` | `{ items }` | `status` に `items: [{ id, ok, error }]` を足したもの |
 | `fix` | `{ items }` | `check` と同じ。足りないものを Shizuku で付けてから確認し直す（許可がまだなら、先に許可の画面を出す） |
 | `open_app_settings` | なし | `{ opened }`（このアプリの「アプリ情報」。shell で変えられないものだけに使う） |
+| `watch` | `{ items: [{ id, name }] }` | `check` と同じ。使っている機能に必要な設定を保存し、Pinohub に確認し直させる |
+| `take_open_request` | なし | `{ permissions }`（Pinohub の権限の通知から開かれたとき true。一度だけ） |
 
 `items` は設定の名前の配列:
 
@@ -180,10 +182,21 @@ JS から呼ぶコマンド（`plugin:shizuku|…`。普通は `@3pino/app-kit-w
 | `accessibility:<クラス>` | そのユーザー補助のサービスが有効 | `settings put secure enabled_accessibility_services …`（他のサービスは残す） |
 | `notification_listener:<クラス>` | その通知リスナーが許可されている | `cmd notification allow_listener <pkg>/<クラス>` |
 | `device_admin:<クラス>` | そのデバイス管理者が有効 | `dpm set-active-admin --user current <pkg>/<クラス>` |
+| `notification_policy` | サイレントモードへのアクセス | `cmd notification allow_dnd <pkg>` |
+| `vpn` | VPN の利用が許可されている | `appops set <pkg> ACTIVATE_VPN allow` |
+| `shizuku` | Shizuku がこのアプリを拒否していない（Shizuku が停止中の間も true） | `fix` が最初に出す Shizuku の許可の画面 |
 
 - `<クラス>` は完全な名前（`dev.offsave.enforcer.GuardService`）。アプリの ID からの相対の名前にしない
 - `error`: `shizuku_<state>`（Shizuku が使えないので付けていない）・`failed: <出力>`（コマンドが失敗した）・`failed`（コマンドは成功したが、付いていない）・`unsupported`（この Android では shell で変えられない）・`unknown`（知らない名前）
 - 権限の付与は、利用者が「今後は表示しない」で拒否した印（`user-set`・`user-fixed`）を先に消してから行う
+
+### 権限の通知
+
+アプリを開いていない間の権限の不足は、Pinohub が通知する。アプリに常駐は足さない。
+
+1. アプリは、使っている機能に必要な設定を `watch` に渡す（開いたとき・戻ったとき・必要な設定が変わったとき）。
+2. Pinohub は、ライブラリの `content://<アプリの ID>.permissions`（`missing`。Pinohub と adb の shell のみ）で、不足しているものを読む。返り値は `items`（`[{ id, name }]` の JSON）と `front`（アプリが前面にある）。
+3. 通知を押すと、Pinohub がアプリを開く。アプリは `take_open_request` を読み、権限の行を表示する。
 
 アプリの Kotlin（自分のプラグイン）から使うときは、`build.gradle.kts` に `implementation(project(":tauri-plugin-shizuku"))` を足す（アプリが直接の依存に持てば、tauri.settings.gradle が組み込む）。
 
