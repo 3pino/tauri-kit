@@ -7,7 +7,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 ## 構成
 
 - `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）、ウィンドウの状態の保存（`window_keep.rs`。実際のウィンドウの試験 `tests/window_keep.rs` は Windows のみ）と、ドラッグの不具合の回避（`window_drag.rs`。試験は Windows のみで、CI の `test-windows` が動かす。`tests/` は実際の Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける）
-- `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/pinohub/`・`crates/tauri-plugin-diag/`: Tauri のプラグイン（Rust と Kotlin）
+- `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/shared-settings/`・`crates/pinohub/`・`crates/tauri-plugin-diag/`: Tauri のプラグイン（Rust と Kotlin）
 - `crates/pinohub-link/`: Pinohub が持つアドレスと状態の読み取り（Tauri 非依存。`crates/pinohub` の中身で、CLI も使う）。状態の判定は `judge.rs`、版の判定は `version.rs`
 - `crates/app-paths/`: 統一保存フォルダのパス解決・権限付き作成・原子的書き込み・移行の補助・JSONC（Tauri 非依存）
 - `crates/diag-log/`: 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri 非依存）
@@ -40,7 +40,7 @@ Android の版（Android Gradle plugin・Gradle・compileSdk・Java）は works 
 
 ```sh
 export TAURI_ANDROID_DIR="$(dirname "$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')")/mobile/android"
-gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest :tauri-plugin-update-restart:testDebugUnitTest
+gradle -p android-check :tauri-plugin-apk-updater:testDebugUnitTest :tauri-plugin-diag:testDebugUnitTest :tauri-plugin-haptics:testDebugUnitTest :tauri-plugin-pinohub:testDebugUnitTest :tauri-plugin-shared-settings:testDebugUnitTest :tauri-plugin-shizuku:testDebugUnitTest :tauri-plugin-update-restart:testDebugUnitTest
 ```
 
 - `gradle` は 9.9 以降（アプリの `gen/android/gradlew` を `-p` つきで使ってもよい）。`ANDROID_HOME` に、`platforms;android-37.0` が必要（compileSdk は works の android.json と同じ 37）

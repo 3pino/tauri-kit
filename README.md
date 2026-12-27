@@ -10,6 +10,7 @@
 | [`tauri-plugin-apk-updater`](crates/apk-updater) | Android で、GitHub Releases の APK を取って、インストーラーを開く |
 | [`tauri-plugin-haptics`](crates/haptics) | Android で、操作の合図の短い振動（ネイティブ）。アプリの設定・サイレント・集中モードで止める |
 | [`tauri-plugin-shizuku`](crates/shizuku) | Android で、Shizuku を通して shell の権限でコマンドを動かす。アプリの Android の設定（電池の最適化・通知・ユーザー補助など）を確認し、足りないものを付ける |
+| [`tauri-plugin-shared-settings`](crates/shared-settings) | Android で、アプリの設定ファイルと、共有ストレージの `.3pino-works/<アプリ>/settings.jsonc` を同じ内容に保つ |
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスと状態を尋ねる。Pinohub を開く。Android では、Pinohub が渡す通知を受ける |
 | [`pinohub-link`](crates/pinohub-link) | CLI 向けに、サーバーのアドレスと Pinohub の状態を読む（Tauri に依存しない。`tauri-plugin-pinohub` の中身） |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
@@ -193,6 +194,54 @@ val result = SettingChecks.fix(context, listOf("battery", "notifications"))   //
 ```
 
 - `ShizukuShell.warn` を差し替えると、警告をアプリの記録に回せる
+
+## shared-settings の使い方
+
+Android で、アプリの設定ファイルと、共有ストレージの `/storage/emulated/0/.3pino-works/<アプリ>/settings.jsonc` を同じ内容に保つ。アプリが使うのは中のファイルで、共有のファイルは、ファイルアプリで見る・直す・複写する・同期するためのもの。
+
+`src-tauri/Cargo.toml`（Android だけ）:
+
+```toml
+[target.'cfg(target_os = "android")'.dependencies]
+tauri-plugin-shared-settings = { git = "https://github.com/3pino/tauri-kit", tag = "v0.16.0" }
+```
+
+`src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shared_settings::init())`（Android だけ）。画面から呼ぶときは、`src-tauri/capabilities/*.json` に権限 `shared-settings:default`。
+
+- 「すべてのファイルへのアクセス」（`MANAGE_EXTERNAL_STORAGE`）は、アプリのマニフェストに書いて、利用者に付けてもらう（shizuku の `all_files`）。無いときと Android 10 以前は、何もしない
+- 秘密を含むファイルは渡さない。共有ストレージは、同じ権限を持つ他のアプリが読める
+- 起動したとき・画面に戻ったとき・設定を保存した後に呼ぶ。アプリの中のファイルを書く処理と、同時に動かさない
+
+Kotlin（`implementation(project(":tauri-plugin-shared-settings"))`）:
+
+```kotlin
+val report = SharedSettings.sync("widfull", file, Spec(items, defaults))
+// report.imported: 共有のファイルから取り込んだ項目。report.unreadable: 読み込めない内容がある
+```
+
+画面から: `invoke('plugin:shared-settings|sync', { app, file, defaults, items, exclude })` → `{ status, imported, invalid, unreadable, error }`
+
+`defaults` は、何も変えていないときの設定ファイルの内容（JSON）。`exclude` は、共有しないキー。`items` は、アプリが知っている項目:
+
+| 指定 | 意味 |
+| --- | --- |
+| `path` | キー。オブジェクトの中の設定は `tunnel.port` のように書く |
+| `combine` | 記録が無いときのまとめ方: `whole`（既定）・`map`（両方のキー）・`list`（両方の要素） |
+| `identity` | `list` で、同じ要素とみなすキー（既定は `["id"]`。`["id", "url"]` は id か url が同じ。`"a+b"` は両方が同じ） |
+| `nullable` | `null` を取り込む |
+| `valid` | 値の確認（Kotlin だけ） |
+
+比べ方は項目ごと。前にそろえた値のハッシュを、アプリの中のファイルの横の `local/shared-state.json` に持つ。
+
+| 状況 | 扱い |
+| --- | --- |
+| 共有のファイルだけ変わった | 取り込む |
+| アプリの中だけ変わった | 共有のファイルに書く |
+| 両方変わった | アプリの値にする。前の共有のファイルは `settings.jsonc.conflict-<時刻>` に残す（3 つまで） |
+| 共有のファイルの項目・ファイル・フォルダが消された | 今の値を書き戻す |
+| 共有のファイルが読めない・値の型が違う | 書き換えない。アプリは今の値のまま |
+| アプリが知らないキー | 残す。取り込まない |
+| 記録が無い（初回・再インストール） | 既定のままの項目は共有のファイルの値、変えた項目はアプリの値にする |
 
 ## Pinohub の使い方
 

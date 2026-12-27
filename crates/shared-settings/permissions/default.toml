@@ -1,0 +1,5 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Allow keeping the app's settings file and its copy in the shared storage the same"
+permissions = ["allow-sync"]

@@ -1,0 +1,13 @@
+[package]
+name = "tauri-plugin-shared-settings"
+version = "0.1.0"
+description = "Keeps the app's settings file and a copy in the shared storage (.3pino-works/<app>/) the same on Android"
+edition = "2021"
+publish = false
+links = "tauri-plugin-shared-settings"
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
