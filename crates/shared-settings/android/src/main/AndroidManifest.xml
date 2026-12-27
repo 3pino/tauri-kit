@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The app declares MANAGE_EXTERNAL_STORAGE itself (the library does not ask for it). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" />

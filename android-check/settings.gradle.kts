@@ -7,6 +7,7 @@ val plugins = mapOf(
     ":tauri-plugin-diag" to "../crates/tauri-plugin-diag/android",
     ":tauri-plugin-haptics" to "../crates/haptics/android",
     ":tauri-plugin-pinohub" to "../crates/pinohub/android",
+    ":tauri-plugin-shared-settings" to "../crates/shared-settings/android",
     ":tauri-plugin-shizuku" to "../crates/shizuku/android",
     ":tauri-plugin-update-restart" to "../crates/tauri-plugin-update-restart/android",
 )
