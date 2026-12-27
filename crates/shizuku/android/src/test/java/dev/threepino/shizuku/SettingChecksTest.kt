@@ -80,6 +80,19 @@ class SettingChecksTest {
     }
 
     @Test
+    fun doNotDisturbAndVpnHaveCommandsShizukuHasNone() {
+        assertEquals(
+            listOf(listOf("cmd", "notification", "allow_dnd", pkg)),
+            SettingChecks.commands(SettingChecks.parse("notification_policy")!!, pkg, 34),
+        )
+        assertEquals(
+            listOf(listOf("appops", "set", pkg, "ACTIVATE_VPN", "allow")),
+            SettingChecks.commands(SettingChecks.parse("vpn")!!, pkg, 34),
+        )
+        assertTrue(SettingChecks.commands(SettingChecks.parse("shizuku")!!, pkg, 34).isEmpty())
+    }
+
+    @Test
     fun mergesComponentLists() {
         val target = "$pkg/dev.example.Guard"
         assertEquals(target, SettingChecks.mergeComponents(null, target))

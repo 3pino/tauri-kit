@@ -2,6 +2,7 @@ package dev.threepino.shizuku
 
 import android.Manifest
 import android.app.AppOpsManager
+import android.app.NotificationManager
 import android.app.admin.DevicePolicyManager
 import android.content.ComponentName
 import android.content.Context
@@ -31,6 +32,9 @@ import androidx.core.app.NotificationManagerCompat
  * | `accessibility:<class>` | the accessibility service is on | `settings put secure enabled_accessibility_services …` |
  * | `notification_listener:<class>` | the notification listener is allowed | `cmd notification allow_listener <pkg>/<class>` |
  * | `device_admin:<class>` | the device admin is active | `dpm set-active-admin --user current <pkg>/<class>` |
+ * | `notification_policy` | Do Not Disturb access is given | `cmd notification allow_dnd <pkg>` |
+ * | `vpn` | the user has allowed the app to be a VPN | `appops set <pkg> ACTIVATE_VPN allow` |
+ * | `shizuku` | Shizuku does not refuse the app (also while Shizuku is not running: nothing to allow then) | Shizuku's dialog, which every fix asks first |
  *
  * `<class>` is the component's full class name (not relative to the application id).
  */
@@ -45,6 +49,9 @@ object SettingChecks {
         ACCESSIBILITY,
         NOTIFICATION_LISTENER,
         DEVICE_ADMIN,
+        NOTIFICATION_POLICY,
+        VPN,
+        SHIZUKU,
     }
 
     /** A parsed id. [arg] is the permission or the component's class name. */
@@ -56,6 +63,9 @@ object SettingChecks {
     data class FixResult(val shizuku: ShizukuShell.State, val items: List<Outcome>)
 
     private const val WRITE_SECURE_SETTINGS = "android.permission.WRITE_SECURE_SETTINGS"
+
+    /** AppOpsManager's name for the VPN consent (not among its public constants). */
+    private const val OP_ACTIVATE_VPN = "android:activate_vpn"
 
     /** The id's setting, or null for an id this library does not know. */
     fun parse(id: String): Item? {
@@ -72,6 +82,9 @@ object SettingChecks {
             "accessibility" -> arg?.let { Item(id, Kind.ACCESSIBILITY, it) }
             "notification_listener" -> arg?.let { Item(id, Kind.NOTIFICATION_LISTENER, it) }
             "device_admin" -> arg?.let { Item(id, Kind.DEVICE_ADMIN, it) }
+            "notification_policy" -> Item(id, Kind.NOTIFICATION_POLICY)
+            "vpn" -> Item(id, Kind.VPN)
+            "shizuku" -> Item(id, Kind.SHIZUKU)
             else -> null
         }
     }
@@ -104,6 +117,10 @@ object SettingChecks {
             )
             Kind.NOTIFICATION_LISTENER -> listOf(listOf("cmd", "notification", "allow_listener", "$pkg/${item.arg}"))
             Kind.DEVICE_ADMIN -> listOf(listOf("dpm", "set-active-admin", "--user", "current", "$pkg/${item.arg}"))
+            Kind.NOTIFICATION_POLICY -> listOf(listOf("cmd", "notification", "allow_dnd", pkg))
+            Kind.VPN -> listOf(listOf("appops", "set", pkg, "ACTIVATE_VPN", "allow"))
+            // Not a command: fix asks for Shizuku's permission before any of them
+            Kind.SHIZUKU -> emptyList()
         }
 
     /**
@@ -174,6 +191,11 @@ object SettingChecks {
                 val dpm = ctx.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
                 dpm.isAdminActive(ComponentName(pkg, item.arg!!))
             }
+            Kind.NOTIFICATION_POLICY ->
+                ctx.getSystemService(NotificationManager::class.java)?.isNotificationPolicyAccessGranted == true
+            // Not VpnService.prepare: for an app the user has allowed, it takes the VPN from the app that holds it
+            Kind.VPN -> opAllowed(ctx, OP_ACTIVATE_VPN)
+            Kind.SHIZUKU -> ShizukuShell.state(ctx).let { it != ShizukuShell.State.NO_PERMISSION && it != ShizukuShell.State.DENIED }
         }
     } catch (t: Throwable) {
         ShizukuShell.warn("checking ${item.id} failed", t)
@@ -218,6 +240,8 @@ object SettingChecks {
         for (outcome in before) {
             if (outcome.ok) continue
             val item = parse(outcome.id) ?: continue
+            // Allowed in Shizuku's dialog above
+            if (item.kind == Kind.SHIZUKU) continue
             val current = if (item.kind == Kind.ACCESSIBILITY) {
                 runCatching {
                     Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
