@@ -69,10 +69,16 @@ pub enum Left {
 /// which it makes: what is made later goes there too, also on a new install.
 ///
 /// Call it before [`hold`] and before anything works out and keeps a path of the folder: before the logs, the
-/// window's place and child processes. Stop first what the app has left running from this folder.
+/// window's place and child processes. `stop` stops what the app has left running from this folder: it is called
+/// only when no other process uses the folder and there is something to move.
 ///
-/// Fails when a name is not one plain name, or `app/` cannot be made or locked. Nothing has moved then.
-pub fn move_into_app(app: &AppPaths, names: &[&str]) -> io::Result<Moved> {
+/// Fails when a name is not one plain name, `app/` cannot be made or locked, or `stop` fails. Nothing has moved
+/// then.
+pub fn move_into_app(
+    app: &AppPaths,
+    names: &[&str],
+    stop: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Moved> {
     let mut moved = Moved::default();
     if cfg!(target_os = "android") {
         return Ok(moved);
@@ -92,6 +98,10 @@ pub fn move_into_app(app: &AppPaths, names: &[&str]) -> io::Result<Moved> {
         moved.left.push((LOCAL.to_string(), Left::InUse));
         return Ok(moved);
     };
+    let to_move = |name: &&str| present(&app.root().join(name)) && !present(&app_dir.join(name));
+    if MANAGED_DIRS.iter().chain(names).any(to_move) {
+        stop()?;
+    }
     // Windows does not rename a folder in which a file is open
     #[cfg(windows)]
     drop(locks);
@@ -112,9 +122,9 @@ pub fn move_into_app(app: &AppPaths, names: &[&str]) -> io::Result<Moved> {
             },
         };
         // The record of what was moved in `local/` belongs with the rest: without it, the rest stays too
-        let stop = *name == LOCAL && matches!(left, Left::Failed(_));
+        let alone = *name == LOCAL && matches!(left, Left::Failed(_));
         moved.left.push(((*name).to_string(), left));
-        if stop {
+        if alone {
             break;
         }
     }
@@ -192,6 +202,11 @@ mod tests {
 
     const NAMES: [&str; 2] = ["dictionaries", "learning.tsv"];
 
+    /// [`move_into_app`] with nothing to stop.
+    fn move_names(app: &AppPaths, names: &[&str]) -> io::Result<Moved> {
+        move_into_app(app, names, || Ok(()))
+    }
+
     #[test]
     fn moves_the_folders_and_the_named_entries_once() {
         let (_dir, app) = filled();
@@ -201,7 +216,7 @@ mod tests {
             fs::set_permissions(app.root().join("secrets"), fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(app.root().join("secrets/token"), fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let done = move_into_app(&app, &NAMES).unwrap();
+        let done = move_names(&app, &NAMES).unwrap();
         assert_eq!(done.moved, ["local", "secrets", "logs", "dictionaries", "learning.tsv"]);
         assert!(done.left.is_empty(), "{:?}", done.left);
         assert_eq!(app.secrets_dir(), app.app_dir().join("secrets"));
@@ -224,14 +239,14 @@ mod tests {
             assert_eq!(mode(&app.secrets_dir()), 0o700);
             assert_eq!(mode(&app.secrets_dir().join("token")), 0o600);
         }
-        let again = move_into_app(&app, &NAMES).unwrap();
+        let again = move_into_app(&app, &NAMES, || panic!("nothing to move")).unwrap();
         assert!(again.moved.is_empty() && again.left.is_empty());
     }
 
     #[test]
     fn a_new_install_starts_in_app() {
         let (_dir, app) = temp_app();
-        let done = move_into_app(&app, &NAMES).unwrap();
+        let done = move_names(&app, &NAMES).unwrap();
         assert!(done.moved.is_empty() && done.left.is_empty());
         assert_eq!(app.secrets_dir(), app.app_dir().join("secrets"));
         assert_eq!(app.managed("learning.tsv"), app.app_dir().join("learning.tsv"));
@@ -240,7 +255,7 @@ mod tests {
     }
 
     fn assert_in_use(app: &AppPaths) {
-        let done = move_into_app(app, &NAMES).unwrap();
+        let done = move_into_app(app, &NAMES, || panic!("stops what the other process uses")).unwrap();
         assert!(done.moved.is_empty(), "{:?}", done.moved);
         assert!(matches!(done.left[..], [(_, Left::InUse)]), "{:?}", done.left);
     }
@@ -255,7 +270,7 @@ mod tests {
         assert_in_use(&app);
         assert_eq!(app.secrets_dir(), app.root().join("secrets"));
         drop(second);
-        assert!(move_into_app(&app, &NAMES).unwrap().left.is_empty());
+        assert!(move_names(&app, &NAMES).unwrap().left.is_empty());
         assert_eq!(app.secrets_dir(), app.app_dir().join("secrets"));
 
         // Also after the move, while one runs
@@ -268,18 +283,31 @@ mod tests {
     fn nothing_moves_while_a_lock_in_local_is_held() {
         let (_dir, app) = filled();
         let lock = FileLock::acquire(&app.local_dir().join("data.lock")).unwrap();
-        let done = move_into_app(&app, &NAMES).unwrap();
-        assert!(done.moved.is_empty());
-        assert!(matches!(done.left[..], [(_, Left::InUse)]));
+        assert_in_use(&app);
         drop(lock);
-        assert!(move_into_app(&app, &NAMES).unwrap().left.is_empty());
+        assert!(move_names(&app, &NAMES).unwrap().left.is_empty());
+    }
+
+    #[test]
+    fn nothing_moves_when_stopping_fails() {
+        let (_dir, app) = filled();
+        let failed = move_into_app(&app, &NAMES, || Err(io::Error::other("still running")));
+        assert!(failed.is_err());
+        assert_eq!(app.secrets_dir(), app.root().join("secrets"));
+        assert_eq!(app.local_dir(), app.root().join("local"));
+        let mut stopped = false;
+        let done = move_into_app(&app, &NAMES, || {
+            stopped = true;
+            Ok(())
+        });
+        assert!(stopped && done.unwrap().left.is_empty());
     }
 
     #[test]
     fn what_is_in_app_already_is_not_written_over() {
         let (_dir, app) = filled();
         write(&app.app_dir().join("secrets/token"), "newer");
-        let done = move_into_app(&app, &NAMES).unwrap();
+        let done = move_names(&app, &NAMES).unwrap();
         assert!(matches!(&done.left[..], [(name, Left::Both)] if name == "secrets"), "{:?}", done.left);
         assert_eq!(read(&app.secrets_dir().join("token")), "newer");
         assert_eq!(read(&app.root().join("secrets/token")), "token");
@@ -293,7 +321,7 @@ mod tests {
         let elsewhere = dir.path().join("elsewhere");
         fs::rename(app.root().join("secrets"), &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, app.root().join("secrets")).unwrap();
-        let done = move_into_app(&app, &NAMES).unwrap();
+        let done = move_names(&app, &NAMES).unwrap();
         assert!(matches!(&done.left[..], [(name, Left::Link)] if name == "secrets"), "{:?}", done.left);
         assert_eq!(app.secrets_dir(), app.root().join("secrets"));
         assert_eq!(read(&app.secrets_dir().join("token")), "token");
@@ -308,7 +336,7 @@ mod tests {
         fs::create_dir(app.app_dir()).unwrap();
         write(&app.app_dir().join(MOVE_LOCK), "");
         fs::set_permissions(app.root(), fs::Permissions::from_mode(0o500)).unwrap();
-        let done = move_into_app(&app, &NAMES);
+        let done = move_names(&app, &NAMES);
         fs::set_permissions(app.root(), fs::Permissions::from_mode(0o700)).unwrap();
         let done = done.unwrap();
         assert!(done.moved.is_empty());
@@ -321,7 +349,7 @@ mod tests {
     fn only_plain_names_are_taken() {
         let (_dir, app) = filled();
         for name in ["", ".", "..", "a/b", "/a", "app", "App", "a/"] {
-            assert!(move_into_app(&app, &[name]).is_err(), "{name:?}");
+            assert!(move_names(&app, &[name]).is_err(), "{name:?}");
         }
         assert_eq!(app.secrets_dir(), app.root().join("secrets"));
     }
