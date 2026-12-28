@@ -1,12 +1,12 @@
 # 開発の手引き
 
-最終更新: v0.19.0
+最終更新: v0.23.0
 
 tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開発とリリースの手順です。使い方は [README.md](README.md) にあります。共通のルール・リリースの手順は [3pino/works](https://github.com/3pino/works) に従います。
 
 ## 構成
 
-- `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）、ウィンドウの状態の保存（`window_keep.rs`。実際のウィンドウの試験 `tests/window_keep.rs` は Windows のみ）と、ドラッグの不具合の回避（`window_drag.rs`。試験は Windows のみで、CI の `test-windows` が動かす。`tests/` は実際の Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける）
+- `crates/kit/`: `lib.rs` の定型（単一インスタンス・更新の登録・デバイスの事実・開発者ツール・ウィンドウの状態）、ウィンドウの状態の保存（`window_keep.rs`。実際のウィンドウの試験 `tests/window_keep.rs` は Windows のみ）と、サインアウト中にプロセスを起動しないための見張り（`session_end.rs`。試験 `tests/session_end.rs` は Windows のみ）と、ドラッグの不具合の回避（`window_drag.rs`。試験は Windows のみで、CI の `test-windows` が動かす。`tests/` は実際の Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける）
 - `crates/apk-updater/`・`crates/haptics/`・`crates/shizuku/`・`crates/shared-settings/`・`crates/pinohub/`・`crates/tauri-plugin-diag/`: Tauri のプラグイン（Rust と Kotlin）
 - `crates/pinohub-link/`: Pinohub が持つアドレスと状態の読み取り（Tauri 非依存。`crates/pinohub` の中身で、CLI も使う）。状態の判定は `judge.rs`、版の判定は `version.rs`
 - `crates/app-paths/`: 統一保存フォルダのパス解決・権限付き作成・原子的書き込み・移行の補助・JSONC（Tauri 非依存）

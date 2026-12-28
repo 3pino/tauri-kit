@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.20.0
+最終更新: v0.23.0
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
@@ -55,6 +55,7 @@ tauri::Builder::default()
 - `with_window_state_at(path)`: `with_window_state()` と同じ内容を、指定した絶対パスへ保存する（親フォルダを先に作る）。アプリが明示的に呼ばない限り、既存の保存先は変わらない。空の従来の設定フォルダが作られる場合がある
 - `with_window_drag_fix()`: Windows で、`data-tauri-drag-region` や `startDragging` の場所を素早くクリック・タップした後も、ウィンドウをドラッグで移動できるようにする。自前のタイトルバーを持つ Tauri 2 のアプリで呼ぶ。他の OS では何もしない。権限（capabilities）は要らない
   - tao 0.37.3 以降（0.38 系を含む）は、ボタンを離した後にドラッグの開始を要求されると、以後のドラッグをすべて無視する（[tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470)）。修正の [tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472) は未マージ。修正を含む tao を使うようになったら、この呼び出しを外す
+- `with_session_end(|ending| …)`: Windows で、サインアウト・シャットダウン・再起動が始まった後は、新しいプロセスを始めない（始めると `0xc0000142` のダイアログが出て、サインアウトが止まる）。監視・再起動・定期の確認・終了処理でプロセスを起動するアプリで呼び、起動は `session_end::spawn`・`output`・`status`、または直前の `session_end::check()?` を通す。利用者に向けて起動するプログラムには、`session_end::CREATE_DEFAULT_ERROR_MODE` を付ける。取り消されると、`ending` が `false` で呼ばれ、起動できるように戻る。他の OS では何もしない
 - `config_watch::watch_jsonc_file(app, path, debounce)`: 親フォルダ（リンクのときはリンク先の親も）を監視して外部編集を検出し、自己書き込み（`ConfigWatcher::update_jsonc_field` または `record_self_write`）を省き、`works-config-changed` / `works-config-error` イベントを通知する（デスクトップのみ）。`update_jsonc_field` は、`on_change` の中からは呼ばない
 - `tauri-plugin-single-instance` と `tauri-plugin-window-state` はアプリの依存に要らない（権限が無いので、kit が持つ）
 

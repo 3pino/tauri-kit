@@ -9,6 +9,7 @@
 //!     .with_updater()                                           // desktop only; no-op on Android
 //!     .with_window_state()                                      // desktop only: the main window keeps its size and place
 //!     .with_window_drag_fix()                                   // Windows only: own title bars stay draggable
+//!     .with_session_end(|_ending| {})                           // Windows only: no process starts during a sign-out
 //!     .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
 //! ```
 //!
@@ -22,6 +23,7 @@ pub use app_paths;
 pub mod config_watch;
 pub mod launcher_badge;
 pub mod platform;
+pub mod session_end;
 #[cfg(windows)]
 mod window_drag;
 #[cfg(desktop)]
@@ -117,6 +119,12 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// until a tao with the fix ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472)) is used; see
     /// `window_drag.rs`.
     fn with_window_drag_fix(self) -> Self;
+
+    /// Windows: watches for the end of the session (sign-out, shutdown, restart), after which the helpers of
+    /// [`session_end`] start no process, and sets the error mode that children inherit. `changed` is told `true`
+    /// when the session ends and `false` when it goes on after all (see [`session_end::watch`]). No-op elsewhere.
+    /// For an app that starts processes on its own.
+    fn with_session_end(self, changed: impl Fn(bool) + Send + Sync + 'static) -> Self;
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
@@ -183,6 +191,26 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
         }
         #[cfg(not(windows))]
         {
+            self
+        }
+    }
+
+    fn with_session_end(self, changed: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        #[cfg(windows)]
+        {
+            self.plugin(
+                tauri::plugin::Builder::<R>::new("session-end")
+                    // On the main thread, which runs the message loop
+                    .setup(move |_app, _api| {
+                        session_end::watch(changed);
+                        Ok(())
+                    })
+                    .build(),
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = changed;
             self
         }
     }
