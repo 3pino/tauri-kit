@@ -425,7 +425,7 @@ impl FileLock {
     }
 }
 
-fn open_lock_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
     let parent = parent_dir(path)?;
     ensure_dir(parent)?;
     reject_symlink(path, "lock file path")?;
