@@ -15,6 +15,10 @@
 use std::io;
 use std::process::{Child, Command, ExitStatus, Output};
 
+#[cfg(all(windows, feature = "session-end-test"))]
+#[path = "session_end_test.rs"]
+pub mod test;
+
 /// Process creation flag: the child gets the system's error mode, not the app's.
 pub const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
 

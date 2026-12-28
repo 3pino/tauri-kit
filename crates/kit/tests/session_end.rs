@@ -1,42 +1,13 @@
-//! The end of the Windows session, with its messages sent to the windows of the thread that watches for it.
+//! The end of the Windows session, with its messages sent to the window that watches for it.
 
 #![cfg(windows)]
 
 use std::process::Command;
 
-use tauri_kit::session_end;
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use tauri_kit::session_end::{self, test};
 use windows::Win32::System::Diagnostics::Debug::{
     GetErrorMode, SetErrorMode, SEM_FAILCRITICALERRORS, THREAD_ERROR_MODE,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
-};
-
-unsafe extern "system" fn collect(window: HWND, list: LPARAM) -> BOOL {
-    // SAFETY: `list` is the list that `tell` passed
-    unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(window);
-    true.into()
-}
-
-/// Sends the message to every top-level window of this thread, as Windows does at the end of a session; their answers
-fn tell(message: u32, wparam: usize) -> Vec<isize> {
-    let mut windows: Vec<HWND> = Vec::new();
-    // SAFETY: the list outlives the call; the windows are this thread's, which calls their procedures
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(collect),
-            LPARAM(&mut windows as *mut Vec<HWND> as isize),
-        );
-        windows
-            .into_iter()
-            .map(|window| SendMessageW(window, message, Some(WPARAM(wparam)), Some(LPARAM(0))).0)
-            .collect()
-    }
-}
 
 fn program() -> Command {
     let mut command = Command::new("cmd");
@@ -46,23 +17,33 @@ fn program() -> Command {
 
 /// Run as a child of the test below
 #[test]
+#[ignore = "a child of the test below"]
 fn prints_the_error_mode() {
     // SAFETY: no arguments
     println!("error-mode={}", unsafe { GetErrorMode() });
 }
 
+/// The only test of this program that is run: what is told of the session stays in the process.
 #[test]
 fn no_process_starts_once_the_session_ends() {
     // What the test runner was started with does not show what `watch` sets
     // SAFETY: the mode is a set of bits
     unsafe { SetErrorMode(THREAD_ERROR_MODE(0)) };
     session_end::watch();
+    let started = test::Started::watch();
     assert!(!session_end::ending());
+    let before = started.total();
     assert!(session_end::status(&mut program()).unwrap().success());
+    assert!(started.total() > before, "the count sees a start");
 
     // A child inherits the error mode: Windows shows no dialog for one that cannot start
     let mut child = Command::new(std::env::current_exe().unwrap());
-    child.args(["--exact", "prints_the_error_mode", "--nocapture"]);
+    child.args([
+        "--exact",
+        "prints_the_error_mode",
+        "--ignored",
+        "--nocapture",
+    ]);
     let said =
         String::from_utf8_lossy(&session_end::output(&mut child).unwrap().stdout).into_owned();
     let mode: u32 = said
@@ -77,7 +58,8 @@ fn no_process_starts_once_the_session_ends() {
     assert_ne!(mode & SEM_FAILCRITICALERRORS.0, 0, "{said}");
 
     // Asked: the app agrees at once, and starts nothing
-    let answers = tell(WM_QUERYENDSESSION, 0);
+    let before = started.total();
+    let answers = test::query();
     assert!(
         !answers.is_empty() && answers.iter().all(|&answer| answer != 0),
         "{answers:?}"
@@ -87,15 +69,18 @@ fn no_process_starts_once_the_session_ends() {
     assert!(session_end::spawn(&mut program()).is_err());
     assert!(session_end::output(&mut program()).is_err());
     assert!(session_end::status(&mut program()).is_err());
+    assert_eq!(started.total(), before);
 
     // Cancelled: as before
-    tell(WM_ENDSESSION, 0);
+    test::end(false);
     assert!(!session_end::ending());
     assert!(session_end::status(&mut program()).unwrap().success());
 
     // It ends
-    tell(WM_QUERYENDSESSION, 0);
-    tell(WM_ENDSESSION, 1);
+    test::query();
+    test::end(true);
+    let before = started.total();
     assert!(session_end::ending());
     assert!(session_end::spawn(&mut program()).is_err());
+    assert_eq!(started.total(), before);
 }

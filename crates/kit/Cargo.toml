@@ -9,6 +9,8 @@ publish = false
 # Lets `open_devtools` work in release builds too (enables tauri's `devtools` feature)
 default = ["devtools"]
 devtools = ["tauri/devtools"]
+# For the apps' tests of the end of the Windows session (`session_end::test`); a dev-dependency turns it on
+session-end-test = ["windows/Win32_Security", "windows/Win32_System_JobObjects", "windows/Win32_System_Threading"]
 
 [dependencies]
 app-paths = { path = "../app-paths" }
@@ -42,4 +44,4 @@ tempfile = "3"
 tauri = { version = "2", features = ["test"] }
 tauri-runtime-wry = { version = "2", default-features = false }
 # tests/session_end.rs
-windows = { version = "0.62", features = ["Win32_System_Threading"] }
+tauri-kit = { path = ".", features = ["session-end-test"] }
