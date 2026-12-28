@@ -42,6 +42,39 @@ pub fn hold(app: &AppPaths) -> io::Result<InUse> {
     Ok(InUse { _file: Some(file) })
 }
 
+/// Fails when another process of this program runs: a version which does not [`hold`] the folder may be among them.
+/// For the `stop` of [`move_into_app`]. Linux only: on Windows the installer ends the running app before it replaces
+/// it.
+pub fn alone() -> io::Result<()> {
+    if another_of_this_program_runs() {
+        return Err(io::Error::other("another process of this program runs"));
+    }
+    Ok(())
+}
+
+fn another_of_this_program_runs() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    // The name only: the program may have been replaced or started from another place
+    let name = |link: &Path| {
+        let exe = fs::read_link(link).ok()?;
+        let name = exe.file_name()?.to_str()?;
+        Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string())
+    };
+    let Some(own) = name(Path::new("/proc/self/exe")) else {
+        return false;
+    };
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return false;
+    };
+    processes.flatten().any(|process| {
+        let pid = process.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
+        pid.is_some_and(|pid| pid != std::process::id())
+            && name(&process.path().join("exe")).is_some_and(|other| other == own)
+    })
+}
+
 /// What [`move_into_app`] did.
 #[derive(Debug, Default)]
 pub struct Moved {
@@ -343,6 +376,28 @@ mod tests {
         assert!(matches!(&done.left[..], [(name, Left::Failed(_))] if name == "local"), "{:?}", done.left);
         assert_eq!(read(&app.device_json()), "device");
         assert_eq!(app.secrets_dir(), app.root().join("secrets"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_process_of_this_program_is_seen() {
+        const WAIT: &str = "APP_PATHS_TEST_WAIT";
+        if std::env::var_os(WAIT).is_some() {
+            // The other process: until its input is closed
+            let _ = io::Read::read(&mut io::stdin(), &mut [0]);
+            return;
+        }
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "layout::tests::another_process_of_this_program_is_seen"])
+            .env(WAIT, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let seen = alone();
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert!(seen.is_err());
     }
 
     #[test]
