@@ -91,6 +91,12 @@ pub struct Server {
     pub server_peer: String,
     /// What is wrong with the route from this device (a PC: the administrator rights); empty when nothing is.
     pub problem: String,
+    /// This device's id in pinohub (as the server knows it). Empty from an older pinohub, and while it does not
+    /// answer.
+    pub device_id: String,
+    /// The name this device is shown by: its name on the tailnet, which pinohub knows. The apps do not name
+    /// devices themselves. Empty as [`Server::device_id`].
+    pub device_name: String,
     /// The address is from [`ENV_SERVER_URL`]: pinohub was not asked.
     pub overridden: bool,
 }
@@ -110,6 +116,8 @@ impl Default for Server {
             tailnet: String::new(),
             server_peer: "unknown".into(),
             problem: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
             overridden: false,
         }
     }

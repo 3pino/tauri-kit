@@ -292,9 +292,10 @@ PC と Android で同じ形。Rust では `tauri_plugin_pinohub::get_server(app)
 | `tailnet` | `off`・`starting`・`login`・`approval`・`running`・`os`（OS の Tailscale に任せている） |
 | `serverPeer` | サーバーのデバイス: `online`・`offline`・`unknown` |
 | `problem` | このデバイスからの経路の問題の文（そのまま画面に出せる）。無ければ空 |
+| `deviceId` / `deviceName` | このデバイスの Pinohub の ID（サーバーのデバイスの一覧と同じ）／表示する名前（tailnet の名前）。アプリはデバイスの名前を自分で決めず、この名前を使う |
 | `overridden` | アドレスが `PINOHUB_SERVER_URL` から |
 
-古い Pinohub（v0.3.16）は `tailnet`・`serverPeer`・`problem` を返さない（空・`unknown`・空）。
+古い Pinohub（v0.3.16）は `tailnet`・`serverPeer`・`problem` を返さない（空・`unknown`・空）。`deviceId`・`deviceName` は、v0.3.20-beta.3 以前の Pinohub では空。
 
 | `phase` | 意味 | アプリ |
 | --- | --- | --- |

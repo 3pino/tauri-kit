@@ -47,8 +47,11 @@ class ContractTest {
         val row = mapOf(
             "url" to "http://s:8100", "login" to "a@github", "state" to "connected", "error" to "",
             "tailnet" to "running", "server_peer" to "online", "problem" to "",
+            "device_id" to "android-1", "device_name" to "pixei9",
         )
         val s = Server.of(1, "0.3.17") { row[it] }
+        assertEquals("android-1", s.toJson().getString("deviceId"))
+        assertEquals("pixei9", s.toJson().getString("deviceName"))
         assertEquals("running", s.tailnet)
         assertEquals("online", s.serverPeer)
         assertEquals("0.3.17", s.version)
@@ -66,6 +69,8 @@ class ContractTest {
         assertEquals("", s.tailnet)
         assertEquals("unknown", s.serverPeer)
         assertEquals("", s.problem)
+        assertEquals("", s.deviceId)
+        assertEquals("", s.deviceName)
     }
 
     @Test
