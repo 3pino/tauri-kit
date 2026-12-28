@@ -83,7 +83,8 @@ pub fn take<S: AsRef<str>>(
 /// The lines of `condition`, wherever they are, apart from the others: for lines which are kept
 /// elsewhere than the list. The first: the list without them, as it is written. The second: their
 /// patterns, with the comments and blank lines which are indented in their blocks, all without
-/// condition and indentation.
+/// condition and indentation. A line of a block which has a condition of its own (a mistake) is
+/// kept as it is written.
 pub fn split_off<S: AsRef<str>>(list: &[S], condition: &Condition) -> (Vec<String>, Vec<String>) {
     let (mut rest, mut taken) = (Vec::new(), Vec::new());
     // whether the block which is open is one of `condition`
@@ -97,7 +98,7 @@ pub fn split_off<S: AsRef<str>>(list: &[S], condition: &Condition) -> (Vec<Strin
                     rest.push(line.to_owned());
                 }
             }
-            Line::Block(_, of, pattern) if of.same(condition) => taken.push(pattern),
+            Line::Block(_, of, _) if of.same(condition) => taken.push(line.trim_start().to_owned()),
             Line::Single(Some(of), pattern) if of.same(condition) => {
                 inside = false;
                 taken.push(pattern);
@@ -217,6 +218,8 @@ mod tests {
             "this, android: f",
         ]);
         let this = condition("this");
+        let nested = owned(&["this:", "  android: g"]);
+        assert_eq!(split_off(&nested, &this).1, owned(&["android: g"]));
         let (rest, taken) = split_off(&list, &this);
         assert_eq!(
             rest,
