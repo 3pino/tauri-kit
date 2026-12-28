@@ -2,7 +2,8 @@
 //!
 //! The address is [`ENV_SERVER_URL`] when set (development), else what pinohub holds, read from its config file:
 //! 1. `PINOHUB_CONFIG_DIR` (if set; must be an absolute path).
-//! 2. Unified folder `~/.3pino-works/pinohub/` (or `$THREEPINO_WORKS_HOME/pinohub/`).
+//! 2. Unified folder `~/.3pino-works/pinohub/` (or `$THREEPINO_WORKS_HOME/pinohub/`). Its `local/` is under `app/`
+//!    once pinohub has moved it there.
 //! 3. Legacy folder `<config dir>/pinohub/` (`$XDG_CONFIG_HOME` / `~/.config` on Linux,
 //!    `%APPDATA%` on Windows, `~/Library/Application Support` on macOS).
 //!
@@ -165,9 +166,15 @@ pub fn started_version() -> Option<String> {
     started_version_in(&candidate_config_dirs())
 }
 
+/// `local/device.json` of the folder `dir`, in `app/local/` once pinohub has moved it there.
+fn device_json(dir: &Path) -> PathBuf {
+    app_paths::AppPaths::from_root(dir)
+        .map_or_else(|_| dir.join("local").join("device.json"), |app| app.device_json())
+}
+
 fn started_version_in(dirs: &[PathBuf]) -> Option<String> {
     dirs.iter()
-        .flat_map(|dir| [dir.join("local").join("device.json"), dir.join("config.json")])
+        .flat_map(|dir| [device_json(dir), dir.join("config.json")])
         .find_map(|file| {
             let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
             let version = value.get("started_version")?.as_str()?;
@@ -207,6 +214,10 @@ mod tests {
         std::fs::write(unified.path().join("local/device.json"), "not json").unwrap();
         assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.15"));
         std::fs::write(unified.path().join("local/device.json"), r#"{"device_id":"x","started_version":"0.3.16"}"#).unwrap();
+        assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.16"));
+        // Moved into `app/`
+        std::fs::create_dir(unified.path().join("app")).unwrap();
+        std::fs::rename(unified.path().join("local"), unified.path().join("app/local")).unwrap();
         assert_eq!(started_version_in(&dirs).as_deref(), Some("0.3.16"));
     }
 

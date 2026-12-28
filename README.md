@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.19.0
+最終更新: v0.20.0
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
@@ -407,6 +407,10 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 | --- | --- | --- |
 | `claim_request` | `{ requestId, nonce }` | `boolean`（要求の処理を始めてよいか） |
 | `submit_result` | `{ requestId, nonce, payload }` | なし |
+
+## app-paths の使い方
+
+`AppPaths` の `secrets_dir`・`local_dir`・`cache_dir`・`logs_dir`・`models_dir`・`tools_dir` と、アプリ固有のファイルの `managed("名前")` は、`app/名前` があればそれを、無ければ `名前` を返します。どちらも無ければ、`app/` があるときは `app/名前` です。呼ぶたびに調べるので、結果は持ち続けません。
 
 ## diag-log の使い方
 

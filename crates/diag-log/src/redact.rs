@@ -512,9 +512,11 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str, ascii_ci: bo
 /// Checks whether `path` points inside a `secrets/` directory.
 ///
 /// Rejects:
-/// - Any path inside `<parent_of_logs>/secrets` when `known_logs_dir` ends in `logs`
-/// - Any path inside `<THREEPINO_WORKS_HOME>/<app>/secrets`
-/// - Any path containing `.3pino-works/<app>/secrets` or `3pino-works/<app>/secrets`
+/// - Any path inside `<parent_of_logs>/secrets` when `known_logs_dir` ends in `logs`, and inside
+///   `<parent_of_app>/secrets` when those logs are in `app/logs`
+/// - Any path inside `<THREEPINO_WORKS_HOME>/<app>/secrets` or `.../<app>/app/secrets`
+/// - Any path containing `.3pino-works/<app>/secrets` or `3pino-works/<app>/secrets`, also with `app/` before
+///   `secrets`
 /// - Both lexically normalized and resolved forms; for a path that does not exist yet, symlinks in its
 ///   existing part are resolved, so nothing is created through a symlink into `secrets/`
 pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
@@ -526,9 +528,7 @@ pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
     if let Some(logs_dir) = known_logs_dir {
         let norm_logs = normalize_lexical(logs_dir);
         if is_dir_name(&norm_logs, "logs") {
-            if let Some(parent) = norm_logs.parent() {
-                forbidden_roots.push(parent.join("secrets"));
-            }
+            forbidden_roots.extend(secrets_beside(&norm_logs));
         }
         // the writers pass the logs directory as both arguments: resolve it only once
         let canon_logs = if logs_dir == path {
@@ -538,9 +538,7 @@ pub fn is_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> bool {
         };
         if let Some(canon_logs) = canon_logs {
             if is_dir_name(&canon_logs, "logs") {
-                if let Some(parent) = canon_logs.parent() {
-                    forbidden_roots.push(parent.join("secrets"));
-                }
+                forbidden_roots.extend(secrets_beside(&canon_logs));
             }
         }
     }
@@ -589,6 +587,19 @@ fn resolve_existing_prefix(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The `secrets/` folders which belong to the logs folder `logs`: the one beside it, and, when it is `app/logs`,
+/// the one still beside `app/`.
+fn secrets_beside(logs: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(parent) = logs.parent() {
+        out.push(parent.join("secrets"));
+        if is_dir_name(parent, app_paths::APP_DIR_NAME) {
+            out.extend(parent.parent().map(|above| above.join("secrets")));
+        }
+    }
+    out
+}
+
 fn is_dir_name(path: &Path, expected: &str) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -625,12 +636,18 @@ fn is_under_works_root_secrets(path: &Path, works_root: &Path) -> bool {
     let Some(_app) = p_it.next() else {
         return false;
     };
-    let Some(leaf) = p_it.next() else {
-        return false;
-    };
-    leaf.as_os_str()
-        .to_string_lossy()
-        .eq_ignore_ascii_case("secrets")
+    let below: Vec<String> = p_it
+        .take(2)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    starts_in_secrets(&below)
+}
+
+/// Whether these names, under an app's folder, start in its secrets: `secrets/` or `app/secrets/`.
+fn starts_in_secrets(below: &[String]) -> bool {
+    let is = |name: Option<&String>, expected: &str| name.is_some_and(|n| n.eq_ignore_ascii_case(expected));
+    is(below.first(), "secrets")
+        || (is(below.first(), app_paths::APP_DIR_NAME) && is(below.get(1), "secrets"))
 }
 
 fn has_works_secrets_segment(path: &Path) -> bool {
@@ -641,20 +658,11 @@ fn has_works_secrets_segment(path: &Path) -> bool {
             _ => None,
         })
         .collect();
-    if parts.len() < 3 {
-        return false;
-    }
-    for win in parts.windows(3) {
-        let root = &win[0];
-        let leaf = &win[2];
-        if (root.eq_ignore_ascii_case(app_paths::ROOT_DIR_NAME)
+    parts.iter().enumerate().any(|(i, root)| {
+        (root.eq_ignore_ascii_case(app_paths::ROOT_DIR_NAME)
             || root.eq_ignore_ascii_case(app_paths::ANDROID_ROOT_DIR_NAME))
-            && leaf.eq_ignore_ascii_case("secrets")
-        {
-            return true;
-        }
-    }
-    false
+            && parts.get(i + 2..).is_some_and(starts_in_secrets)
+    })
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -2122,14 +2130,37 @@ mod tests {
         };
         std::env::set_var(app_paths::HOME_ENV, &root);
         let secret = root.join("pinohub").join("secrets").join("token.json");
+        let moved = root.join("pinohub").join("app").join("secrets").join("token.json");
         let log = root.join("pinohub").join("logs").join("app.log");
+        let moved_log = root.join("pinohub").join("app").join("logs").join("app.log");
         let secret_hit = is_secrets_path(&secret, None);
-        let log_hit = is_secrets_path(&log, None);
+        let moved_hit = is_secrets_path(&moved, None);
+        let log_hit = is_secrets_path(&log, None) || is_secrets_path(&moved_log, None);
         match prev {
             Some(v) => std::env::set_var(app_paths::HOME_ENV, v),
             None => std::env::remove_var(app_paths::HOME_ENV),
         }
         assert!(secret_hit);
+        assert!(moved_hit);
         assert!(!log_hit);
+    }
+
+    #[test]
+    fn checks_secrets_in_the_app_folder() {
+        let base = std::env::temp_dir().join("secrets-in-app");
+        for root in [app_paths::ROOT_DIR_NAME, app_paths::ANDROID_ROOT_DIR_NAME] {
+            let app = base.join(root).join("offsave");
+            assert!(is_secrets_path(&app.join("app").join("secrets").join("session.json"), None));
+            assert!(is_secrets_path(&app.join("secrets"), None));
+            assert!(!is_secrets_path(&app.join("app").join("logs").join("app.log"), None));
+            assert!(!is_secrets_path(&app.join("app"), None));
+        }
+        // By the logs folder alone: the moved secrets and the ones not moved yet
+        let app = base.join("elsewhere").join("offsave");
+        let logs = app.join("app").join("logs");
+        for secrets in [app.join("app").join("secrets"), app.join("secrets")] {
+            assert!(is_secrets_path(&secrets.join("session.json"), Some(&logs)));
+        }
+        assert!(!is_secrets_path(&logs.join("app.log"), Some(&logs)));
     }
 }

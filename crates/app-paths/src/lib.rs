@@ -4,8 +4,10 @@
 //! - Shared across apps: `<root>/shared/themes/`
 //! - Android: `<filesDir>/3pino-works/<app>/` (caller injects `filesDir`)
 //!
-//! Subdirectories under `<app>/`:
+//! Under `<app>/`:
 //! - `settings.jsonc`: user-editable settings (UTF-8 / LF, comments allowed)
+//!
+//! What the app manages is in `<app>/app/`, or still directly under `<app>/` (see [`AppPaths::managed`]):
 //! - `secrets/`: credentials and keys (`0700` dir / `0600` files on Unix; inherits user ACL on Windows)
 //! - `local/`: device-local state (`device.json`, `window-state.json`, `state.json`, migration files)
 //! - `cache/`: rebuildable cache
@@ -18,6 +20,7 @@ pub mod jsonc;
 pub mod migrate;
 
 use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// Environment variable overriding the desktop works root directory (must be an absolute path).
@@ -28,6 +31,9 @@ pub const ROOT_DIR_NAME: &str = ".3pino-works";
 
 /// Root directory name under an Android app's `filesDir`.
 pub const ANDROID_ROOT_DIR_NAME: &str = "3pino-works";
+
+/// The folder inside an app's folder for what the app manages.
+pub const APP_DIR_NAME: &str = "app";
 
 /// Errors returned while resolving 3pino Works paths.
 #[derive(Debug)]
@@ -202,34 +208,59 @@ impl AppPaths {
         self.root.join("settings.jsonc")
     }
 
-    /// Secrets directory (`<app>/secrets`).
+    /// The folder for what the app manages (`<app>/app`).
+    pub fn app_dir(&self) -> PathBuf {
+        self.root.join(APP_DIR_NAME)
+    }
+
+    /// Where `name` is, a folder or file the app manages: `<app>/app/<name>` when it is there, else `<app>/<name>`
+    /// when that is there, else in `app/` when there is that folder.
+    ///
+    /// It is looked up at each call, so that a process which runs while another one moves the files into `app/`
+    /// follows them. Do not keep the result for longer than one piece of work.
+    pub fn managed(&self, name: &str) -> PathBuf {
+        let app_dir = self.app_dir();
+        let moved = app_dir.join(name);
+        if present(&moved) {
+            return moved;
+        }
+        // A move makes `app/` before it renames anything: with a rename between these two looks, the answer is
+        // still the new place
+        let top = self.root.join(name);
+        if present(&top) || !app_dir.is_dir() {
+            return top;
+        }
+        moved
+    }
+
+    /// Secrets directory (`secrets/`, see [`Self::managed`]).
     pub fn secrets_dir(&self) -> PathBuf {
-        self.root.join("secrets")
+        self.managed("secrets")
     }
 
-    /// Device-local directory (`<app>/local`).
+    /// Device-local directory (`local/`, see [`Self::managed`]).
     pub fn local_dir(&self) -> PathBuf {
-        self.root.join("local")
+        self.managed("local")
     }
 
-    /// Rebuildable cache directory (`<app>/cache`).
+    /// Rebuildable cache directory (`cache/`, see [`Self::managed`]).
     pub fn cache_dir(&self) -> PathBuf {
-        self.root.join("cache")
+        self.managed("cache")
     }
 
-    /// Logs directory (`<app>/logs`).
+    /// Logs directory (`logs/`, see [`Self::managed`]).
     pub fn logs_dir(&self) -> PathBuf {
-        self.root.join("logs")
+        self.managed("logs")
     }
 
-    /// Large model binaries directory (`<app>/models`).
+    /// Large model binaries directory (`models/`, see [`Self::managed`]).
     pub fn models_dir(&self) -> PathBuf {
-        self.root.join("models")
+        self.managed("models")
     }
 
-    /// Large external tools directory (`<app>/tools`).
+    /// Large external tools directory (`tools/`, see [`Self::managed`]).
     pub fn tools_dir(&self) -> PathBuf {
-        self.root.join("tools")
+        self.managed("tools")
     }
 
     /// Device identity and per-device flags (`<app>/local/device.json`).
@@ -258,10 +289,20 @@ impl AppPaths {
     }
 }
 
+/// Whether something has this name, also a link which leads nowhere. What cannot be looked at counts as there, so
+/// that its error shows instead of another folder being used.
+fn present(path: &Path) -> bool {
+    match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
+    use std::fs;
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -346,6 +387,61 @@ mod tests {
         assert!(matches!(home.app("../bad"), Err(PathError::InvalidAppId(_))));
         assert!(matches!(WorksHome::from_root("relative"), Err(PathError::RelativePath(_))));
         assert!(matches!(WorksHome::from_android_files_dir("relative"), Err(PathError::RelativePath(_))));
+    }
+
+    fn temp_app() -> (tempfile::TempDir, AppPaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppPaths::from_root(dir.path().join("fixplor")).unwrap();
+        fs::create_dir_all(app.root()).unwrap();
+        (dir, app)
+    }
+
+    #[test]
+    fn without_an_app_folder_everything_is_at_the_top() {
+        let (_dir, app) = temp_app();
+        assert_eq!(app.secrets_dir(), app.root().join("secrets"));
+        fs::create_dir(app.secrets_dir()).unwrap();
+        assert_eq!(app.secrets_dir(), app.root().join("secrets"));
+        assert_eq!(app.managed("learning.tsv"), app.root().join("learning.tsv"));
+    }
+
+    #[test]
+    fn each_entry_is_used_where_it_is() {
+        let (_dir, app) = temp_app();
+        for name in ["secrets", "local", "logs"] {
+            fs::create_dir(app.root().join(name)).unwrap();
+        }
+        // Stopped right after `app/` was made: nothing has moved
+        fs::create_dir(app.app_dir()).unwrap();
+        assert_eq!(app.secrets_dir(), app.root().join("secrets"));
+        assert_eq!(app.local_dir(), app.root().join("local"));
+        // Stopped in the middle
+        fs::rename(app.root().join("secrets"), app.app_dir().join("secrets")).unwrap();
+        assert_eq!(app.secrets_dir(), app.app_dir().join("secrets"));
+        assert_eq!(app.local_dir(), app.root().join("local"));
+        assert_eq!(app.device_json(), app.root().join("local").join("device.json"));
+        // What is not there yet goes into `app/`
+        assert_eq!(app.cache_dir(), app.app_dir().join("cache"));
+        assert_eq!(app.managed("learning.tsv"), app.app_dir().join("learning.tsv"));
+        // A folder made again at the top (by an older version) does not take the place of the moved one
+        fs::create_dir(app.root().join("secrets")).unwrap();
+        assert_eq!(app.secrets_dir(), app.app_dir().join("secrets"));
+    }
+
+    #[test]
+    fn an_app_that_is_a_file_is_no_app_folder() {
+        let (_dir, app) = temp_app();
+        fs::write(app.app_dir(), b"x").unwrap();
+        assert_eq!(app.logs_dir(), app.root().join("logs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_is_kept_in_use() {
+        let (_dir, app) = temp_app();
+        fs::create_dir(app.app_dir()).unwrap();
+        std::os::unix::fs::symlink(app.root().join("not-there"), app.root().join("secrets")).unwrap();
+        assert_eq!(app.secrets_dir(), app.root().join("secrets"));
     }
 
     #[cfg(not(target_os = "android"))]

@@ -1,7 +1,8 @@
 //! Safe, idempotent, non-destructive migration helper for moving app data to the unified folder.
 //!
 //! Single source of truth:
-//! - `local/migration-state.json` stores only `{ "schemaVersion": 1, "migratedIds": [...] }`.
+//! - `local/migration-state.json` stores only `{ "schemaVersion": 1, "migratedIds": [...] }`. `local/` is under
+//!   `app/` once it has moved there ([`AppPaths::managed`]).
 //! - An item uses the new path if and only if its `id` is in `migratedIds`. Check with
 //!   [`active_side`] or [`MigrationReport::active_side`].
 //! - For each run, all pending (unrecorded) items are prepared to synced temp files first.
@@ -172,7 +173,7 @@ impl MigrationReport {
 /// - Unreadable or corrupt state file returns `Err` so callers never silently revert to legacy.
 /// - A newer `schemaVersion` returns `Ok(ActiveSide::New)`.
 pub fn active_side(app: &AppPaths, id: &str) -> io::Result<ActiveSide> {
-    match read_state(&app.migration_state_json())? {
+    match read_record(app)? {
         None => Ok(ActiveSide::Legacy),
         Some(state) if state.schema_version > MIGRATION_SCHEMA_VERSION => Ok(ActiveSide::New),
         Some(state) if state.migrated_ids.contains(id) => Ok(ActiveSide::New),
@@ -259,7 +260,7 @@ fn migrate_files_inner(
     }
 
     let _lock = FileLock::acquire(&app.migration_lock())?;
-    let prev_state = read_state(&app.migration_state_json())?;
+    let prev_state = read_record(app)?;
 
     if prev_state
         .as_ref()
@@ -391,6 +392,31 @@ fn migrate_files_inner(
         migrated_ids: new_ids,
         items: reports,
     })
+}
+
+/// The record of what was moved. While the app's folder has both `app/local/` and `local/`, what either of them
+/// records counts, so that nothing is moved a second time over what is there.
+fn read_record(app: &AppPaths) -> io::Result<Option<MigrationState>> {
+    let path = app.migration_state_json();
+    let current = read_state(&path)?;
+    let top = app.root().join("local").join("migration-state.json");
+    if top == path {
+        return Ok(current);
+    }
+    match read_state(&top) {
+        Ok(None) => Ok(current),
+        Ok(Some(other)) => Ok(Some(match current {
+            None => other,
+            Some(mut current) => {
+                current.schema_version = current.schema_version.max(other.schema_version);
+                current.migrated_ids.extend(other.migrated_ids);
+                current
+            }
+        })),
+        // A broken record left at the top does not stop the app when the one in use can be read
+        Err(_) if current.is_some() => Ok(current),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_state(path: &Path) -> io::Result<Option<MigrationState>> {
@@ -1261,6 +1287,38 @@ mod tests {
         assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::New);
         assert!(!app.settings_jsonc().exists());
         assert_eq!(fs::read(app.migration_state_json()).unwrap(), future_bytes);
+    }
+
+    #[test]
+    fn what_either_record_says_counts_while_both_local_folders_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = AppPaths::from_root(dir.path().join("new").join("fixplor")).unwrap();
+        let source = dir.path().join("old-settings.jsonc");
+        fs::write(&source, b"old").unwrap();
+        let items = [MigrateItem::new("settings", [source.clone()], app.settings_jsonc())];
+        assert!(migrate_files(&app, &items).unwrap().completed);
+        fs::write(app.settings_jsonc(), b"changed").unwrap();
+
+        // `app/local/` made before the record moved there
+        let moved = app.app_dir().join("local");
+        fs::create_dir_all(&moved).unwrap();
+        assert_eq!(app.local_dir(), moved);
+        assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::New);
+        assert!(migrate_files(&app, &items).unwrap().already_completed);
+        assert_eq!(fs::read(app.settings_jsonc()).unwrap(), b"changed");
+
+        // A later item is recorded in the folder in use, with what the other one has
+        let more = [
+            MigrateItem::new("settings", [source.clone()], app.settings_jsonc()),
+            MigrateItem::new("more", [source], app.root().join("more")),
+        ];
+        assert!(migrate_files(&app, &more).unwrap().completed);
+        let record = fs::read_to_string(moved.join("migration-state.json")).unwrap();
+        assert!(record.contains("settings") && record.contains("more"), "{record}");
+
+        // What is left at the top and cannot be read does not count while the one in use can
+        fs::write(app.root().join("local").join("migration-state.json"), b"{broken").unwrap();
+        assert_eq!(active_side(&app, "more").unwrap(), ActiveSide::New);
     }
 
     #[test]
