@@ -16,6 +16,7 @@
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
+| [`conditions`](crates/conditions) | 指定の一覧（対象外など）にデバイスの条件を書く構文の解析・判定・編集（Tauri に依存しない） |
 | [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 | [`tauri-plugin-update-restart`](crates/tauri-plugin-update-restart) | 更新のためにアプリを保存して終了（Android は中断）し、新しい版で元の状態に戻す。Pinohub が依頼する |
