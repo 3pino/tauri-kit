@@ -17,6 +17,7 @@
 
 pub mod fs;
 pub mod jsonc;
+pub mod layout;
 pub mod migrate;
 
 use std::fmt;
