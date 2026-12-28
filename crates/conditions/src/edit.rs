@@ -49,17 +49,17 @@ pub fn append<S: AsRef<str>>(list: &mut Vec<String>, condition: &Condition, patt
     }) {
         return;
     }
-    let mut at = match last_block(list, condition) {
+    let at = match last_block(list, condition) {
         Some((_, at)) => at,
         None => {
             list.push(format!("{condition}:"));
             list.len()
         }
     };
-    for pattern in patterns {
-        list.insert(at, format!("  {}", pattern.as_ref()));
-        at += 1;
-    }
+    let added = patterns
+        .iter()
+        .map(|pattern| format!("  {}", pattern.as_ref()));
+    list.splice(at..at, added);
 }
 
 /// The block of `condition` which the list ends with, apart from what is before it: the lines
