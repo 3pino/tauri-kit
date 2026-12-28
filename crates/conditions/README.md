@@ -54,6 +54,7 @@ conditions = { git = "https://github.com/3pino/tauri-kit", tag = "vX.Y.Z" }
 | `check` | 書き間違いと行の番号。保存の前に表示します |
 | `rules`・`conditions`・`has_conditions` | 行ごとの指定と条件 |
 | `add`・`append`・`take`・`remove` | 行の追加・取り出し・削除 |
+| `split_off`・`put_block` | 1 つの条件の行を、一覧から分ける・戻す |
 
 - 構文の解析と判定は、この crate の 1 つのみです。画面は、アプリの Rust を呼びます。
 - 保存する一覧は、書いたままにします。前後の空白を除くと、字下げしたまとまりが壊れます。

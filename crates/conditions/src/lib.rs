@@ -8,13 +8,14 @@
 //!   a word of a later version) leaves out more, never less.
 //! - [`check`]: the mistakes of a list, by line, to show before it is saved.
 //! - [`rules`], [`add`], [`append`], [`take`], [`remove`]: reading and editing a list line by line.
+//! - [`split_off`], [`put_block`]: the lines of one condition kept apart from the list.
 
 mod condition;
 mod edit;
 mod lines;
 
 pub use condition::{Condition, Device, Platform, Term};
-pub use edit::{add, append, remove, take};
+pub use edit::{add, append, put_block, remove, split_off, take};
 
 pub use lines::{
     check, conditions, has_conditions, resolve, rules, Issue, Problem, Resolved, Rule,

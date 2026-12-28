@@ -80,6 +80,51 @@ pub fn take<S: AsRef<str>>(
     Some((before, block))
 }
 
+/// The lines of `condition`, wherever they are, apart from the others: for lines which are kept
+/// elsewhere than the list. The first: the list without them, as it is written. The second: their
+/// patterns, with the comments and blank lines which are indented in their blocks, all without
+/// condition and indentation.
+pub fn split_off<S: AsRef<str>>(list: &[S], condition: &Condition) -> (Vec<String>, Vec<String>) {
+    let (mut rest, mut taken) = (Vec::new(), Vec::new());
+    // whether the block which is open is one of `condition`
+    let mut inside = false;
+    for (line, parsed) in list.iter().zip(parse(list).0) {
+        let line = line.as_ref();
+        match parsed {
+            Line::Header(of) => {
+                inside = of.same(condition);
+                if !inside {
+                    rest.push(line.to_owned());
+                }
+            }
+            Line::Block(_, of, pattern) if of.same(condition) => taken.push(pattern),
+            Line::Single(Some(of), pattern) if of.same(condition) => {
+                inside = false;
+                taken.push(pattern);
+            }
+            Line::Blank | Line::Comment if inside && line.starts_with(char::is_whitespace) => {
+                taken.push(line.trim_start().to_owned());
+            }
+            Line::Blank | Line::Comment => rest.push(line.to_owned()),
+            Line::Block(..) | Line::Single(..) => {
+                inside = false;
+                rest.push(line.to_owned());
+            }
+        }
+    }
+    (rest, taken)
+}
+
+/// `lines` as a block of `condition` at the end of the list, the other way round from
+/// [`split_off`]: comments and blank lines among them stay as they are. Nothing for no lines.
+pub fn put_block<S: AsRef<str>>(list: &mut Vec<String>, condition: &Condition, lines: &[S]) {
+    if lines.is_empty() {
+        return;
+    }
+    list.push(format!("{condition}:"));
+    list.extend(lines.iter().map(|line| format!("  {}", line.as_ref())));
+}
+
 /// The list without the patterns of these lines ([`crate::Rule::index`]). A block which is left
 /// without one goes with its condition.
 pub fn remove(list: &mut Vec<String>, indexes: &BTreeSet<usize>) {
@@ -150,6 +195,52 @@ mod tests {
         assert_eq!(block, owned(&["a", "# b", "c"]));
         assert_eq!(take(&list, &condition("@other")), None);
         assert_eq!(take(&["@desk:", "  a", "b"], &condition("@desk")), None);
+    }
+
+    #[test]
+    fn lines_of_a_condition_are_split_off_and_put_back() {
+        let list = owned(&[
+            "*.tmp",
+            "this: a",
+            "# for all",
+            "This:",
+            "  # mine",
+            "  b",
+            "",
+            "  ",
+            "  !c",
+            "# for all too",
+            "android:",
+            "  # theirs",
+            "  d",
+            "not this: e",
+            "this, android: f",
+        ]);
+        let this = condition("this");
+        let (rest, taken) = split_off(&list, &this);
+        assert_eq!(
+            rest,
+            owned(&[
+                "*.tmp",
+                "# for all",
+                "",
+                "# for all too",
+                "android:",
+                "  # theirs",
+                "  d",
+                "not this: e",
+                "this, android: f",
+            ])
+        );
+        assert_eq!(taken, owned(&["a", "# mine", "b", "", "!c"]));
+        let mut joined = rest.clone();
+        put_block(&mut joined, &this, &taken);
+        assert_eq!(split_off(&joined, &this), (rest.clone(), taken));
+        let mut joined = rest.clone();
+        put_block(&mut joined, &this, &["# only a comment"]);
+        assert_eq!(split_off(&joined, &this).1, owned(&["# only a comment"]));
+        put_block::<&str>(&mut joined, &this, &[]);
+        assert_eq!(joined.len(), rest.len() + 2);
     }
 
     #[test]
