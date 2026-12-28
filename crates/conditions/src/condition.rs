@@ -54,6 +54,18 @@ pub struct Condition {
     pub any: Vec<Term>,
 }
 
+/// The name without the `pinohub-` which Pinohub joins the tailnet under, unless the OS's Tailscale carries the
+/// device: one device, either way.
+fn plain(name: &str) -> &str {
+    const PREFIX: &str = "pinohub-";
+    match name.get(..PREFIX.len()) {
+        Some(start) if start.eq_ignore_ascii_case(PREFIX) && name.len() > PREFIX.len() => {
+            &name[PREFIX.len()..]
+        }
+        _ => name,
+    }
+}
+
 /// Whether `name` can be a device's name.
 fn is_device_name(name: &str) -> bool {
     !name.is_empty()
@@ -143,7 +155,7 @@ impl Condition {
                 Term::Device(wanted) if is_device_name(wanted) => device
                     .name
                     .as_ref()
-                    .map(|name| name.eq_ignore_ascii_case(wanted)),
+                    .map(|name| plain(name).eq_ignore_ascii_case(plain(wanted))),
                 Term::Device(_) | Term::Unknown(_) => None,
             };
             match holds {
@@ -251,6 +263,21 @@ mod tests {
         assert_eq!(holds("not @kaz-win10", &pc), Some(false));
         assert_eq!(holds("@other", &pc), Some(false));
         assert_eq!(holds("android, @kaz-win10", &pc), Some(true));
+    }
+
+    #[test]
+    fn pinohubs_prefix_makes_no_other_device() {
+        for name in ["kaz-win10", "Pinohub-kaz-win10"] {
+            let pc = device(Platform::Windows, Some(name));
+            for written in ["@kaz-win10", "@pinohub-kaz-win10"] {
+                assert_eq!(holds(written, &pc), Some(true), "{written} on {name}");
+                assert_eq!(holds(&format!("not {written}"), &pc), Some(false));
+            }
+            assert_eq!(holds("@win10", &pc), Some(false));
+        }
+        let prefix_only = device(Platform::Linux, Some("pinohub"));
+        assert_eq!(holds("@pinohub", &prefix_only), Some(true));
+        assert_eq!(holds("@pinohub-", &prefix_only), Some(false));
     }
 
     #[test]
