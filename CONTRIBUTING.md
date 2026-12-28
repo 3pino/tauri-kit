@@ -12,6 +12,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 - `crates/app-paths/`: 統一保存フォルダのパス解決・権限付き作成・原子的書き込み・移行の補助・JSONC（Tauri 非依存）
 - `crates/diag-log/`: 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri 非依存）
 - `crates/dev-ipc/`: 開発者 CLI のローカル IPC プロトコルと通信（Tauri 非依存）。通信（`local`）は `tauri-plugin-update-restart` も使う
+- `crates/conditions/`: デバイスの条件を書ける指定の一覧の解析・判定・編集（依存なし。構文は [README](crates/conditions/README.md)）。Pinohub の同期の処理とサーバーが使う
 - `crates/tauri-plugin-dev/`: デスクトップ向けの開発者 CLI プラグイン（Rust と、eval 用の JS）
 - `crates/tauri-plugin-update-restart/`: 更新のときの終了と復元のプラグイン（Rust と Kotlin。`tests/` はモックのランタイムの Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける。Android は、Kotlin が JNI（`src/android.rs` と `RustBridge.kt`）で Rust に尋ねる）
 - `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）

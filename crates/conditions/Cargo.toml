@@ -1,0 +1,10 @@
+[package]
+name = "conditions"
+version = "0.1.0"
+description = "Exclusion lists whose lines can hold on some devices only: parsing, evaluation and checking for 3pino Works (no Tauri dependency)"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[dependencies]
