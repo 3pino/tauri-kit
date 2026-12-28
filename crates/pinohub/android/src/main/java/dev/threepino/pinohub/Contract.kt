@@ -54,19 +54,24 @@ data class Server(
     val serverPeer: String = "unknown",
     /** What is wrong with the route from this device; empty when nothing is. */
     val problem: String = "",
+    /** This device's id in pinohub (as the server knows it); empty from an older pinohub. */
+    val deviceId: String = "",
+    /** The name this device is shown by (pinohub's: its name on the tailnet); empty from an older pinohub. */
+    val deviceName: String = "",
 ) {
     /** For the Rust side, which judges the phase from it. */
     fun toJson(): JSONObject = JSONObject()
         .put("installed", installed).put("denied", denied).put("v", v)
         .put("url", url).put("login", login).put("state", state).put("error", error)
         .put("version", version).put("tailnet", tailnet).put("serverPeer", serverPeer).put("problem", problem)
+        .put("deviceId", deviceId).put("deviceName", deviceName)
 
     companion object {
         val ABSENT = Server(installed = false)
 
         /**
          * One row of `content://dev.pinohub.app.link/server` ([column]: the text of a column, null when the
-         * row has none). An older pinohub has no `tailnet`, `server_peer` or `problem`.
+         * row has none). An older pinohub has no `tailnet`, `server_peer`, `problem`, `device_id` or `device_name`.
          */
         fun of(v: Int, version: String, column: (String) -> String?): Server {
             fun str(name: String) = column(name) ?: ""
@@ -81,6 +86,8 @@ data class Server(
                 tailnet = str("tailnet"),
                 serverPeer = str("server_peer").ifEmpty { "unknown" },
                 problem = str("problem"),
+                deviceId = str("device_id"),
+                deviceName = str("device_name"),
             )
         }
     }

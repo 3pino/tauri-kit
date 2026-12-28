@@ -64,6 +64,8 @@ pub fn parse(v: &Value) -> Option<Line> {
                 tailnet: str_of("tailnet"),
                 server_peer: if peer.is_empty() { "unknown".into() } else { peer },
                 problem: str_of("problem"),
+                device_id: str_of("device_id"),
+                device_name: str_of("device_name"),
                 ..Server::absent()
             }))
         }
@@ -99,8 +101,10 @@ mod tests {
     #[test]
     fn pinohubs_lines_are_read() {
         let s = json!({"type": "ready", "v": 1, "url": "http://s:8100", "state": "connected", "login": "a@github",
-                       "tailnet": "running", "server_peer": "online", "problem": "管理者権限が必要"});
+                       "tailnet": "running", "server_peer": "online", "problem": "管理者権限が必要",
+                       "device_id": "pc-1", "device_name": "main-ubu24"});
         let Some(Line::Server(s)) = parse(&s) else { panic!() };
+        assert_eq!((s.device_id.as_str(), s.device_name.as_str()), ("pc-1", "main-ubu24"));
         assert!(s.installed);
         assert_eq!(s.phase, Phase::Connected);
         assert_eq!((s.url.as_str(), s.state.as_str(), s.login.as_str()), ("http://s:8100", "connected", "a@github"));
@@ -129,6 +133,7 @@ mod tests {
         let Some(Line::Server(s)) = parse(&s) else { panic!() };
         assert_eq!(s.phase, Phase::Connecting);
         assert_eq!((s.tailnet.as_str(), s.server_peer.as_str(), s.problem.as_str()), ("", "unknown", ""));
+        assert_eq!((s.device_id.as_str(), s.device_name.as_str()), ("", ""));
     }
 
     #[test]
