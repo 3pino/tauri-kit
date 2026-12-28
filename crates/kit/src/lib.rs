@@ -9,7 +9,7 @@
 //!     .with_updater()                                           // desktop only; no-op on Android
 //!     .with_window_state()                                      // desktop only: the main window keeps its size and place
 //!     .with_window_drag_fix()                                   // Windows only: own title bars stay draggable
-//!     .with_session_end(|_ending| {})                           // Windows only: no process starts during a sign-out
+//!     .with_session_end()                                       // Windows only: no process starts during a sign-out
 //!     .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
 //! ```
 //!
@@ -121,10 +121,9 @@ pub trait BuilderExt<R: Runtime>: Sized {
     fn with_window_drag_fix(self) -> Self;
 
     /// Windows: watches for the end of the session (sign-out, shutdown, restart), after which the helpers of
-    /// [`session_end`] start no process, and sets the error mode that children inherit. `changed` is told `true`
-    /// when the session ends and `false` when it goes on after all (see [`session_end::watch`]). No-op elsewhere.
-    /// For an app that starts processes on its own.
-    fn with_session_end(self, changed: impl Fn(bool) + Send + Sync + 'static) -> Self;
+    /// [`session_end`] start no process, and sets the error mode that children inherit (see
+    /// [`session_end::watch`]). No-op elsewhere. For an app that starts processes on its own.
+    fn with_session_end(self) -> Self;
 }
 
 impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
@@ -195,14 +194,14 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
         }
     }
 
-    fn with_session_end(self, changed: impl Fn(bool) + Send + Sync + 'static) -> Self {
+    fn with_session_end(self) -> Self {
         #[cfg(windows)]
         {
             self.plugin(
                 tauri::plugin::Builder::<R>::new("session-end")
                     // On the main thread, which runs the message loop
-                    .setup(move |_app, _api| {
-                        session_end::watch(changed);
+                    .setup(|_app, _api| {
+                        session_end::watch();
                         Ok(())
                     })
                     .build(),
@@ -210,7 +209,6 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
         }
         #[cfg(not(windows))]
         {
-            let _ = changed;
             self
         }
     }
