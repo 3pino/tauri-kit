@@ -37,41 +37,60 @@ pub fn hold(app: &AppPaths) -> io::Result<InUse> {
     if cfg!(target_os = "android") {
         return Ok(InUse { _file: None });
     }
-    let file = open_lock_file(&app.local_dir().join(IN_USE_LOCK))?;
-    file.lock_shared()?;
-    Ok(InUse { _file: Some(file) })
+    let moving = app.app_dir().join(MOVE_LOCK);
+    loop {
+        // Windows gives up the locks in `local/` before it renames, so the move's own lock is waited for too
+        if moving.is_file() {
+            open_lock_file(&moving)?.lock_shared()?;
+        }
+        let local = app.local_dir();
+        let file = open_lock_file(&local.join(IN_USE_LOCK))?;
+        file.lock_shared()?;
+        // The folder may have moved while this waited: the mark belongs where the folder is now
+        if app.local_dir() == local {
+            return Ok(InUse { _file: Some(file) });
+        }
+    }
 }
 
 /// Fails when another process of this program runs: a version which does not [`hold`] the folder may be among them.
 /// For the `stop` of [`move_into_app`]. Linux only: on Windows the installer ends the running app before it replaces
 /// it.
 pub fn alone() -> io::Result<()> {
-    if another_of_this_program_runs() {
-        return Err(io::Error::other("another process of this program runs"));
+    alone_without(&[])
+}
+
+/// [`alone`], which also fails while one of the programs `others` runs: the app's other programs, such as its command
+/// line, whose older versions do not [`hold`] the folder. Linux only.
+pub fn alone_without(others: &[&str]) -> io::Result<()> {
+    let own = program_name(Path::new("/proc/self/exe"));
+    let names: Vec<&str> = own.as_deref().into_iter().chain(others.iter().copied()).collect();
+    if another_runs(&names) {
+        return Err(io::Error::other("another process of the app runs"));
     }
     Ok(())
 }
 
-fn another_of_this_program_runs() -> bool {
+/// The file name of the program which `link` (`/proc/<pid>/exe`) leads to. The name only: the program may have been
+/// replaced or started from another place.
+fn program_name(link: &Path) -> Option<String> {
+    let exe = fs::read_link(link).ok()?;
+    let name = exe.file_name()?.to_str()?;
+    Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string())
+}
+
+/// Whether another process than this one runs a program with one of `names`.
+fn another_runs(names: &[&str]) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
-    // The name only: the program may have been replaced or started from another place
-    let name = |link: &Path| {
-        let exe = fs::read_link(link).ok()?;
-        let name = exe.file_name()?.to_str()?;
-        Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string())
-    };
-    let Some(own) = name(Path::new("/proc/self/exe")) else {
-        return false;
-    };
     let Ok(processes) = fs::read_dir("/proc") else {
         return false;
     };
     processes.flatten().any(|process| {
         let pid = process.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
         pid.is_some_and(|pid| pid != std::process::id())
-            && name(&process.path().join("exe")).is_some_and(|other| other == own)
+            && program_name(&process.path().join("exe")).is_some_and(|name| names.contains(&name.as_str()))
     })
 }
 
@@ -127,6 +146,10 @@ pub fn move_into_app(
     let _moving = FileLock::acquire(&app_dir.join(MOVE_LOCK))?;
 
     let locals = [app.root().join(LOCAL), app_dir.join(LOCAL)];
+    // Where no process has held the folder yet there is no mark to lock, and a `hold` during the move would not wait
+    for local in locals.iter().filter(|local| local.is_dir()) {
+        open_lock_file(&local.join(IN_USE_LOCK))?;
+    }
     let Some(locks) = lock_all(&locals) else {
         moved.left.push((LOCAL.to_string(), Left::InUse));
         return Ok(moved);
@@ -378,26 +401,81 @@ mod tests {
         assert_eq!(app.secrets_dir(), app.root().join("secrets"));
     }
 
+    /// What the processes which [`run_until_closed`] starts do: nothing, until their input is closed.
     #[cfg(target_os = "linux")]
     #[test]
-    fn another_process_of_this_program_is_seen() {
-        const WAIT: &str = "APP_PATHS_TEST_WAIT";
-        if std::env::var_os(WAIT).is_some() {
-            // The other process: until its input is closed
+    fn waits_for_its_input() {
+        if std::env::var_os("APP_PATHS_TEST_WAIT").is_some() {
             let _ = io::Read::read(&mut io::stdin(), &mut [0]);
-            return;
         }
-        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "layout::tests::another_process_of_this_program_is_seen"])
-            .env(WAIT, "1")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_until_closed(program: &Path) -> std::process::Child {
+        std::process::Command::new(program)
+            .args(["--exact", "layout::tests::waits_for_its_input"])
+            .env("APP_PATHS_TEST_WAIT", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_process_of_this_program_is_seen() {
+        let mut other = run_until_closed(&std::env::current_exe().unwrap());
         let seen = alone();
         drop(other.stdin.take());
         other.wait().unwrap();
         assert!(seen.is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn another_program_of_the_app_is_seen_by_its_name() {
+        // A link with its own name; writing a copy of the program could make it "busy" when it is started
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let name = format!("cli-{}", std::process::id());
+        let program = dir.path().join(&name);
+        fs::hard_link(&exe, &program).unwrap();
+        assert!(!another_runs(&[&name]));
+        let mut other = run_until_closed(&program);
+        let seen = alone_without(&[&name]);
+        let found = another_runs(&[&name]);
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert!(found && seen.is_err());
+    }
+
+    /// Version 1 of an app may not have run on the device, so there is no mark of a process yet
+    #[test]
+    fn a_process_which_starts_during_the_move_waits_for_it() {
+        let (_dir, app) = filled();
+        let mut started = None;
+        let done = move_into_app(&app, &NAMES, || {
+            // Version 1 takes the mark only, without waiting for the move's lock
+            let mark = File::options()
+                .read(true)
+                .write(true)
+                .open(app.root().join("local").join(IN_USE_LOCK))
+                .expect("the move makes the mark");
+            assert!(matches!(mark.try_lock_shared(), Err(TryLockError::WouldBlock)));
+            let other = app.clone();
+            let thread = std::thread::spawn(move || {
+                let _held = hold(&other).unwrap();
+                other.secrets_dir()
+            });
+            // Long enough for a `hold` which does not wait to return
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!thread.is_finished(), "hold did not wait");
+            started = Some(thread);
+            Ok(())
+        })
+        .unwrap();
+        assert!(done.left.is_empty(), "{:?}", done.left);
+        assert_eq!(started.unwrap().join().unwrap(), app.app_dir().join("secrets"));
     }
 
     #[test]
