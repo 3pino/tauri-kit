@@ -1,6 +1,6 @@
 # 開発の手引き
 
-最終更新: v0.23.0
+最終更新: v0.24.0
 
 tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開発とリリースの手順です。使い方は [README.md](README.md) にあります。共通のルール・リリースの手順は [3pino/works](https://github.com/3pino/works) に従います。
 
@@ -13,6 +13,7 @@ tauri-kit（3pino Works のアプリが共通で使う Tauri の部品）の開�
 - `crates/diag-log/`: 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri 非依存）
 - `crates/dev-ipc/`: 開発者 CLI のローカル IPC プロトコルと通信（Tauri 非依存）。通信（`local`）は `tauri-plugin-update-restart` も使う
 - `crates/conditions/`: デバイスの条件を書ける指定の一覧の解析・判定・編集（依存なし。構文は [README](crates/conditions/README.md)）。Pinohub の同期の処理とサーバーが使う
+- `crates/theme/`: テーマのプラグイン。ファイルの読み書きは `store.rs`（Tauri 非依存の試験）、変更の監視は `watch.rs`（PC のみ）
 - `crates/tauri-plugin-dev/`: デスクトップ向けの開発者 CLI プラグイン（Rust と、eval 用の JS）
 - `crates/tauri-plugin-update-restart/`: 更新のときの終了と復元のプラグイン（Rust と Kotlin。`tests/` はモックのランタイムの Tauri のアプリを作るので、`build.rs` が試験の exe にマニフェストを付ける。Android は、Kotlin が JNI（`src/android.rs` と `RustBridge.kt`）で Rust に尋ねる）
 - `android-check/`: 各プラグインの Kotlin をコンパイルし、単体の試験を動かす Gradle のプロジェクト（[Kotlin の試験](#kotlin-の試験)）

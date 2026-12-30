@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.23.0
+最終更新: v0.24.0
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
@@ -20,6 +20,7 @@
 | [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
 | [`tauri-plugin-dev`](crates/tauri-plugin-dev) | デスクトップで、開発者 CLI の要求（`screenshot`・`mobile`・`dom`・`eval`）を受ける Tauri プラグイン |
 | [`tauri-plugin-update-restart`](crates/tauri-plugin-update-restart) | 更新のためにアプリを保存して終了（Android は中断）し、新しい版で元の状態に戻す。Pinohub が依頼する |
+| [`tauri-plugin-theme`](crates/theme) | 全アプリ共通のテーマ（CSS ファイル）の一覧・選択・作成・開くと、変更の通知 |
 
 crates.io には出さない。git の依存（タグ指定）で取り込む。JS 側の呼び出し（`@3pino/app-kit-web/updater`）と、版を揃える。
 
@@ -573,6 +574,26 @@ when (val answer = UpdateRestartClient.status(context, pkg, running)) {
 // Busy・NoReply・Failed なら、インストールせずに失敗にします
 UpdateRestartClient.prepare(context, pkg, mark, running)
 ```
+
+## tauri-plugin-theme の使い方
+
+テーマは CSS ファイル 1 つ（design-system の CSS 変数を上書きする）で、統一保存フォルダの `shared/` に置きます。
+
+```text
+~/.3pino-works/shared/
+├ settings.jsonc    # theme（全アプリ）・apps.<アプリ>（そのアプリのみ）・imported（取り込んだ ID）
+└ themes/<名前>.css
+```
+
+`src-tauri/Cargo.toml`:
+
+```toml
+tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+```
+
+`.plugin(tauri_plugin_theme::init("<アプリの id>"))` と、権限 `theme:default` を足します。画面は `@3pino/app-kit-web/theme` が担当します。ファイルを開く方法が特別なアプリは、`tauri_plugin_theme::Builder::new(id).opener(…).build()` で差し替えます。
+
+コマンド（`plugin:theme|…`）は `get`・`select`（`{ scope: 'all' | 'own', theme }`）・`create`・`open_file`・`open_folder`・`import`（`{ themes: [{ id, name, css }], selected }`）です。ファイルと選択の変更は、イベント `theme://changed` で返します。Android は未対応です（`available: false`）。
 
 ## 開発
 

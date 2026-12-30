@@ -1,0 +1,25 @@
+[package]
+name = "tauri-plugin-theme"
+version = "0.1.0"
+description = "The themes of the 3pino Works apps: CSS files in the unified folder, one chosen for all apps and one for each app"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+links = "tauri-plugin-theme"
+
+[dependencies]
+app-paths = { path = "../app-paths" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+
+# PC: watching the files, and opening them. Android gets its themes from Pinohub (not there yet)
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+notify = "8.2"
+open = "5"
+
+[dev-dependencies]
+tempfile = "3"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
