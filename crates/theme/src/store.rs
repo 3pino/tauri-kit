@@ -33,6 +33,9 @@ const IMPORTED: &str = "imported";
 const UNREADABLE: &str = "テーマの設定ファイルを読み込めません";
 const UNSAVED: &str = "テーマを保存できません";
 
+/// The bytes of settings.jsonc (`None`: no file) and its entries.
+type Settings = (Option<Vec<u8>>, Map<String, Value>);
+
 /// Which of the two choices: the one for all apps, or this app's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -225,8 +228,7 @@ impl Store {
         map.get(APPS)?.get(&self.app)?.as_str().map(str::to_owned)
     }
 
-    /// The bytes of settings.jsonc (`None`: no file) and its entries.
-    fn settings(&self) -> Result<(Option<Vec<u8>>, Map<String, Value>), String> {
+    fn settings(&self) -> Result<Settings, String> {
         let bytes = match std::fs::read(self.settings_path()) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, Map::new())),
