@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.23.0
+最終更新: v0.24.0
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
