@@ -37,7 +37,7 @@ const UNSAVED: &str = "テーマを保存できません";
 type Settings = (Option<Vec<u8>>, Map<String, Value>);
 
 /// Which of the two choices: the one for all apps, or this app's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     All,
@@ -45,7 +45,7 @@ pub enum Scope {
 }
 
 /// What the screen shows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeState {
     /// Themes can be chosen here.

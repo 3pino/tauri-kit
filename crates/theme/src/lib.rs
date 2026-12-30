@@ -2,12 +2,16 @@
 //! variables; one is chosen for all apps, and an app can have its own. The files are in the unified folder
 //! (`store`), and each running app hears the changes ([`CHANGED_EVENT`], `watch`).
 //!
+//! On Android the files are pinohub's to read: the Kotlin plugin asks it (`android/`), themes are only chosen
+//! (`editable: false`), and the screen asks again when it comes back (nothing is heard).
+//!
 //! Commands (`plugin:theme|…`): `get`, `select` `{ scope: "all" | "own", theme: string | null }`, `create`,
 //! `open_file`, `open_folder` and `import` `{ themes: [{ id, name, css }], selected }`. All but the two `open_*`
 //! answer a [`ThemeState`].
 //!
 //! Usage in an app: `.plugin(tauri_plugin_theme::init("<app id>"))`, the permission `theme:default`, and
-//! `@3pino/app-kit-web/theme` on the screen. Android has no themes yet (`available: false`).
+//! `@3pino/app-kit-web/theme` on the screen. Without a pinohub which has them, a phone has no themes
+//! (`available: false`).
 
 mod store;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -58,7 +62,11 @@ impl<R: Runtime> Builder<R> {
         let Builder { app: id, opener } = self;
         PluginBuilder::new("theme")
             .invoke_handler(tauri::generate_handler![get, select, create, open_file, open_folder, import])
-            .setup(move |app, _| {
+            .setup(move |app, api| {
+                #[cfg(target_os = "android")]
+                app.manage(phone::Plugin(api.register_android_plugin("dev.threepino.theme", "ThemePlugin")?));
+                #[cfg(not(target_os = "android"))]
+                let _ = api;
                 let store = store(id);
                 if let Some(store) = &store {
                     start_watching(app, store);
@@ -118,16 +126,62 @@ fn open_path<R: Runtime>(app: &AppHandle<R>, path: PathBuf) -> Result<(), String
     (app.state::<Themes<R>>().opener)(app, &path)
 }
 
+/// A phone's: the Kotlin plugin asks pinohub.
+#[cfg(target_os = "android")]
+mod phone {
+    use serde::{Deserialize, Serialize};
+    use tauri::{plugin::PluginHandle, AppHandle, Manager, Runtime};
+
+    use super::{Scope, ThemeState};
+
+    pub struct Plugin<R: Runtime>(pub PluginHandle<R>);
+
+    #[derive(Serialize)]
+    struct Choice {
+        scope: Scope,
+        theme: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct Chosen {
+        state: Option<ThemeState>,
+        error: Option<String>,
+    }
+
+    pub fn get<R: Runtime>(app: &AppHandle<R>) -> ThemeState {
+        let plugin = app.state::<Plugin<R>>();
+        plugin.0.run_mobile_plugin("get", ()).unwrap_or_else(|e| {
+            eprintln!("[theme] {e}");
+            ThemeState::default()
+        })
+    }
+
+    pub fn select<R: Runtime>(app: &AppHandle<R>, scope: Scope, theme: Option<String>) -> Result<ThemeState, String> {
+        let plugin = app.state::<Plugin<R>>();
+        let chosen: Chosen =
+            plugin.0.run_mobile_plugin("select", Choice { scope, theme }).map_err(|e| e.to_string())?;
+        chosen.state.ok_or_else(|| chosen.error.unwrap_or_default())
+    }
+}
+
 #[tauri::command]
 async fn get<R: Runtime>(app: AppHandle<R>) -> ThemeState {
+    #[cfg(target_os = "android")]
+    return phone::get(&app);
+    #[cfg(not(target_os = "android"))]
     app.state::<Themes<R>>().store.as_ref().map(Store::state).unwrap_or_default()
 }
 
 #[tauri::command]
 async fn select<R: Runtime>(app: AppHandle<R>, scope: Scope, theme: Option<String>) -> Result<ThemeState, String> {
-    let store = with_store(&app)?;
-    store.select(scope, theme.as_deref())?;
-    Ok(store.state())
+    #[cfg(target_os = "android")]
+    return phone::select(&app, scope, theme);
+    #[cfg(not(target_os = "android"))]
+    {
+        let store = with_store(&app)?;
+        store.select(scope, theme.as_deref())?;
+        Ok(store.state())
+    }
 }
 
 #[tauri::command]

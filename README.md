@@ -588,12 +588,14 @@ UpdateRestartClient.prepare(context, pkg, mark, running)
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.25.0" }
 ```
 
 `.plugin(tauri_plugin_theme::init("<アプリの id>"))` と、権限 `theme:default` を足します。画面は `@3pino/app-kit-web/theme` が担当します。ファイルを開く方法が特別なアプリは、`tauri_plugin_theme::Builder::new(id).opener(…).build()` で差し替えます。
 
-コマンド（`plugin:theme|…`）は `get`・`select`（`{ scope: 'all' | 'own', theme }`）・`create`・`open_file`・`open_folder`・`import`（`{ themes: [{ id, name, css }], selected }`）です。ファイルと選択の変更は、イベント `theme://changed` で返します。Android は未対応です（`available: false`）。
+コマンド（`plugin:theme|…`）は `get`・`select`（`{ scope: 'all' | 'own', theme }`）・`create`・`open_file`・`open_folder`・`import`（`{ themes: [{ id, name, css }], selected }`）です。PC では、ファイルと選択の変更をイベント `theme://changed` で返します。
+
+Android は Pinohub に問い合わせます（[development/link.md](https://github.com/3pino/pinohub/blob/main/development/link.md)）。使えるコマンドは `get` と `select` で、画面が戻ったときに読み直します。テーマに対応した Pinohub が無い場合は `available: false` です。
 
 ## 開発
 

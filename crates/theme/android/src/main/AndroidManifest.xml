@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Seeing pinohub (its package and its content provider), which has the themes -->
+    <queries>
+        <package android:name="dev.pinohub.app" />
+        <provider android:authorities="dev.pinohub.app.link" />
+    </queries>
+</manifest>
