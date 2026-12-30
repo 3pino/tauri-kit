@@ -29,7 +29,7 @@ crates.io には出さない。git の依存（タグ指定）で取り込む。
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-kit = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 # 権限を持つプラグインは、アプリ自身も直接の依存に持つ（tauri-build は、直接の依存からしか権限を見つけない）
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
@@ -85,7 +85,7 @@ tauri_kit::launcher_badge::set(&app, count);
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-apk-updater = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/tauri.conf.json`: リリースを置くリポジトリを書く。APK の取得と「最新のリリース」の確認は、このリポジトリのものだけを許す。
@@ -127,7 +127,7 @@ JS から呼ぶコマンド（`plugin:apk-updater|…`）:
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-haptics = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_haptics::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `haptics:default`。
@@ -151,7 +151,7 @@ JS から呼ぶコマンド（`plugin:haptics|…`。普通は `@3pino/app-kit-w
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-shizuku = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shizuku::init())`（Android だけ）。`src-tauri/capabilities/*.json` に権限 `shizuku:default`。
@@ -220,7 +220,7 @@ Android で、アプリの設定ファイルと、共有ストレージの `/sto
 
 ```toml
 [target.'cfg(target_os = "android")'.dependencies]
-tauri-plugin-shared-settings = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-shared-settings = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_shared_settings::init())`（Android だけ）。画面から呼ぶときは、`src-tauri/capabilities/*.json` に権限 `shared-settings:default`。
@@ -267,7 +267,7 @@ val report = SharedSettings.sync("widfull", file, Spec(items, defaults))
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-pinohub = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`: `.plugin(tauri_plugin_pinohub::init())`（すべての OS）。`src-tauri/capabilities/*.json` に権限 `pinohub:default`（読むだけなら `pinohub:allow-server`）。
@@ -323,7 +323,7 @@ PC と Android で同じ形。Rust では `tauri_plugin_pinohub::get_server(app)
 Tauri を使わない CLI は、`pinohub-link` を使う。
 
 ```toml
-pinohub-link = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+pinohub-link = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 ```rust
@@ -390,7 +390,7 @@ link.up(&serde_json::json!({"type": "heartbeat"})).await?;
 
 ```toml
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
-tauri-plugin-dev = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-dev = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`:
@@ -442,7 +442,7 @@ Tauri に依存しない診断ログのクレートです。保存先は `app-pa
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-diag = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`:
@@ -474,7 +474,7 @@ Linux・Windows のアプリが、更新のときに保存して終了し、新�
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-update-restart = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-update-restart = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `src-tauri/src/lib.rs`: 単一インスタンスとウィンドウの状態のプラグインの後に `.plugin(tauri_plugin_update_restart::init("myapp"))` を足します（Android も同じ）。`src-tauri/capabilities/*.json` に権限 `update-restart:default` を足します。
@@ -589,7 +589,7 @@ UpdateRestartClient.prepare(context, pkg, mark, running)
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
+tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.1" }
 ```
 
 `.plugin(tauri_plugin_theme::init("<アプリの id>"))` と、権限 `theme:default` を足します。画面は `@3pino/app-kit-web/theme` が担当します。ファイルを開く方法が特別なアプリは、`tauri_plugin_theme::Builder::new(id).opener(…).build()` で差し替えます。
