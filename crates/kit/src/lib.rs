@@ -24,6 +24,8 @@ pub mod config_watch;
 pub mod launcher_badge;
 pub mod platform;
 pub mod session_end;
+#[cfg(any(windows, test))]
+mod shell_notify;
 #[cfg(windows)]
 mod window_drag;
 #[cfg(desktop)]
@@ -95,6 +97,9 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// Desktop: the updater (checks `latest.json`, verifies the signature with the public key in
     /// `tauri.conf.json`) and the process plugin (relaunch after the swap). No-op on Android; there the
     /// app registers `tauri-plugin-apk-updater` itself.
+    ///
+    /// On Windows, the app also tells the shell to read icons again when it first starts as a new version, so
+    /// that the taskbar and shortcuts do not keep the old icon; see `shell_notify.rs`.
     fn with_updater(self) -> Self;
 
     /// Assigns `window.<global_name>` to `info` before the page loads. See [`platform`]
@@ -147,8 +152,12 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
     fn with_updater(self) -> Self {
         #[cfg(desktop)]
         {
-            self.plugin(tauri_plugin_updater::Builder::new().build())
-                .plugin(tauri_plugin_process::init())
+            let builder = self
+                .plugin(tauri_plugin_updater::Builder::new().build())
+                .plugin(tauri_plugin_process::init());
+            #[cfg(windows)]
+            let builder = builder.plugin(shell_notify::plugin());
+            builder
         }
         #[cfg(not(desktop))]
         {
