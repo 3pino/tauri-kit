@@ -588,7 +588,7 @@ UpdateRestartClient.prepare(context, pkg, mark, running)
 `src-tauri/Cargo.toml`:
 
 ```toml
-tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.0" }
+tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.19.0" }
 ```
 
 `.plugin(tauri_plugin_theme::init("<アプリの id>"))` と、権限 `theme:default` を足します。画面は `@3pino/app-kit-web/theme` が担当します。ファイルを開く方法が特別なアプリは、`tauri_plugin_theme::Builder::new(id).opener(…).build()` で差し替えます。
