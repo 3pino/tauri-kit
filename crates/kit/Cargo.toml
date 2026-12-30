@@ -43,5 +43,7 @@ tempfile = "3"
 [target.'cfg(windows)'.dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 tauri-runtime-wry = { version = "2", default-features = false }
+# shell_notify.rs: the test listens to the shell's notifications
+windows = { version = "0.62", features = ["Win32_UI_Shell_Common"] }
 # tests/session_end.rs
 tauri-kit = { path = ".", features = ["session-end-test"] }
