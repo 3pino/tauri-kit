@@ -207,7 +207,8 @@ impl Store {
     /// links (dotfiles), the folders of their targets.
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.shared.clone(), self.themes_dir()];
-        let files = std::iter::once(self.settings_path()).chain(self.themes().iter().map(|n| self.theme_path(n)));
+        let themes = self.themes();
+        let files = std::iter::once(self.settings_path()).chain(themes.iter().map(|n| self.theme_path(n)));
         for file in files {
             if let Ok(target) = paths_fs::resolve_symlink_target(&file) {
                 if target != file {
