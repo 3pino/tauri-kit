@@ -1,10 +1,13 @@
 //! Tells each change of what the app shows: a theme file saved, a theme chosen in another app, files that Pinohub
 //! Sync brought.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::store::{Store, ThemeState};
@@ -14,20 +17,33 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Calls `on_change` with the new state whenever it changes, until the process ends.
 pub(crate) fn start(store: Store, on_change: impl Fn(ThemeState) + Send + 'static) -> notify::Result<()> {
-    let (tx, rx) = mpsc::channel::<()>();
+    // Each change, with the paths which it took away
+    let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-        // Reading the files here must not count as a change
-        if !matches!(event, Ok(Event { kind: EventKind::Access(_), .. })) {
-            let _ = tx.send(());
-        }
+        let gone = match event {
+            // Reading the files here must not count as a change
+            Ok(Event { kind: EventKind::Access(_), .. }) => return,
+            Ok(Event { kind: EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)), paths, .. }) => paths,
+            _ => Vec::new(),
+        };
+        let _ = tx.send(gone);
     })?;
-    watch(&mut watcher, &store);
+    let mut watched = HashSet::new();
+    watch(&mut watcher, &mut watched, &store);
     let mut last = store.state();
     thread::spawn(move || {
-        while rx.recv().is_ok() {
-            while rx.recv_timeout(DEBOUNCE).is_ok() {}
-            // A folder made anew, or a new link
-            watch(&mut watcher, &store);
+        while let Ok(mut gone) = rx.recv() {
+            while let Ok(more) = rx.recv_timeout(DEBOUNCE) {
+                gone.extend(more);
+            }
+            // A watched folder which was taken away is watched anew
+            for path in gone {
+                if watched.remove(&path) {
+                    let _ = watcher.unwatch(&path);
+                }
+            }
+            // Also a folder of a new link
+            watch(&mut watcher, &mut watched, &store);
             let now = store.state();
             if now != last {
                 last = now.clone();
@@ -38,10 +54,14 @@ pub(crate) fn start(store: Store, on_change: impl Fn(ThemeState) + Send + 'stati
     Ok(())
 }
 
-fn watch(watcher: &mut RecommendedWatcher, store: &Store) {
+/// Watches the folders which are not watched yet. Not the others again: on Windows each time would keep one more
+/// handle and tell each change once more.
+fn watch(watcher: &mut RecommendedWatcher, watched: &mut HashSet<PathBuf>, store: &Store) {
     for dir in store.watch_dirs() {
         // A folder which is not there is watched once its parent tells that it was made
-        let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+        if !watched.contains(&dir) && watcher.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+            watched.insert(dir);
+        }
     }
 }
 
@@ -79,6 +99,28 @@ mod tests {
 
         app_paths::fs::atomic_write(&store.theme_path("a"), b"y{}").unwrap();
         assert_eq!(next(&rx, |s| s.css != "x{}").css, "y{}");
+    }
+
+    #[test]
+    fn watches_a_themes_folder_which_is_made_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(shared.join("themes")).unwrap();
+        let store = Store::new(shared.clone(), "fixplor");
+        std::fs::write(store.theme_path("a"), "w{}").unwrap();
+        store.select(Scope::All, Some("a")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        start(store.clone(), move |state| {
+            let _ = tx.send(state);
+        })
+        .unwrap();
+
+        std::fs::remove_dir_all(shared.join("themes")).unwrap();
+        next(&rx, |s| s.css.is_empty());
+        std::fs::create_dir(shared.join("themes")).unwrap();
+        thread::sleep(DEBOUNCE * 3);
+        std::fs::write(store.theme_path("a"), "x{}").unwrap();
+        assert_eq!(next(&rx, |s| !s.css.is_empty()).css, "x{}");
     }
 
     #[cfg(unix)]
