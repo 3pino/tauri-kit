@@ -83,6 +83,7 @@ jobs:
           cargo check -p tauri-plugin-diag --target aarch64-linux-android
           cargo check -p tauri-plugin-update-restart --target aarch64-linux-android
           cargo check -p tauri-plugin-pinohub --target aarch64-linux-android
+          cargo check -p tauri-plugin-theme --target aarch64-linux-android
       - name: The Android library of the tauri crate
         run: |
           manifest=$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.name == "tauri") | .manifest_path')
