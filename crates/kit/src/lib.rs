@@ -19,6 +19,8 @@
 //! `plugins.updater` in `tauri.conf.json`).
 
 pub use app_paths;
+#[cfg(windows)]
+mod alt_menu;
 #[cfg(desktop)]
 pub mod config_watch;
 pub mod launcher_badge;
@@ -66,6 +68,9 @@ pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
 pub trait BuilderExt<R: Runtime>: Sized {
     /// Desktop: a second launch does not start a new app; the existing main window comes to the front.
     /// Call this before every other plugin (otherwise the second process starts up anyway).
+    ///
+    /// On Windows, this and its variants also keep Alt and F10 alone from entering the window menu, which left
+    /// the page white when a window was brought to the front; see `alt_menu.rs`.
     fn with_single_instance(self) -> Self {
         #[cfg(desktop)]
         {
@@ -138,9 +143,13 @@ impl<R: Runtime> BuilderExt<R> for tauri::Builder<R> {
     {
         #[cfg(desktop)]
         {
-            self.plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
+            let builder = self.plugin(tauri_plugin_single_instance::init(move |app, args, _cwd| {
                 on_second_launch(app, args)
-            }))
+            }));
+            // Bringing a window to the front is what presses Alt (tao)
+            #[cfg(windows)]
+            let builder = builder.plugin(alt_menu::plugin());
+            builder
         }
         #[cfg(not(desktop))]
         {

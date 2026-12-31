@@ -1,6 +1,6 @@
 # tauri-kit
 
-最終更新: v0.24.2
+最終更新: v0.25.0
 
 3pino のアプリ共通の、Tauri（Rust・Kotlin）のプラグイン。
 
@@ -47,6 +47,7 @@ tauri::Builder::default()
     .invoke_handler(tauri::generate_handler![tauri_kit::commands::open_devtools])
 ```
 
+- `with_single_instance()` とその下の 2 つは、Windows では、Alt や F10 だけを押してもウィンドウのメニューの操作に移らないようにする（移ると、WebView のページが白いままになったり、止まったりする）。Alt+Space のメニューは開く。ウィンドウにメニューバーがあるアプリでは、Alt でメニューバーを選べなくなる
 - `with_single_instance_then(|app| …)`: 2 つ目の起動のときの動きを、アプリが決める
 - `with_single_instance_args(|app, args| …)`: 同じで、2 つ目の起動のコマンドライン（`args[0]` はプログラム）も受ける（Kakiume: `--page` で求めたページを開く）。2 つ目のプロセスが待っているあいだに呼ばれるので、重い処理は別のスレッドへ
 - `PlatformInfo::detect_with(Some(capabilities))`: アプリごとの方針を `capabilities` に入れる。`init_script(name, &値)` と `platform::plugin(name, &値)` は、直列化できる値なら何でも受ける（アプリが自分の型を使える）
