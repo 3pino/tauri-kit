@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import androidx.core.content.FileProvider
@@ -55,8 +54,7 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
   /** The APK whose install pinohub gave up: the app downloads it itself from then on, for the installer */
   @Volatile private var pinohubGaveUp: String? = null
 
-  private fun canInstallPackages(): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+  private fun canInstallPackages(): Boolean = activity.packageManager.canRequestPackageInstalls()
 
   /**
    * Whether the app can update now: pinohub can install it (`via` is `pinohub`), or the app may open
@@ -74,14 +72,12 @@ class ApkUpdaterPlugin(private val activity: Activity) : Plugin(activity) {
     }.start()
   }
 
-  /** Opens the "install unknown apps" settings screen (Android 8 and later). */
+  /** Opens the "install unknown apps" settings screen. */
   @Command
   fun openInstallSettings(invoke: Invoke) {
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-        val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
-        activity.startActivity(intent)
-      }
+      val intent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${activity.packageName}"))
+      activity.startActivity(intent)
       invoke.resolve()
     } catch (ex: Exception) {
       invoke.reject(ex.message)

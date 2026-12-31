@@ -61,18 +61,14 @@ object DeviceState {
         add("app_version") { appVersion(context) }
         add("model") { "${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})" }
         add("android") { "${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})" }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            add("webview") {
-                WebView.getCurrentWebViewPackage()?.let { "${it.packageName} ${it.versionName}" } ?: "unknown"
-            }
+        add("webview") {
+            WebView.getCurrentWebViewPackage()?.let { "${it.packageName} ${it.versionName}" } ?: "unknown"
         }
         if (nm != null) {
             add("notifications_enabled") { nm.areNotificationsEnabled() }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                for (channelId in notificationChannels) {
-                    add("notification_channel_$channelId") {
-                        nm.getNotificationChannel(channelId)?.importance ?: "missing"
-                    }
+            for (channelId in notificationChannels) {
+                add("notification_channel_$channelId") {
+                    nm.getNotificationChannel(channelId)?.importance ?: "missing"
                 }
             }
         }

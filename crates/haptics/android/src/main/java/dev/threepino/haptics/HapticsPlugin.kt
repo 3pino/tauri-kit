@@ -200,17 +200,13 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
       // Play it as touch feedback (never as notification, call or alarm)
       val effect = VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE)
       vibrator.vibrate(effect, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_TOUCH))
-    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+    } else {
       // Android 8-12: the usage is set through AudioAttributes. "Sonification" is closest to a touch cue (never notification, call or alarm)
       val attributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
         .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
         .build()
       vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE), attributes)
-    } else {
-      // Android 7 and older (minSdk is 24). VibrationEffect starts at 26
-      @Suppress("DEPRECATION")
-      vibrator.vibrate(ms)
     }
   }
 
