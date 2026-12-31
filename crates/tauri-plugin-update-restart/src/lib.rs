@@ -37,6 +37,9 @@ mod restore;
 #[cfg(any(windows, target_os = "linux"))]
 mod server;
 mod state;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod virtual_desktop;
 mod work;
 
 use std::sync::Arc;
@@ -146,7 +149,7 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
                 RunEvent::Ready => {
                     update.0.store.started();
                     #[cfg(any(windows, target_os = "linux"))]
-                    update.0.clone().stop_minimizing_later();
+                    update.0.clone().expire_startup_only_later();
                 }
                 #[cfg(any(windows, target_os = "linux"))]
                 RunEvent::Exit => update.0.stop(),

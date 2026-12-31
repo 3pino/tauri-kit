@@ -13,9 +13,11 @@ use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Runtime, Window}
 
 use crate::hooks::{SAVE_TIMEOUT, SaveError};
 use crate::protocol::{PrepareOutcome, Status};
-use crate::restore::Geometry;
+use crate::restore::{DesktopId, Geometry};
 use crate::server::{self, App};
 use crate::state::{Shared, UpdateRestart, lock};
+#[cfg(windows)]
+use crate::virtual_desktop;
 use crate::work::{Purpose, Refusal, Snapshot, Works};
 
 /// How long the event loop has to quit or restart before the process is made to. With saving and interrupting, this
@@ -23,8 +25,16 @@ use crate::work::{Purpose, Refusal, Snapshot, Works};
 pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long `status` waits for the event loop to tell whether a window is shown
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long after the app is up a window that is not made yet is still to be minimized as it was
-const MINIMIZE_FOR: Duration = Duration::from_secs(10);
+/// How long after the app is up a window that is not made yet is still to be minimized and on its virtual desktop as
+/// it was
+const STARTUP_FOR: Duration = Duration::from_secs(10);
+/// Linux: after how long, each from the one before, a restored window is moved again if it is not at its place
+#[cfg(target_os = "linux")]
+const MOVE_AGAIN_AFTER: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(900),
+];
 /// How often a replaced executable is looked for
 #[cfg(target_os = "linux")]
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
@@ -64,8 +74,9 @@ pub enum InstallOutcome {
 
 pub(crate) struct Desktop {
     server: Mutex<Option<dev_ipc::local::Server>>,
-    /// The windows that were visible at `prepare`, shown again when the app saves once more
-    visible_at_prepare: Mutex<Vec<String>>,
+    /// The windows that were visible at `prepare`, shown again when the app saves once more, each with its virtual
+    /// desktop then (Windows)
+    visible_at_prepare: Mutex<BTreeMap<String, Option<DesktopId>>>,
     #[cfg(target_os = "linux")]
     watch: Option<Mutex<crate::replaced::Watch>>,
     #[cfg(target_os = "linux")]
@@ -145,12 +156,23 @@ fn geometry_of_windows<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, Geome
             let plain = !maximized && !minimized && !fullscreen;
             let size = plain.then(|| window.inner_size().ok()).flatten();
             let position = plain.then(|| window.outer_position().ok()).flatten();
+            // A hidden window is on no desktop: shown again, it opens on the one in front
+            #[cfg(windows)]
+            let desktop = visible
+                .then(|| window.hwnd().ok())
+                .flatten()
+                .and_then(|handle| {
+                    virtual_desktop::desktop_of(virtual_desktop::Hwnd(handle.0 as isize))
+                });
+            #[cfg(not(windows))]
+            let desktop = None;
             let geometry = Geometry {
                 visible,
                 maximized,
                 minimized,
                 size: size.map(|s| (s.width, s.height)),
                 position: position.map(|p| (p.x, p.y)),
+                desktop,
             };
             (label, geometry)
         })
@@ -197,6 +219,22 @@ fn steps(geometry: Geometry, starting: bool) -> Vec<Step> {
     steps
 }
 
+/// Linux (X11): a shown window that is moved and then resized ends up elsewhere, as the window manager places it once
+/// it takes the new size. So it is moved again after that. Under Wayland, where an app cannot place its windows, the
+/// moves do nothing.
+#[cfg(target_os = "linux")]
+fn move_again<R: Runtime>(window: Window<R>, (x, y): (i32, i32)) {
+    tauri::async_runtime::spawn(async move {
+        let place = PhysicalPosition::new(x, y);
+        for wait in MOVE_AGAIN_AFTER {
+            tokio::time::sleep(wait).await;
+            if window.outer_position().is_ok_and(|now| now != place) {
+                let _ = window.set_position(place);
+            }
+        }
+    });
+}
+
 fn apply_geometry<R: Runtime>(
     window: &Window<R>,
     geometry: Geometry,
@@ -236,11 +274,11 @@ impl<R: Runtime> Shared<R> {
     }
 
     /// Called once the app is up: the windows of its start are made in a moment, also those of other threads. One made
-    /// later is opened by the user or to show something, so it is not minimized.
-    pub(crate) fn stop_minimizing_later(self: Arc<Self>) {
+    /// later is opened by the user or to show something, so it is not minimized or moved to another virtual desktop.
+    pub(crate) fn expire_startup_only_later(self: Arc<Self>) {
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(MINIMIZE_FOR).await;
-            self.store.stop_minimizing();
+            tokio::time::sleep(STARTUP_FOR).await;
+            self.store.expire_startup_only();
         });
     }
 
@@ -345,18 +383,26 @@ impl<R: Runtime> Shared<R> {
     /// Saves and interrupts, before closing for `purpose`.
     async fn save(&self, purpose: Purpose) -> Result<(), SaveError> {
         // Saving again after `prepare`: the installer hid them
-        self.show_windows_hidden_since_prepare();
+        let at_prepare = self.show_windows_hidden_since_prepare();
         // What a window takes from now on stays for the next start too
         self.store.start_closing();
         let app = self.app.clone();
         let windows = tokio::task::spawn_blocking(move || geometry_of_windows(&app));
-        let geometry = match tokio::time::timeout(SAVE_TIMEOUT, windows).await {
+        let mut geometry = match tokio::time::timeout(SAVE_TIMEOUT, windows).await {
             Ok(Ok(geometry)) => Some(geometry),
             _ => {
                 self.log.warn("cannot read the windows");
                 None
             }
         };
+        // Restarting after `prepare`: shown again, the windows are on the desktop in front, not where they were
+        if purpose == Purpose::Restart {
+            for (label, window) in geometry.iter_mut().flatten() {
+                if let Some(&desktop) = at_prepare.get(label) {
+                    window.desktop = desktop;
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         let geometry = geometry.map(|windows| {
             let places = lock(&self.desktop.places);
@@ -375,7 +421,7 @@ impl<R: Runtime> Shared<R> {
                 .iter()
                 .flatten()
                 .filter(|(_, g)| g.visible)
-                .map(|(label, _)| label.clone())
+                .map(|(label, g)| (label.clone(), g.desktop))
                 .collect();
         }
         self.save_now(geometry).await
@@ -443,18 +489,19 @@ impl<R: Runtime> Shared<R> {
         std::process::exit(0);
     }
 
-    /// The installer hides the windows before it starts.
-    fn show_windows_hidden_since_prepare(&self) {
+    /// The installer hides the windows before it starts. Returns what `prepare` noted of the windows shown here.
+    fn show_windows_hidden_since_prepare(&self) -> BTreeMap<String, Option<DesktopId>> {
         let hidden = std::mem::take(&mut *lock(&self.desktop.visible_at_prepare));
-        for label in hidden {
-            if let Some(window) = self.app.get_webview_window(&label) {
+        for label in hidden.keys() {
+            if let Some(window) = self.app.get_webview_window(label) {
                 let _ = window.show();
             }
         }
+        hidden
     }
 
     /// Puts a new window as it was when the app quit for this start.
-    pub(crate) fn restore_window(&self, window: &Window<R>) {
+    pub(crate) fn restore_window(self: &Arc<Self>, window: &Window<R>) {
         let starting = self.store.starting();
         let Some(geometry) = self.store.take_geometry(window.label()) else {
             return;
@@ -468,6 +515,37 @@ impl<R: Runtime> Shared<R> {
             self.log
                 .warn(&format!("cannot restore the window {label}: {e}"));
         }
+        #[cfg(target_os = "linux")]
+        if let (Some(position), Some(_)) = (geometry.position, geometry.size) {
+            move_again(window.clone(), position);
+        }
+        #[cfg(windows)]
+        if let Some(desktop) = geometry.desktop {
+            self.clone().return_to_desktop(window, desktop);
+        }
+    }
+
+    /// Windows: puts a restored window back on the virtual desktop it was on, from a thread of its own, keeping it out
+    /// of sight until then (see `virtual_desktop.rs`).
+    #[cfg(windows)]
+    fn return_to_desktop(self: Arc<Self>, window: &Window<R>, desktop: DesktopId) {
+        let Ok(handle) = window.hwnd() else {
+            return;
+        };
+        let handle = virtual_desktop::Hwnd(handle.0 as isize);
+        let cloak = virtual_desktop::Cloak::new(handle);
+        let label = window.label().to_owned();
+        std::thread::spawn(move || {
+            let up = || !self.store.starting();
+            if let Err(e) =
+                virtual_desktop::bring_back(&handle, desktop, up, &virtual_desktop::TIMES)
+            {
+                self.log.warn(&format!(
+                    "the window {label} is not put back on its virtual desktop: {e}"
+                ));
+            }
+            drop(cloak);
+        });
     }
 
     /// Restarts by itself once the executable is replaced, its package is set up, nothing is in progress and no other
@@ -665,6 +743,7 @@ mod tests {
             minimized: true,
             size: Some((640, 480)),
             position: Some((30, 40)),
+            desktop: None,
         };
         let hidden = Geometry {
             visible: false,
@@ -685,9 +764,9 @@ mod tests {
         Geometry {
             visible,
             minimized,
-            maximized: false,
             size: Some((800, 600)),
             position: Some((10, 20)),
+            ..Geometry::default()
         }
     }
 
