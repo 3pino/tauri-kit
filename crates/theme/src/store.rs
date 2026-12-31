@@ -1,11 +1,18 @@
-//! The themes and which one each app uses, in the unified folder's `shared/`:
+//! The themes and which of them each app uses, in the unified folder's `shared/`:
 //!
 //! - `themes/<name>.css`: one theme; the file's name is the theme's name
-//! - `settings.jsonc`: `theme` (all apps), `apps.<id>` (one app; absent: the same as all apps) and `imported` (ids
-//!   of themes taken over from elsewhere, never taken over again). "" is the standard look.
+//! - `settings.jsonc`:
+//!   - `themes`: the themes of all apps, applied in this order (a later one wins)
+//!   - `appThemes.<id>`: the themes of one app which does not follow all apps
+//!   - `order`: the order of the list; a theme not in it comes after, by name
+//!   - `theme` and `apps.<id>`: the last of `themes` / `appThemes.<id>` ("" when there is none). A version which
+//!     chooses one theme reads and writes only these: when one no longer matches its list, such a version chose
+//!     since, and that choice counts. `apps.<id>` absent: the app follows all apps.
+//!   - `imported`: ids of themes taken over from elsewhere, never taken over again
 //!
 //! Pinohub Sync keeps these files the same on the user's devices, so they can change at any time.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,19 +24,26 @@ use serde_json::{Map, Value};
 /// A new theme's file. Every declaration is a comment: making it changes nothing.
 pub const TEMPLATE: &str = "\
 /* 保存すると、すぐ反映される。色は light-dark(ライト, ダーク)。
-   書き方: https://github.com/3pino/works/blob/main/docs/themes.md */
+   変えられるもの: https://github.com/3pino/works/blob/main/docs/themes.md */
 :root[data-app] {
   /* --accent: light-dark(oklch(0.45 0.11 300), oklch(0.74 0.13 300)); */
   /* --bg: light-dark(oklch(0.97 0.02 90), oklch(0.17 0.02 90)); */
+  /* --font: 'Noto Serif CJK JP', 'Yu Mincho', serif; */
+  /* --space-6: 16px; */
   /* --radius-sm: 2px; */
 }
 ";
 /// The name of a new theme (with a number when it is taken).
 pub const NEW_NAME: &str = "新しいテーマ";
 
+const THEMES: &str = "themes";
 const THEME: &str = "theme";
+const APP_THEMES: &str = "appThemes";
 const APPS: &str = "apps";
+const ORDER: &str = "order";
 const IMPORTED: &str = "imported";
+/// The entries written here; the others stay as they are.
+const WRITTEN: [&str; 6] = [THEMES, THEME, APP_THEMES, APPS, ORDER, IMPORTED];
 const UNREADABLE: &str = "テーマの設定ファイルを読み込めません";
 const UNSAVED: &str = "テーマを保存できません";
 
@@ -37,31 +51,45 @@ const UNSAVED: &str = "テーマを保存できません";
 type Settings = (Option<Vec<u8>>, Map<String, Value>);
 
 /// Which of the two choices: the one for all apps, or this app's own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     All,
     Own,
 }
 
+/// A change of the choices, as the screen makes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Change {
+    /// Turns one theme on or off. This app's own, while it follows all apps, starts from theirs.
+    Set { scope: Scope, theme: String, on: bool },
+    /// This app follows all apps, or has its own themes (starting from theirs).
+    Same { same: bool },
+    /// The order of the list.
+    Order { order: Vec<String> },
+}
+
 /// What the screen shows.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThemeState {
     /// Themes can be chosen here.
     pub available: bool,
     /// Theme files can be made and opened here (a PC).
     pub editable: bool,
-    /// The theme for all apps.
-    pub all: String,
-    /// This app's own choice; `None`: the same as all apps.
-    pub own: Option<String>,
-    /// The themes there are, by name.
+    /// The list: the themes there are and the chosen ones, in the order they apply (a later one wins).
     pub themes: Vec<String>,
-    /// The theme this app shows: "" for the standard look, also while the chosen file is not there.
-    pub applied: String,
-    /// The CSS of `applied`.
-    pub css: String,
+    /// The chosen ones in `themes` whose file is not there.
+    pub missing: Vec<String>,
+    /// On for all apps.
+    pub all: Vec<String>,
+    /// On for this app; `None`: it follows all apps.
+    pub own: Option<Vec<String>>,
+    /// What this app shows, in the order they apply.
+    pub applied: Vec<String>,
+    /// The CSS of each of `applied`.
+    pub css: Vec<String>,
     /// What cannot be read.
     pub error: Option<String>,
 }
@@ -99,33 +127,49 @@ impl Store {
         self.themes_dir().join(format!("{name}.css"))
     }
 
-    /// The names of the themes, sorted.
-    pub fn themes(&self) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(self.themes_dir()) else { return Vec::new() };
-        let mut names: Vec<String> = entries
+    /// The file of a theme, when there is one.
+    pub fn file_of(&self, name: &str) -> Option<PathBuf> {
+        let path = self.theme_path(name);
+        (valid_name(name) && path.is_file()).then_some(path)
+    }
+
+    /// The names of the theme files.
+    pub fn files(&self) -> BTreeSet<String> {
+        let Ok(entries) = std::fs::read_dir(self.themes_dir()) else { return BTreeSet::new() };
+        entries
             .filter_map(Result::ok)
             .filter(|e| e.path().is_file())
             .filter_map(|e| theme_name(&e.file_name()))
-            .collect();
-        names.sort();
-        names
+            .collect()
     }
 
     pub fn state(&self) -> ThemeState {
-        let mut state = ThemeState { available: true, editable: true, themes: self.themes(), ..ThemeState::default() };
+        let mut state = ThemeState { available: true, editable: true, ..ThemeState::default() };
+        let (mut all, mut own, mut order) = (Vec::new(), None, Vec::new());
         match self.settings() {
             Ok((_, map)) => {
-                state.all = all_of(&map);
-                state.own = self.own_of(&map);
+                all = all_of(&map);
+                own = self.own_of(&map);
+                order = order_of(&map);
             }
             Err(e) => state.error = Some(e),
         }
-        let chosen = state.own.clone().unwrap_or_else(|| state.all.clone());
-        if state.themes.contains(&chosen) {
-            match std::fs::read_to_string(self.theme_path(&chosen)) {
+        let files = self.files();
+        let mut names = files.clone();
+        names.extend(all.iter().chain(own.iter().flatten()).cloned());
+        state.themes = in_order(names, &order);
+        state.missing = state.themes.iter().filter(|n| !files.contains(*n)).cloned().collect();
+        let listed = |on: &[String]| state.themes.iter().filter(|n| on.contains(n)).cloned().collect::<Vec<_>>();
+        state.all = listed(&all);
+        state.own = own.map(|own| listed(&own));
+        for name in state.own.as_ref().unwrap_or(&state.all) {
+            if !files.contains(name) {
+                continue;
+            }
+            match std::fs::read_to_string(self.theme_path(name)) {
                 Ok(css) => {
-                    state.css = css;
-                    state.applied = chosen;
+                    state.applied.push(name.clone());
+                    state.css.push(css);
                 }
                 Err(_) => state.error = Some("テーマを読み込めません".to_owned()),
             }
@@ -133,33 +177,32 @@ impl Store {
         state
     }
 
-    /// Chooses a theme ("" is the standard look). `None` for this app's own choice: the same as all apps.
-    pub fn select(&self, scope: Scope, theme: Option<&str>) -> Result<(), String> {
-        if theme.is_some_and(|name| !name.is_empty() && !valid_name(name)) {
+    pub fn change(&self, change: &Change) -> Result<(), String> {
+        let named = match change {
+            Change::Set { theme, .. } => valid_name(theme),
+            Change::Order { order } => order.iter().all(|n| valid_name(n)),
+            Change::Same { .. } => true,
+        };
+        if !named {
             return Err(UNSAVED.to_owned());
         }
-        self.update(|map| match scope {
-            Scope::All => {
-                map.insert(THEME.to_owned(), Value::from(theme.unwrap_or_default()));
-            }
-            Scope::Own => {
-                let mut apps = apps_of(map);
-                match theme {
-                    Some(name) => apps.insert(self.app.clone(), Value::from(name)),
-                    None => apps.remove(&self.app),
-                };
-                map.insert(APPS.to_owned(), Value::Object(apps));
-            }
-        })
+        self.update(|map| self.apply(map, change))
     }
 
-    /// Makes a theme from the template and chooses it where this app takes its look from, so that edits show here.
-    pub fn create(&self) -> Result<String, String> {
-        let (_, map) = self.settings()?;
+    /// Makes a theme from the template, puts it at the end of the list (where it wins) and turns it on in `scope`:
+    /// in all apps' when this app follows them, so that edits show here.
+    pub fn create(&self, scope: Scope) -> Result<String, String> {
+        // Settings which cannot be read are told before a file is made
+        self.settings()?;
+        let mut order = self.state().themes;
         let name = self.free_name(NEW_NAME);
         self.write_theme(&name, TEMPLATE)?;
-        let scope = if self.own_of(&map).is_some() { Scope::Own } else { Scope::All };
-        self.select(scope, Some(&name))?;
+        order.push(name.clone());
+        self.update(|map| {
+            let scope = if self.own_of(map).is_some() { scope } else { Scope::All };
+            self.apply(map, &Change::Order { order: order.clone() });
+            self.apply(map, &Change::Set { scope, theme: name.clone(), on: true });
+        })?;
         Ok(name)
     }
 
@@ -167,7 +210,7 @@ impl Store {
     /// chose another one. `selected` is the id of the theme this app used: it becomes this app's own theme.
     pub fn import(&self, themes: &[Import], selected: Option<&str>) -> Result<(), String> {
         let (_, map) = self.settings()?;
-        let done = imported_of(&map);
+        let done = strings(map.get(IMPORTED));
         let mut taken = Vec::new();
         let mut chosen = None;
         for theme in themes.iter().filter(|t| !done.contains(&t.id)) {
@@ -189,7 +232,7 @@ impl Store {
             return Ok(());
         }
         self.update(|map| {
-            let mut ids = imported_of(map);
+            let mut ids = strings(map.get(IMPORTED));
             for id in &taken {
                 if !ids.contains(id) {
                     ids.push(id.clone());
@@ -197,10 +240,8 @@ impl Store {
             }
             map.insert(IMPORTED.to_owned(), Value::from(ids));
             if let Some(name) = &chosen {
-                let mut apps = apps_of(map);
-                if !apps.contains_key(&self.app) {
-                    apps.insert(self.app.clone(), Value::from(name.as_str()));
-                    map.insert(APPS.to_owned(), Value::Object(apps));
+                if self.own_of(map).is_none() {
+                    self.put_own(map, Some(std::slice::from_ref(name)));
                 }
             }
         })
@@ -210,7 +251,7 @@ impl Store {
     /// links (dotfiles), the folders of their targets.
     pub fn watch_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.shared.clone(), self.themes_dir()];
-        let themes = self.themes();
+        let themes = self.files();
         let files = std::iter::once(self.settings_path()).chain(themes.iter().map(|n| self.theme_path(n)));
         for file in files {
             if let Ok(target) = paths_fs::resolve_symlink_target(&file) {
@@ -224,8 +265,76 @@ impl Store {
         dirs
     }
 
-    fn own_of(&self, map: &Map<String, Value>) -> Option<String> {
-        map.get(APPS)?.get(&self.app)?.as_str().map(str::to_owned)
+    fn apply(&self, map: &mut Map<String, Value>, change: &Change) {
+        let order = order_of(map);
+        match change {
+            Change::Set { scope, theme, on } => {
+                let mut names = match scope {
+                    Scope::All => all_of(map),
+                    Scope::Own => self.own_of(map).unwrap_or_else(|| all_of(map)),
+                };
+                names.retain(|n| n != theme);
+                if *on {
+                    names.push(theme.clone());
+                }
+                let names = sorted(&names, &order);
+                match scope {
+                    Scope::All => put_all(map, &names),
+                    Scope::Own => self.put_own(map, Some(&names)),
+                }
+            }
+            Change::Same { same: true } => self.put_own(map, None),
+            Change::Same { same: false } => {
+                if self.own_of(map).is_none() {
+                    let names = sorted(&all_of(map), &order);
+                    self.put_own(map, Some(&names));
+                }
+            }
+            Change::Order { order: shown } => {
+                let order = merged(&order, shown);
+                // Every list goes into the new order, so that its last one stays the one which wins
+                if map.contains_key(THEMES) || map.contains_key(THEME) {
+                    let names = sorted(&all_of(map), &order);
+                    put_all(map, &names);
+                }
+                let apps: Vec<String> =
+                    map.get(APPS).and_then(Value::as_object).into_iter().flat_map(|a| a.keys().cloned()).collect();
+                for app in apps {
+                    let other = Self { shared: self.shared.clone(), app };
+                    if let Some(names) = other.own_of(map) {
+                        other.put_own(map, Some(&sorted(&names, &order)));
+                    }
+                }
+                map.insert(ORDER.to_owned(), Value::from(order));
+            }
+        }
+    }
+
+    fn own_of(&self, map: &Map<String, Value>) -> Option<Vec<String>> {
+        let last = map.get(APPS)?.get(&self.app)?.as_str()?;
+        Some(chosen(map.get(APP_THEMES).and_then(|lists| lists.get(&self.app)), Some(last)))
+    }
+
+    /// This app's own themes, or (`None`) that it follows all apps.
+    fn put_own(&self, map: &mut Map<String, Value>, names: Option<&[String]>) {
+        let entries = [
+            (APPS, names.map(|names| Value::from(names.last().cloned().unwrap_or_default()))),
+            (APP_THEMES, names.map(|names| Value::from(names.to_vec()))),
+        ];
+        for (key, value) in entries {
+            let mut object = map.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+            match value {
+                Some(value) => {
+                    object.insert(self.app.clone(), value);
+                }
+                None => {
+                    if object.remove(&self.app).is_none() {
+                        continue;
+                    }
+                }
+            }
+            map.insert(key.to_owned(), Value::Object(object));
+        }
     }
 
     fn settings(&self) -> Result<Settings, String> {
@@ -260,7 +369,7 @@ impl Store {
                 }
                 _ => "{}\n".to_owned(),
             };
-            for key in [THEME, APPS, IMPORTED] {
+            for key in WRITTEN {
                 if let Some(value) = changed.get(key).filter(|v| map.get(key) != Some(*v)) {
                     text = jsonc::set_field(&text, key, value).map_err(|_| UNSAVED.to_owned())?;
                 }
@@ -304,17 +413,62 @@ impl Store {
     }
 }
 
-fn all_of(map: &Map<String, Value>) -> String {
-    map.get(THEME).and_then(Value::as_str).unwrap_or_default().to_owned()
+/// The theme names of an entry, each once.
+fn strings(value: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for text in value.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if !out.iter().any(|seen| seen == text) {
+            out.push(text.to_owned());
+        }
+    }
+    out
 }
 
-fn apps_of(map: &Map<String, Value>) -> Map<String, Value> {
-    map.get(APPS).and_then(Value::as_object).cloned().unwrap_or_default()
+fn order_of(map: &Map<String, Value>) -> Vec<String> {
+    strings(map.get(ORDER))
 }
 
-fn imported_of(map: &Map<String, Value>) -> Vec<String> {
-    let ids = map.get(IMPORTED).and_then(Value::as_array);
-    ids.into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+/// The themes of `list`, unless `last` (what a version with one theme reads and writes) no longer matches it.
+fn chosen(list: Option<&Value>, last: Option<&str>) -> Vec<String> {
+    let names = list.map(|list| strings(Some(list)));
+    let names = match (names, last) {
+        (Some(names), None) => names,
+        (Some(names), Some(last)) if names.last().map_or("", String::as_str) == last => names,
+        (_, last) => last.map(str::to_owned).into_iter().collect(),
+    };
+    names.into_iter().filter(|n| valid_name(n)).collect()
+}
+
+fn all_of(map: &Map<String, Value>) -> Vec<String> {
+    chosen(map.get(THEMES), map.get(THEME).and_then(Value::as_str))
+}
+
+fn put_all(map: &mut Map<String, Value>, names: &[String]) {
+    map.insert(THEMES.to_owned(), Value::from(names.to_vec()));
+    map.insert(THEME.to_owned(), Value::from(names.last().cloned().unwrap_or_default()));
+}
+
+/// Those of `order` first, then the others by name.
+fn in_order(mut names: BTreeSet<String>, order: &[String]) -> Vec<String> {
+    let mut sorted: Vec<String> = order.iter().filter_map(|n| names.take(n)).collect();
+    sorted.extend(names);
+    sorted
+}
+
+fn sorted(names: &[String], order: &[String]) -> Vec<String> {
+    in_order(names.iter().cloned().collect(), order)
+}
+
+/// `order` with the `shown` names put where those names were; its others (files not here) keep their places.
+fn merged(order: &[String], shown: &[String]) -> Vec<String> {
+    let shown = strings(Some(&Value::from(shown.to_vec())));
+    let mut next = shown.iter();
+    let mut out: Vec<String> = order
+        .iter()
+        .filter_map(|name| if shown.contains(name) { next.next().cloned() } else { Some(name.clone()) })
+        .collect();
+    out.extend(next.cloned());
+    out
 }
 
 fn theme_name(file: &OsStr) -> Option<String> {
@@ -344,118 +498,199 @@ fn file_name_for(name: &str, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn store(dir: &tempfile::TempDir, app: &str) -> Store {
         Store::new(dir.path().join("shared"), app)
+    }
+
+    /// A store whose themes folder holds `names`; each file's content is its name.
+    fn with_themes(dir: &tempfile::TempDir, app: &str, names: &[&str]) -> Store {
+        let store = store(dir, app);
+        std::fs::create_dir_all(store.themes_dir()).unwrap();
+        for name in names {
+            std::fs::write(store.theme_path(name), name).unwrap();
+        }
+        store
     }
 
     fn theme(id: &str, name: &str, css: &str) -> Import {
         Import { id: id.to_owned(), name: name.to_owned(), css: css.to_owned() }
     }
 
+    fn set(scope: Scope, theme: &str, on: bool) -> Change {
+        Change::Set { scope, theme: theme.to_owned(), on }
+    }
+
+    fn order(names: &[&str]) -> Change {
+        Change::Order { order: names.iter().map(|n| (*n).to_owned()).collect() }
+    }
+
+    fn settings(store: &Store) -> Value {
+        jsonc::parse_value(&std::fs::read(store.settings_path()).unwrap()).unwrap()
+    }
+
     #[test]
     fn nothing_there_is_the_standard_look() {
         let dir = tempfile::tempdir().unwrap();
         let state = store(&dir, "fixplor").state();
-        assert!(state.available && state.editable);
         assert_eq!(state, ThemeState { available: true, editable: true, ..ThemeState::default() });
     }
 
     #[test]
-    fn own_choice_applies_to_that_app_only() {
+    fn several_themes_apply_in_the_list_order() {
         let dir = tempfile::tempdir().unwrap();
-        let fixplor = store(&dir, "fixplor");
-        let disnans = store(&dir, "disnans");
-        std::fs::create_dir_all(fixplor.themes_dir()).unwrap();
-        std::fs::write(fixplor.theme_path("さくら"), "a{}").unwrap();
-        std::fs::write(fixplor.theme_path("すみ"), "b{}").unwrap();
-        std::fs::write(fixplor.settings_path(), "// mine\n{\n  \"theme\": \"\"\n}\n").unwrap();
+        let store = with_themes(&dir, "fixplor", &["a", "b", "c"]);
+        store.change(&set(Scope::All, "c", true)).unwrap();
+        store.change(&set(Scope::All, "a", true)).unwrap();
+        let state = store.state();
+        assert_eq!(state.themes, ["a", "b", "c"]);
+        assert_eq!(state.all, ["a", "c"]);
+        assert_eq!(state.applied, ["a", "c"]);
+        assert_eq!(state.css, ["a", "c"]);
+        assert_eq!(settings(&store)["theme"], "c");
 
-        fixplor.select(Scope::All, Some("さくら")).unwrap();
-        fixplor.select(Scope::Own, Some("すみ")).unwrap();
-        assert_eq!(fixplor.state().css, "b{}");
-        assert_eq!(fixplor.state().themes, ["さくら", "すみ"]);
-        assert_eq!(disnans.state().css, "a{}");
+        // Dragged below: it wins now, also for a version with one theme
+        store.change(&order(&["c", "b", "a"])).unwrap();
+        assert_eq!(store.state().css, ["c", "a"]);
+        assert_eq!(settings(&store)["theme"], "a");
+        assert_eq!(settings(&store)["themes"], json!(["c", "a"]));
+
+        store.change(&set(Scope::All, "c", false)).unwrap();
+        store.change(&set(Scope::All, "a", false)).unwrap();
+        assert!(store.state().applied.is_empty());
+        assert_eq!(settings(&store)["theme"], "");
+    }
+
+    #[test]
+    fn own_themes_apply_to_that_app_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixplor = with_themes(&dir, "fixplor", &["a", "b"]);
+        let disnans = store(&dir, "disnans");
+        std::fs::write(fixplor.settings_path(), "// mine\n{\n  \"theme\": \"\"\n}\n").unwrap();
+        fixplor.change(&set(Scope::All, "a", true)).unwrap();
+
+        // Off "the same as all apps": it starts from theirs
+        fixplor.change(&Change::Same { same: false }).unwrap();
+        assert_eq!(fixplor.state().own, Some(vec!["a".to_owned()]));
+        fixplor.change(&set(Scope::Own, "b", true)).unwrap();
+        fixplor.change(&set(Scope::Own, "a", false)).unwrap();
+        assert_eq!(fixplor.state().applied, ["b"]);
+        assert_eq!(disnans.state().applied, ["a"]);
         assert_eq!(disnans.state().own, None);
 
-        // "" for this app is the standard look, whatever all apps use
-        fixplor.select(Scope::Own, Some("")).unwrap();
-        assert_eq!(fixplor.state().applied, "");
-        assert_eq!(fixplor.state().own.as_deref(), Some(""));
+        fixplor.change(&set(Scope::Own, "b", false)).unwrap();
+        assert_eq!(fixplor.state().own, Some(Vec::new()));
+        assert!(fixplor.state().applied.is_empty());
 
-        fixplor.select(Scope::Own, None).unwrap();
-        assert_eq!(fixplor.state().applied, "さくら");
+        fixplor.change(&Change::Same { same: true }).unwrap();
+        assert_eq!(fixplor.state().applied, ["a"]);
+        assert!(settings(&fixplor)["apps"].get("fixplor").is_none());
         assert!(std::fs::read_to_string(fixplor.settings_path()).unwrap().starts_with("// mine\n"));
     }
 
     #[test]
-    fn a_missing_file_shows_the_standard_look_and_keeps_the_choice() {
+    fn a_choice_of_a_version_with_one_theme_is_kept() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, "offsave");
-        store.select(Scope::All, Some("まだ無い")).unwrap();
+        let store = with_themes(&dir, "fixplor", &["a", "b", "c"]);
+        std::fs::write(store.settings_path(), r#"{"theme":"a","apps":{"fixplor":""}}"#).unwrap();
+        assert_eq!(store.state().all, ["a"]);
+        assert_eq!(store.state().own, Some(Vec::new()));
+
+        store.change(&set(Scope::All, "b", true)).unwrap();
+        store.change(&set(Scope::Own, "b", true)).unwrap();
+        store.change(&set(Scope::Own, "c", true)).unwrap();
+        assert_eq!(store.state().all, ["a", "b"]);
+
+        // The older version writes only its own entries
+        let mut old = settings(&store);
+        old["theme"] = json!("c");
+        old["apps"]["fixplor"] = json!("a");
+        std::fs::write(store.settings_path(), old.to_string()).unwrap();
+        assert_eq!(store.state().all, ["c"]);
+        assert_eq!(store.state().own, Some(vec!["a".to_owned()]));
+        old["apps"] = json!({});
+        std::fs::write(store.settings_path(), old.to_string()).unwrap();
+        assert_eq!(store.state().own, None);
+    }
+
+    #[test]
+    fn the_order_keeps_themes_which_are_not_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_themes(&dir, "fixplor", &["a", "b"]);
+        std::fs::write(store.settings_path(), r#"{"order":["b","later","a"],"themes":["gone"],"theme":"gone"}"#)
+            .unwrap();
         let state = store.state();
-        assert_eq!((state.all.as_str(), state.applied.as_str(), state.css.as_str()), ("まだ無い", "", ""));
+        assert_eq!(state.themes, ["b", "a", "gone"]);
+        assert_eq!(state.missing, ["gone"]);
+        assert_eq!((state.all.len(), state.applied.len()), (1, 0));
         assert_eq!(state.error, None);
-        assert!(store.select(Scope::All, Some("../x")).is_err());
+
+        store.change(&order(&["a", "b", "gone"])).unwrap();
+        assert_eq!(settings(&store)["order"], json!(["a", "later", "b", "gone"]));
+        assert!(store.change(&set(Scope::All, "../x", true)).is_err());
     }
 
     #[test]
     fn broken_settings_are_told_and_not_written_over() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, "offsave");
-        std::fs::create_dir_all(store.themes_dir()).unwrap();
+        let store = with_themes(&dir, "offsave", &[]);
         std::fs::write(store.settings_path(), "{ broken").unwrap();
         assert_eq!(store.state().error.as_deref(), Some(UNREADABLE));
-        assert!(store.select(Scope::All, Some("")).is_err());
-        assert!(store.create().is_err());
+        assert!(store.change(&Change::Same { same: false }).is_err());
+        assert!(store.create(Scope::All).is_err());
         assert_eq!(std::fs::read_to_string(store.settings_path()).unwrap(), "{ broken");
-        assert!(store.themes().is_empty());
+        assert!(store.files().is_empty());
     }
 
     #[test]
-    fn a_new_theme_is_chosen_where_the_app_takes_its_look_from() {
+    fn a_new_theme_is_the_last_and_on() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, "pinohub");
-        assert_eq!(store.create().unwrap(), NEW_NAME);
-        assert_eq!(store.state().all, NEW_NAME);
-        assert_eq!(store.state().css, TEMPLATE);
+        // A name which sorts after the new one's
+        let store = with_themes(&dir, "pinohub", &["龍"]);
+        store.change(&set(Scope::All, "龍", true)).unwrap();
+        // "This app" while it follows all apps: in theirs
+        assert_eq!(store.create(Scope::Own).unwrap(), NEW_NAME);
+        assert_eq!(store.state().all, ["龍", NEW_NAME]);
+        assert_eq!(store.state().css, ["龍", TEMPLATE]);
+        assert_eq!(store.state().own, None);
 
-        store.select(Scope::Own, Some("")).unwrap();
-        let second = store.create().unwrap();
+        store.change(&Change::Same { same: false }).unwrap();
+        let second = store.create(Scope::Own).unwrap();
         assert_eq!(second, format!("{NEW_NAME} 2"));
         let state = store.state();
-        assert_eq!((state.all.as_str(), state.own.as_deref()), (NEW_NAME, Some(second.as_str())));
+        assert_eq!(state.themes.last(), Some(&second));
+        assert_eq!(state.all, ["龍", NEW_NAME]);
+        assert_eq!(state.own.unwrap().last(), Some(&second));
     }
 
     #[test]
     fn themes_are_taken_over_once() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, "disnans");
-        std::fs::create_dir_all(store.themes_dir()).unwrap();
+        let store = with_themes(&dir, "disnans", &[]);
         std::fs::write(store.theme_path("すみ"), "old").unwrap();
         let themes = [theme("sakura", "さくら", "a{}"), theme("sumi", "すみ", "b{}")];
 
         store.import(&themes, Some("sakura")).unwrap();
-        assert_eq!(store.themes(), ["さくら", "すみ", "すみ 2"]);
-        assert_eq!(store.state().own.as_deref(), Some("さくら"));
-        assert_eq!(store.state().all, "");
+        assert_eq!(store.files().into_iter().collect::<Vec<_>>(), ["さくら", "すみ", "すみ 2"]);
+        assert_eq!(store.state().own, Some(vec!["さくら".to_owned()]));
+        assert!(store.state().all.is_empty());
 
         std::fs::remove_file(store.theme_path("さくら")).unwrap();
-        store.select(Scope::Own, None).unwrap();
+        store.change(&Change::Same { same: true }).unwrap();
         store.import(&themes, Some("sakura")).unwrap();
-        assert_eq!(store.themes(), ["すみ", "すみ 2"]);
+        assert_eq!(store.files().into_iter().collect::<Vec<_>>(), ["すみ", "すみ 2"]);
         assert_eq!(store.state().own, None);
     }
 
     #[test]
     fn a_theme_already_there_is_used() {
         let dir = tempfile::tempdir().unwrap();
-        let store = store(&dir, "disnans");
-        std::fs::create_dir_all(store.themes_dir()).unwrap();
+        let store = with_themes(&dir, "disnans", &[]);
         std::fs::write(store.theme_path("さくら"), "a{}").unwrap();
         store.import(&[theme("sakura", "さくら", "a{}")], Some("sakura")).unwrap();
-        assert_eq!(store.themes(), ["さくら"]);
-        assert_eq!(store.state().applied, "さくら");
+        assert_eq!(store.files().len(), 1);
+        assert_eq!(store.state().applied, ["さくら"]);
     }
 
     #[test]

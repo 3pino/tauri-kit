@@ -582,9 +582,19 @@ UpdateRestartClient.prepare(context, pkg, mark, running)
 
 ```text
 ~/.3pino-works/shared/
-├ settings.jsonc    # theme（全アプリ）・apps.<アプリ>（そのアプリのみ）・imported（取り込んだ ID）
+├ settings.jsonc
 └ themes/<名前>.css
 ```
+
+テーマは複数選択でき、一覧の順に適用します（後のものが優先）。`settings.jsonc` の項目は次のとおりです。
+
+| 項目 | 内容 |
+| --- | --- |
+| `themes` | 全アプリで使うテーマ |
+| `appThemes.<アプリ>` | そのアプリで使うテーマ |
+| `order` | 一覧の順番 |
+| `theme`・`apps.<アプリ>` | 上の 2 つの末尾（v0.24 の形）。`apps.<アプリ>` が無いアプリは、全アプリと同じ |
+| `imported` | 取り込んだテーマの ID |
 
 `src-tauri/Cargo.toml`:
 
@@ -594,7 +604,18 @@ tauri-plugin-theme = { git = "https://github.com/3pino/tauri-kit", tag = "v0.24.
 
 `.plugin(tauri_plugin_theme::init("<アプリの id>"))` と、権限 `theme:default` を足します。画面は `@3pino/app-kit-web/theme` が担当します。ファイルを開く方法が特別なアプリは、`tauri_plugin_theme::Builder::new(id).opener(…).build()` で差し替えます。
 
-コマンド（`plugin:theme|…`）は `get`・`select`（`{ scope: 'all' | 'own', theme }`）・`create`・`open_file`・`open_folder`・`import`（`{ themes: [{ id, name, css }], selected }`）です。ファイルと選択の変更は、イベント `theme://changed` で返します。Android は未対応です（`available: false`）。
+コマンド（`plugin:theme|…`）は次のとおりです。PC では、ファイルと選択の変更をイベント `theme://changed` で返します。
+
+| コマンド | 引数 |
+| --- | --- |
+| `get` | |
+| `change` | `{ change }`。`{ kind: 'set', scope, theme, on }`・`{ kind: 'same', same }`・`{ kind: 'order', order }` |
+| `create` | `{ scope: 'all' \| 'own' }` |
+| `open_file` | `{ theme }` |
+| `open_folder` | |
+| `import` | `{ themes: [{ id, name, css }], selected }` |
+
+Android は Pinohub に問い合わせます（[development/link.md](https://github.com/3pino/pinohub/blob/main/development/link.md)）。使えるコマンドは `get` と `change` で、画面が戻ったときに読み直します。テーマに対応した Pinohub が無い場合は `available: false` です。
 
 ## 開発
 
