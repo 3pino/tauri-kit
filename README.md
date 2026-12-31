@@ -593,7 +593,7 @@ UpdateRestartClient.prepare(context, pkg, mark, running)
 | `themes` | 全アプリで使うテーマ |
 | `appThemes.<アプリ>` | そのアプリで使うテーマ |
 | `order` | 一覧の順番 |
-| `theme`・`apps.<アプリ>` | 上の 2 つの末尾（v0.24 の形）。`apps.<アプリ>` が無いアプリは、全アプリと同じ |
+| `apps.<アプリ>` | `appThemes.<アプリ>` の末尾。公開済みのアプリは、これが無いと全アプリと同じにするため、書き続ける |
 | `imported` | 取り込んだテーマの ID |
 
 `src-tauri/Cargo.toml`:
