@@ -1,8 +1,6 @@
 //! The desktop half: the endpoint, saving and quitting, restoring the windows, and on Linux installing and restarting.
 
-use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -25,16 +23,12 @@ use crate::work::{Purpose, Refusal, Snapshot, Works};
 pub(crate) const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// How long `status` waits for the event loop to tell whether a window is shown
 const VISIBILITY_TIMEOUT: Duration = Duration::from_secs(1);
+/// Windows: how long saving waits for the virtual desktops of the windows. Explorer answers in milliseconds; while it
+/// is stuck it does not answer at all, and nothing tells that
+pub(crate) const DESKTOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long after the app is up a window that is not made yet is still to be minimized and on its virtual desktop as
 /// it was
 const STARTUP_FOR: Duration = Duration::from_secs(10);
-/// Linux: after how long, each from the one before, a restored window is moved again if it is not at its place
-#[cfg(target_os = "linux")]
-const MOVE_AGAIN_AFTER: [Duration; 3] = [
-    Duration::from_millis(200),
-    Duration::from_millis(400),
-    Duration::from_millis(900),
-];
 /// How often a replaced executable is looked for
 #[cfg(target_os = "linux")]
 const WATCH_INTERVAL: Duration = Duration::from_secs(5);
@@ -77,6 +71,12 @@ pub(crate) struct Desktop {
     /// The windows that were visible at `prepare`, shown again when the app saves once more, each with its virtual
     /// desktop then (Windows)
     visible_at_prepare: Mutex<BTreeMap<String, Option<DesktopId>>>,
+    /// The window that had the focus when the app started: it gets it back from a window moved to another desktop
+    #[cfg(windows)]
+    in_front: virtual_desktop::Hwnd,
+    /// The windows whose page has finished loading
+    #[cfg(windows)]
+    loaded: Mutex<BTreeSet<String>>,
     #[cfg(target_os = "linux")]
     watch: Option<Mutex<crate::replaced::Watch>>,
     #[cfg(target_os = "linux")]
@@ -97,6 +97,46 @@ struct Places {
     shown: BTreeSet<String>,
     /// What the restore gave each window
     restored: BTreeMap<String, Geometry>,
+    /// The restored windows that are to be moved again once they have their size
+    unplaced: Unplaced,
+}
+
+/// Linux (X11): a shown window that is moved and then resized ends up elsewhere, as the window manager places it once
+/// it takes the new size. So a restored window is moved once more when it reports that size, and only then: what the
+/// user does with it afterwards stays. Under Wayland, where an app cannot place its windows, moving does nothing.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct Unplaced(BTreeMap<String, Place>);
+
+/// The size a window is to have, and where it then goes
+#[cfg(any(target_os = "linux", test))]
+struct Place {
+    size: (u32, u32),
+    position: (i32, i32),
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Unplaced {
+    /// `current`: the size the window has before the restore gives it `geometry`. One that has it already is not
+    /// resized, so the move of the restore holds.
+    fn note(&mut self, label: &str, current: Option<(u32, u32)>, geometry: Geometry) {
+        match (geometry.size, geometry.position) {
+            (Some(size), Some(position)) if current != Some(size) => {
+                self.0.insert(label.to_owned(), Place { size, position });
+            }
+            _ => {
+                self.0.remove(label);
+            }
+        }
+    }
+
+    /// Where to move the window that now has `size`, if this is when.
+    fn resized(&mut self, label: &str, size: (u32, u32)) -> Option<(i32, i32)> {
+        if self.0.get(label)?.size != size {
+            return None;
+        }
+        self.0.remove(label).map(|place| place.position)
+    }
 }
 
 impl Desktop {
@@ -104,6 +144,10 @@ impl Desktop {
         Self {
             server: Mutex::default(),
             visible_at_prepare: Mutex::default(),
+            #[cfg(windows)]
+            in_front: virtual_desktop::in_front(),
+            #[cfg(windows)]
+            loaded: Mutex::default(),
             #[cfg(target_os = "linux")]
             watch: crate::replaced::Watch::of_current_exe().map(Mutex::new),
             #[cfg(target_os = "linux")]
@@ -144,6 +188,7 @@ fn takes_no_focus(windows: impl IntoIterator<Item = (bool, bool)>) -> bool {
     !shown
 }
 
+/// What the windows themselves tell: all but their virtual desktops.
 fn geometry_of_windows<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, Geometry> {
     app.webview_windows()
         .into_iter()
@@ -156,23 +201,13 @@ fn geometry_of_windows<R: Runtime>(app: &AppHandle<R>) -> BTreeMap<String, Geome
             let plain = !maximized && !minimized && !fullscreen;
             let size = plain.then(|| window.inner_size().ok()).flatten();
             let position = plain.then(|| window.outer_position().ok()).flatten();
-            // A hidden window is on no desktop: shown again, it opens on the one in front
-            #[cfg(windows)]
-            let desktop = visible
-                .then(|| window.hwnd().ok())
-                .flatten()
-                .and_then(|handle| {
-                    virtual_desktop::desktop_of(virtual_desktop::Hwnd(handle.0 as isize))
-                });
-            #[cfg(not(windows))]
-            let desktop = None;
             let geometry = Geometry {
                 visible,
                 maximized,
                 minimized,
                 size: size.map(|s| (s.width, s.height)),
                 position: position.map(|p| (p.x, p.y)),
-                desktop,
+                desktop: None,
             };
             (label, geometry)
         })
@@ -217,22 +252,6 @@ fn steps(geometry: Geometry, starting: bool) -> Vec<Step> {
         steps.push(Step::Minimize);
     }
     steps
-}
-
-/// Linux (X11): a shown window that is moved and then resized ends up elsewhere, as the window manager places it once
-/// it takes the new size. So it is moved again after that. Under Wayland, where an app cannot place its windows, the
-/// moves do nothing.
-#[cfg(target_os = "linux")]
-fn move_again<R: Runtime>(window: Window<R>, (x, y): (i32, i32)) {
-    tauri::async_runtime::spawn(async move {
-        let place = PhysicalPosition::new(x, y);
-        for wait in MOVE_AGAIN_AFTER {
-            tokio::time::sleep(wait).await;
-            if window.outer_position().is_ok_and(|now| now != place) {
-                let _ = window.set_position(place);
-            }
-        }
-    });
 }
 
 fn apply_geometry<R: Runtime>(
@@ -336,12 +355,33 @@ impl<R: Runtime> Shared<R> {
         }
     }
 
-    /// Forgets a window that is gone: one made later under its name is another.
+    /// Moves a restored window once more when it has the size the restore gave it.
     #[cfg(target_os = "linux")]
+    pub(crate) fn window_resized(&self, label: &str, size: PhysicalSize<u32>) {
+        let size = (size.width, size.height);
+        let position = lock(&self.desktop.places).unplaced.resized(label, size);
+        if let (Some((x, y)), Some(window)) = (position, self.app.get_webview_window(label)) {
+            let _ = window.set_position(PhysicalPosition::new(x, y));
+        }
+    }
+
+    /// Windows: the page of a window has finished loading.
+    #[cfg(windows)]
+    pub(crate) fn page_loaded(&self, label: &str) {
+        lock(&self.desktop.loaded).insert(label.to_owned());
+    }
+
+    /// Forgets a window that is gone: one made later under its name is another.
     pub(crate) fn window_destroyed(&self, label: &str) {
-        let mut places = lock(&self.desktop.places);
-        places.shown.remove(label);
-        places.restored.remove(label);
+        #[cfg(target_os = "linux")]
+        {
+            let mut places = lock(&self.desktop.places);
+            places.shown.remove(label);
+            places.restored.remove(label);
+            places.unplaced.0.remove(label);
+        }
+        #[cfg(windows)]
+        lock(&self.desktop.loaded).remove(label);
     }
 
     fn status_now(&self) -> Status {
@@ -395,6 +435,10 @@ impl<R: Runtime> Shared<R> {
                 None
             }
         };
+        #[cfg(windows)]
+        if let Some(geometry) = &mut geometry {
+            self.add_desktops(geometry).await;
+        }
         // Restarting after `prepare`: shown again, the windows are on the desktop in front, not where they were
         if purpose == Purpose::Restart {
             for (label, window) in geometry.iter_mut().flatten() {
@@ -425,6 +469,40 @@ impl<R: Runtime> Shared<R> {
                 .collect();
         }
         self.save_now(geometry).await
+    }
+
+    /// Windows: adds to `geometry` the virtual desktop of each shown window (a hidden one is on none). Asked apart from
+    /// the rest, which is saved also while Explorer does not answer.
+    #[cfg(windows)]
+    async fn add_desktops(&self, geometry: &mut BTreeMap<String, Geometry>) {
+        let shown: Vec<String> = geometry
+            .iter()
+            .filter(|(_, g)| g.visible)
+            .map(|(label, _)| label.clone())
+            .collect();
+        let app = self.app.clone();
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        // A thread of its own, not one of the runtime's: a call that never returns must not hold up its end
+        std::thread::spawn(move || {
+            let desktop_of_label = |label: String| {
+                let handle = app.get_webview_window(&label)?.hwnd().ok()?;
+                let desktop =
+                    virtual_desktop::desktop_of(virtual_desktop::Hwnd(handle.0 as isize))?;
+                Some((label, desktop))
+            };
+            let desktops: Vec<_> = shown.into_iter().filter_map(desktop_of_label).collect();
+            let _ = answer.send(desktops);
+        });
+        let Ok(Ok(desktops)) = tokio::time::timeout(DESKTOP_TIMEOUT, answered).await else {
+            self.log
+                .warn("cannot read the virtual desktops of the windows");
+            return;
+        };
+        for (label, desktop) in desktops {
+            if let Some(window) = geometry.get_mut(&label) {
+                window.desktop = Some(desktop);
+            }
+        }
     }
 
     /// Saves and interrupts, then quits or restarts (`prepare` stays). On a task of its own, so that it goes on when
@@ -507,44 +585,56 @@ impl<R: Runtime> Shared<R> {
             return;
         };
         #[cfg(target_os = "linux")]
-        lock(&self.desktop.places)
-            .restored
-            .insert(window.label().to_owned(), geometry);
+        {
+            let current = window.inner_size().ok().map(|s| (s.width, s.height));
+            let mut places = lock(&self.desktop.places);
+            places.restored.insert(window.label().to_owned(), geometry);
+            places.unplaced.note(window.label(), current, geometry);
+        }
+        // Out of sight before anything shows it on the desktop in front
+        #[cfg(windows)]
+        let elsewhere = geometry.desktop.and_then(|desktop| {
+            let handle = virtual_desktop::Hwnd(window.hwnd().ok()?.0 as isize);
+            Some((handle, desktop, virtual_desktop::Cloak::new(handle)))
+        });
         if let Err(e) = apply_geometry(window, geometry, starting) {
             let label = window.label();
             self.log
                 .warn(&format!("cannot restore the window {label}: {e}"));
         }
-        #[cfg(target_os = "linux")]
-        if let (Some(position), Some(_)) = (geometry.position, geometry.size) {
-            move_again(window.clone(), position);
-        }
         #[cfg(windows)]
-        if let Some(desktop) = geometry.desktop {
-            self.clone().return_to_desktop(window, desktop);
+        if let Some((handle, desktop, cloak)) = elsewhere {
+            let label = window.label().to_owned();
+            self.clone()
+                .return_to_desktop(label, handle, desktop, cloak);
         }
     }
 
     /// Windows: puts a restored window back on the virtual desktop it was on, from a thread of its own, keeping it out
     /// of sight until then (see `virtual_desktop.rs`).
     #[cfg(windows)]
-    fn return_to_desktop(self: Arc<Self>, window: &Window<R>, desktop: DesktopId) {
-        let Ok(handle) = window.hwnd() else {
-            return;
-        };
-        let handle = virtual_desktop::Hwnd(handle.0 as isize);
-        let cloak = virtual_desktop::Cloak::new(handle);
-        let label = window.label().to_owned();
+    fn return_to_desktop(
+        self: Arc<Self>,
+        label: String,
+        window: virtual_desktop::Hwnd,
+        desktop: DesktopId,
+        cloak: virtual_desktop::Cloak,
+    ) {
         std::thread::spawn(move || {
-            let up = || !self.store.starting();
-            if let Err(e) =
-                virtual_desktop::bring_back(&handle, desktop, up, &virtual_desktop::TIMES)
-            {
+            let restored = virtual_desktop::Restored {
+                window,
+                before: self.desktop.in_front,
+            };
+            let (shared, name) = (self.clone(), label.clone());
+            // The app may still show and focus its windows while it starts, and its page until it has loaded
+            let ready =
+                move || !shared.store.starting() && lock(&shared.desktop.loaded).contains(&name);
+            let limits = &virtual_desktop::LIMITS;
+            if let Err(e) = virtual_desktop::bring_back(cloak, restored, desktop, ready, limits) {
                 self.log.warn(&format!(
                     "the window {label} is not put back on its virtual desktop: {e}"
                 ));
             }
-            drop(cloak);
         });
     }
 
@@ -768,6 +858,24 @@ mod tests {
             position: Some((10, 20)),
             ..Geometry::default()
         }
+    }
+
+    #[test]
+    fn a_resized_window_is_moved_once_more_when_it_has_its_size_and_never_again() {
+        let mut unplaced = Unplaced::default();
+        unplaced.note("main", Some((1100, 720)), geometry(true, false));
+        // Reports from before the resize
+        assert_eq!(unplaced.resized("main", (1100, 720)), None);
+        assert_eq!(unplaced.resized("other", (800, 600)), None);
+        assert_eq!(unplaced.resized("main", (800, 600)), Some((10, 20)));
+        // The user resizes it, and back
+        assert_eq!(unplaced.resized("main", (800, 600)), None);
+        // Not resized by the restore: its move holds
+        unplaced.note("main", Some((800, 600)), geometry(true, false));
+        assert_eq!(unplaced.resized("main", (800, 600)), None);
+        // Nothing to place
+        unplaced.note("main", Some((1100, 720)), Geometry::default());
+        assert!(unplaced.0.is_empty());
     }
 
     #[test]

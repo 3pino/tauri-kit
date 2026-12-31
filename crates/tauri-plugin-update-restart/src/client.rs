@@ -10,7 +10,7 @@ use dev_ipc::local;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
 
-use crate::desktop::EXIT_GRACE;
+use crate::desktop::{DESKTOP_TIMEOUT, EXIT_GRACE};
 use crate::hooks::{INTERRUPT_TIMEOUT, SAVE_TIMEOUT};
 use crate::protocol::{Command, MAX_LINE_BYTES, PROTOCOL_VERSION, Reply, Request, Status};
 use crate::server::{ACK_TIMEOUT, CHANNEL, OPTIONS};
@@ -19,10 +19,11 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 // An app ends within its limits before `exit` gives up: waiting for the acknowledgement, reading the windows and
-// saving (one limit each), interrupting, then forcing itself to end
+// saving (one limit each), asking for their virtual desktops, interrupting, then forcing itself to end
 const _: () = assert!(
     ACK_TIMEOUT.as_secs()
         + 2 * SAVE_TIMEOUT.as_secs()
+        + DESKTOP_TIMEOUT.as_secs()
         + INTERRUPT_TIMEOUT.as_secs()
         + EXIT_GRACE.as_secs()
         < EXIT_TIMEOUT.as_secs()
