@@ -5,9 +5,10 @@
 //!   - `themes`: the themes of all apps, applied in this order (a later one wins)
 //!   - `appThemes.<id>`: the themes of one app which does not follow all apps
 //!   - `order`: the order of the list; a theme not in it comes after, by name
-//!   - `theme` and `apps.<id>`: the last of `themes` / `appThemes.<id>` ("" when there is none). A version which
-//!     chooses one theme reads and writes only these: when one no longer matches its list, such a version chose
-//!     since, and that choice counts. `apps.<id>` absent: the app follows all apps.
+//!   - `apps.<id>`: the last of `appThemes.<id>` ("" when there is none). Released apps tell by it that an app has
+//!     its own themes, so it is still written. An app with neither follows all apps.
+//!   - `theme` (and an `apps.<id>` which does not match its list): the choice of a version with one theme. It counts
+//!     over the list. `theme` is no longer written, and is nulled when the list of all apps is.
 //!   - `imported`: ids of themes taken over from elsewhere, never taken over again
 //!
 //! Pinohub Sync keeps these files the same on the user's devices, so they can change at any time.
@@ -297,8 +298,11 @@ impl Store {
                     let names = sorted(&all_of(map), &order);
                     put_all(map, &names);
                 }
-                let apps: Vec<String> =
-                    map.get(APPS).and_then(Value::as_object).into_iter().flat_map(|a| a.keys().cloned()).collect();
+                let apps: BTreeSet<String> = [APPS, APP_THEMES]
+                    .iter()
+                    .filter_map(|key| map.get(*key).and_then(Value::as_object))
+                    .flat_map(|object| object.keys().cloned())
+                    .collect();
                 for app in apps {
                     let other = Self { shared: self.shared.clone(), app };
                     if let Some(names) = other.own_of(map) {
@@ -311,8 +315,9 @@ impl Store {
     }
 
     fn own_of(&self, map: &Map<String, Value>) -> Option<Vec<String>> {
-        let last = map.get(APPS)?.get(&self.app)?.as_str()?;
-        Some(chosen(map.get(APP_THEMES).and_then(|lists| lists.get(&self.app)), Some(last)))
+        let list = map.get(APP_THEMES).and_then(|lists| lists.get(&self.app));
+        let last = map.get(APPS).and_then(|apps| apps.get(&self.app)).and_then(Value::as_str);
+        (list.is_some() || last.is_some()).then(|| chosen(list, last))
     }
 
     /// This app's own themes, or (`None`) that it follows all apps.
@@ -428,7 +433,7 @@ fn order_of(map: &Map<String, Value>) -> Vec<String> {
     strings(map.get(ORDER))
 }
 
-/// The themes of `list`, unless `last` (what a version with one theme reads and writes) no longer matches it.
+/// The themes of `list`, unless `last` (what a version with one theme writes) no longer matches it.
 fn chosen(list: Option<&Value>, last: Option<&str>) -> Vec<String> {
     let names = list.map(|list| strings(Some(list)));
     let names = match (names, last) {
@@ -445,7 +450,10 @@ fn all_of(map: &Map<String, Value>) -> Vec<String> {
 
 fn put_all(map: &mut Map<String, Value>, names: &[String]) {
     map.insert(THEMES.to_owned(), Value::from(names.to_vec()));
-    map.insert(THEME.to_owned(), Value::from(names.last().cloned().unwrap_or_default()));
+    // A `theme` left as it is would count over the new list
+    if let Some(theme) = map.get_mut(THEME) {
+        *theme = Value::Null;
+    }
 }
 
 /// Those of `order` first, then the others by name.
@@ -548,18 +556,16 @@ mod tests {
         assert_eq!(state.all, ["a", "c"]);
         assert_eq!(state.applied, ["a", "c"]);
         assert_eq!(state.css, ["a", "c"]);
-        assert_eq!(settings(&store)["theme"], "c");
+        assert!(settings(&store).get("theme").is_none());
 
-        // Dragged below: it wins now, also for a version with one theme
+        // Dragged below: it wins now
         store.change(&order(&["c", "b", "a"])).unwrap();
         assert_eq!(store.state().css, ["c", "a"]);
-        assert_eq!(settings(&store)["theme"], "a");
         assert_eq!(settings(&store)["themes"], json!(["c", "a"]));
 
         store.change(&set(Scope::All, "c", false)).unwrap();
         store.change(&set(Scope::All, "a", false)).unwrap();
         assert!(store.state().applied.is_empty());
-        assert_eq!(settings(&store)["theme"], "");
     }
 
     #[test]
@@ -601,6 +607,7 @@ mod tests {
         store.change(&set(Scope::Own, "b", true)).unwrap();
         store.change(&set(Scope::Own, "c", true)).unwrap();
         assert_eq!(store.state().all, ["a", "b"]);
+        assert_eq!(settings(&store)["theme"], Value::Null);
 
         // The older version writes only its own entries
         let mut old = settings(&store);
@@ -609,9 +616,18 @@ mod tests {
         std::fs::write(store.settings_path(), old.to_string()).unwrap();
         assert_eq!(store.state().all, ["c"]);
         assert_eq!(store.state().own, Some(vec!["a".to_owned()]));
-        old["apps"] = json!({});
-        std::fs::write(store.settings_path(), old.to_string()).unwrap();
-        assert_eq!(store.state().own, None);
+    }
+
+    #[test]
+    fn an_apps_own_list_is_enough_and_is_reordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = with_themes(&dir, "fixplor", &["a", "b"]);
+        std::fs::write(store.settings_path(), r#"{"appThemes":{"fixplor":["a","b"]}}"#).unwrap();
+        assert_eq!(store.state().own, Some(vec!["a".to_owned(), "b".to_owned()]));
+
+        store.change(&order(&["b", "a"])).unwrap();
+        assert_eq!(settings(&store)["appThemes"]["fixplor"], json!(["b", "a"]));
+        assert_eq!(settings(&store)["apps"]["fixplor"], "a");
     }
 
     #[test]
