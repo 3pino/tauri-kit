@@ -48,6 +48,9 @@ impl Saved {
     }
 }
 
+/// A Windows virtual desktop, by the GUID the system gives it.
+pub type DesktopId = [u8; 16];
+
 /// How a window was when the app quit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,6 +62,9 @@ pub struct Geometry {
     pub size: Option<(u32, u32)>,
     /// Outer position in physical pixels; absent when maximized, minimized or full screen (Wayland ignores it)
     pub position: Option<(i32, i32)>,
+    /// Windows: the virtual desktop a shown window was on; absent if the system could not tell
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopId>,
 }
 
 /// A window that was open when the app quit for this start.
@@ -213,13 +219,15 @@ impl Store {
         Some(geometry)
     }
 
-    /// A window that has not been made by now is no longer minimized. Its size and position stay.
-    pub fn stop_minimizing(&self) {
+    /// A window that has not been made by now is no longer minimized or moved to its virtual desktop: it is opened by
+    /// the user or to show something. Its size and position stay.
+    pub fn expire_startup_only(&self) {
         let mut pending = self.lock();
         let mut changed = false;
         for window in pending.contents.windows.values_mut() {
             if let Some(geometry) = &mut window.geometry {
                 changed |= std::mem::take(&mut geometry.minimized);
+                changed |= geometry.desktop.take().is_some();
             }
         }
         if changed {
@@ -509,24 +517,36 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_is_not_made_in_time_is_no_longer_minimized() {
+    fn a_window_that_is_not_made_in_time_is_no_longer_minimized_or_moved_to_its_desktop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("update-restart.json");
-        let minimized = Geometry {
+        let as_it_was = Geometry {
             minimized: true,
+            desktop: Some([7; 16]),
             ..geometry(true)
         };
         Store::load(Some(path.clone()), NOW)
             .write(
                 NOW,
-                Some(BTreeMap::from([("main".to_owned(), minimized)])),
+                Some(BTreeMap::from([("main".to_owned(), as_it_was)])),
                 BTreeMap::new(),
                 BTreeMap::new(),
             )
             .unwrap();
 
         let store = Store::load(Some(path.clone()), NOW);
-        store.stop_minimizing();
+        assert_eq!(store.take_geometry("main"), Some(as_it_was));
+        // Nothing was written yet of a start that does not take it
+        Store::load(Some(path.clone()), NOW)
+            .write(
+                NOW,
+                Some(BTreeMap::from([("main".to_owned(), as_it_was)])),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        let store = Store::load(Some(path.clone()), NOW);
+        store.expire_startup_only();
         // Also for a later start within 10 minutes
         let next = Store::load(Some(path), NOW);
         assert_eq!(next.take_geometry("main"), Some(geometry(true)));

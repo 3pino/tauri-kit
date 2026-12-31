@@ -37,6 +37,9 @@ mod restore;
 #[cfg(any(windows, target_os = "linux"))]
 mod server;
 mod state;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod virtual_desktop;
 mod work;
 
 use std::sync::Arc;
@@ -110,11 +113,16 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
             Ok(())
         })
         .on_page_load(|webview, payload| {
+            let Some(update) = webview.try_state::<UpdateRestart<R>>() else {
+                return;
+            };
             // The new page registers its own work and hooks
             if payload.event() == PageLoadEvent::Started {
-                if let Some(update) = webview.try_state::<UpdateRestart<R>>() {
-                    update.0.forget_window(webview.label());
-                }
+                update.0.forget_window(webview.label());
+            }
+            #[cfg(windows)]
+            if payload.event() == PageLoadEvent::Finished {
+                update.0.page_loaded(webview.label());
             }
         })
         .on_event(|app, event| {
@@ -128,7 +136,7 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
                     ..
                 } => {
                     update.0.forget_window(label);
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(windows, target_os = "linux"))]
                     update.0.window_destroyed(label);
                 }
                 #[cfg(target_os = "linux")]
@@ -140,13 +148,22 @@ pub fn init<R: Runtime>(app_id: impl Into<String>) -> TauriPlugin<R> {
                 #[cfg(target_os = "linux")]
                 RunEvent::WindowEvent {
                     label,
-                    event: WindowEvent::Moved(_) | WindowEvent::Resized(_),
+                    event: WindowEvent::Moved(_),
                     ..
                 } => update.0.window_changed(label, false),
+                #[cfg(target_os = "linux")]
+                RunEvent::WindowEvent {
+                    label,
+                    event: WindowEvent::Resized(size),
+                    ..
+                } => {
+                    update.0.window_changed(label, false);
+                    update.0.window_resized(label, *size);
+                }
                 RunEvent::Ready => {
                     update.0.store.started();
                     #[cfg(any(windows, target_os = "linux"))]
-                    update.0.clone().stop_minimizing_later();
+                    update.0.clone().expire_startup_only_later();
                 }
                 #[cfg(any(windows, target_os = "linux"))]
                 RunEvent::Exit => update.0.stop(),
