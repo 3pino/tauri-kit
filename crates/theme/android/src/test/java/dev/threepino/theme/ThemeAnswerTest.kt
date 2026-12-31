@@ -7,33 +7,35 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ThemeAnswerTest {
-    private val said = """{"available":true,"all":"さくら","own":null,"themes":["さくら"],"applied":"さくら","error":null}"""
+    private val said = """{"available":true,"themes":["明朝体","さくら"],"missing":[],"all":["明朝体","さくら"],
+        "own":null,"applied":["明朝体","さくら"],"error":null}"""
 
     @Test
-    fun theChosenThemeComesWithItsCss() {
+    fun theChosenThemesComeWithTheirCssInOrder() {
         val state = ThemeAnswer.of(1, said) { name -> ":root{} /* $name */" }
         assertTrue(state.getBoolean("available"))
         assertFalse(state.getBoolean("editable"))
-        assertEquals("さくら", state.getString("all"))
+        assertEquals(2, state.getJSONArray("all").length())
         assertTrue(state.isNull("own"))
-        assertEquals(1, state.getJSONArray("themes").length())
-        assertEquals(":root{} /* さくら */", state.getString("css"))
+        assertEquals(":root{} /* 明朝体 */", state.getJSONArray("css").getString(0))
+        assertEquals(":root{} /* さくら */", state.getJSONArray("css").getString(1))
         assertTrue(state.isNull("error"))
     }
 
     @Test
-    fun theStandardLookOfThisAppHasNoCss() {
-        val own = """{"available":true,"all":"さくら","own":"","themes":["さくら"],"applied":""}"""
+    fun noThemeOfThisAppHasNoCss() {
+        val own = """{"available":true,"themes":["さくら"],"all":["さくら"],"own":[],"applied":[]}"""
         val state = ThemeAnswer.of(1, own) { error("not read") }
-        assertEquals("", state.getString("own"))
-        assertEquals("", state.getString("css"))
+        assertEquals(0, state.getJSONArray("own").length())
+        assertEquals(0, state.getJSONArray("css").length())
         assertTrue(state.isNull("error"))
     }
 
     @Test
-    fun aFileThatCannotBeReadIsSaid() {
-        val state = ThemeAnswer.of(1, said) { null }
-        assertEquals("", state.getString("applied"))
+    fun aFileThatCannotBeReadIsSaidAndTheOthersApply() {
+        val state = ThemeAnswer.of(1, said) { name -> if (name == "さくら") "a{}" else null }
+        assertEquals("さくら", state.getJSONArray("applied").getString(0))
+        assertEquals(1, state.getJSONArray("css").length())
         assertEquals("テーマを読み込めません", state.getString("error"))
     }
 
@@ -46,7 +48,7 @@ class ThemeAnswerTest {
             ThemeAnswer.of(1, JSONObject().put("available", false).toString()) { "" },
         )) {
             assertFalse(state.getBoolean("available"))
-            assertEquals("", state.getString("css"))
+            assertEquals(0, state.getJSONArray("css").length())
         }
     }
 }

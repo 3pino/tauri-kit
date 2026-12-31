@@ -68,7 +68,11 @@ fn watch(watcher: &mut RecommendedWatcher, watched: &mut HashSet<PathBuf>, store
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Scope;
+    use crate::store::{Change, Scope};
+
+    fn turn_on(store: &Store, theme: &str) {
+        store.change(&Change::Set { scope: Scope::All, theme: theme.to_owned(), on: true }).unwrap();
+    }
 
     fn next(rx: &mpsc::Receiver<ThemeState>, done: impl Fn(&ThemeState) -> bool) -> ThemeState {
         loop {
@@ -94,11 +98,11 @@ mod tests {
         // Another app's choice and a saved file
         let other = Store::new(dir.path().join("shared"), "disnans");
         std::fs::write(store.theme_path("a"), "x{}").unwrap();
-        other.select(Scope::All, Some("a")).unwrap();
-        assert_eq!(next(&rx, |s| !s.css.is_empty()).css, "x{}");
+        turn_on(&other, "a");
+        assert_eq!(next(&rx, |s| !s.css.is_empty()).css, ["x{}"]);
 
         app_paths::fs::atomic_write(&store.theme_path("a"), b"y{}").unwrap();
-        assert_eq!(next(&rx, |s| s.css != "x{}").css, "y{}");
+        assert_eq!(next(&rx, |s| s.css != ["x{}"]).css, ["y{}"]);
     }
 
     #[test]
@@ -108,7 +112,7 @@ mod tests {
         std::fs::create_dir_all(shared.join("themes")).unwrap();
         let store = Store::new(shared.clone(), "fixplor");
         std::fs::write(store.theme_path("a"), "w{}").unwrap();
-        store.select(Scope::All, Some("a")).unwrap();
+        turn_on(&store, "a");
         let (tx, rx) = mpsc::channel();
         start(store.clone(), move |state| {
             let _ = tx.send(state);
@@ -120,7 +124,7 @@ mod tests {
         std::fs::create_dir(shared.join("themes")).unwrap();
         thread::sleep(DEBOUNCE * 3);
         std::fs::write(store.theme_path("a"), "x{}").unwrap();
-        assert_eq!(next(&rx, |s| !s.css.is_empty()).css, "x{}");
+        assert_eq!(next(&rx, |s| !s.css.is_empty()).css, ["x{}"]);
     }
 
     #[cfg(unix)]
@@ -134,7 +138,7 @@ mod tests {
         std::fs::write(dotfiles.join("a.css"), "x{}").unwrap();
         let store = Store::new(shared, "fixplor");
         std::os::unix::fs::symlink(dotfiles.join("a.css"), store.theme_path("a")).unwrap();
-        store.select(Scope::All, Some("a")).unwrap();
+        turn_on(&store, "a");
         let (tx, rx) = mpsc::channel();
         start(store, move |state| {
             let _ = tx.send(state);
@@ -142,6 +146,6 @@ mod tests {
         .unwrap();
 
         std::fs::write(dotfiles.join("a.css"), "y{}").unwrap();
-        assert_eq!(next(&rx, |s| s.css != "x{}").css, "y{}");
+        assert_eq!(next(&rx, |s| s.css != ["x{}"]).css, ["y{}"]);
     }
 }

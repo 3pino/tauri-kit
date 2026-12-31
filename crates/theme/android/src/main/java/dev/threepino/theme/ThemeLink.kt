@@ -26,10 +26,10 @@ internal object ThemeLink {
         return read(ctx, answer)
     }
 
-    /** [choice] is `{scope, theme}` as pinohub takes it. The new state, or why it was not saved. */
-    fun select(ctx: Context, choice: JSONObject): Result<JSONObject> {
+    /** [change] is the crate's `store::Change`, as pinohub takes it. The new state, or why it was not saved. */
+    fun change(ctx: Context, change: JSONObject): Result<JSONObject> {
         if (!genuine(ctx)) return Result.failure(Refused(UNSAVED))
-        val answer = runCatching { ask(ctx, "theme_select", choice.toString()) }.getOrNull()
+        val answer = runCatching { ask(ctx, "theme_change", change.toString()) }.getOrNull()
             ?: return Result.failure(Refused(UNSAVED))
         answer.getString("error")?.takeIf { it.isNotEmpty() }?.let { return Result.failure(Refused(it)) }
         return Result.success(read(ctx, answer))

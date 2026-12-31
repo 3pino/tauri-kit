@@ -1,5 +1,5 @@
 "$schema" = "schemas/schema.json"
 
 [default]
-description = "Allow showing, choosing, making and opening the themes"
-permissions = ["allow-get", "allow-select", "allow-create", "allow-open-file", "allow-open-folder", "allow-import"]
+description = "Allow showing, choosing, ordering, making and opening the themes"
+permissions = ["allow-get", "allow-change", "allow-create", "allow-open-file", "allow-open-folder", "allow-import"]
