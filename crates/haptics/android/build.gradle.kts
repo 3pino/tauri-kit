@@ -34,6 +34,8 @@ val versions = Properties().apply { file("../gradle-versions.properties").inputS
 
 dependencies {
     implementation("androidx.core:core-ktx:${versions.getProperty("androidx.core")}")
+    // Plugin's per-activity callbacks take an AppCompatActivity, and the tauri library does not expose it
+    implementation("androidx.appcompat:appcompat:${versions.getProperty("androidx.appcompat")}")
     implementation(project(":tauri-android"))
     testImplementation("junit:junit:${versions.getProperty("junit")}")
 }
