@@ -53,11 +53,11 @@ pub fn is_valid_global_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
-/// The line that runs before the main frame loads. A value that cannot be serialized becomes `null`
-/// (the web side then guesses from the user agent).
+/// The line that runs before the main frame loads. A value that cannot be serialized becomes `null`, which the
+/// reader takes as unknown.
 ///
 /// # Panics
-/// If `global_name` is not a plain identifier. The name is a constant in the app, so this is a bug there.
+/// If `global_name` is not a plain identifier. The name is meant to be a constant, so this is a programming error.
 pub fn init_script(global_name: &str, info: &impl Serialize) -> String {
     assert!(
         is_valid_global_name(global_name),

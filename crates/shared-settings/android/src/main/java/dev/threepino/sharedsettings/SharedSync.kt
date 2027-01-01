@@ -26,7 +26,7 @@ class Report(
     val invalid: List<String> = emptyList(),
     val error: String? = null,
 ) {
-    /** The shared file holds something the app cannot take in (a screen says that it cannot be read). */
+    /** The shared file holds something the app cannot take in. */
     val unreadable: Boolean get() = status == Status.BROKEN_SHARED || invalid.isNotEmpty()
 }
 

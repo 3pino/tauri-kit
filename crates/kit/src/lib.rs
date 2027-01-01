@@ -109,7 +109,7 @@ pub trait BuilderExt<R: Runtime>: Sized {
 
     /// Desktop: the main window (label `main`) comes back with the size, position and maximized state it
     /// last had. They are written once the window stops changing, when it is asked to close and when the app
-    /// ends (see `window_keep.rs`). Other windows (an app that opens more of them) start as they are made.
+    /// ends (see `window_keep.rs`). Other windows start as they are made.
     /// No-op on Android. See [`window_state`]
     fn with_window_state(self) -> Self;
 

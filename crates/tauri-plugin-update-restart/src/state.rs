@@ -242,8 +242,7 @@ impl<R: Runtime> UpdateRestart<R> {
         lock(&self.0.save_hooks).insert(name.into(), Arc::new(hook));
     }
 
-    /// Interrupts work before the app quits, after saving: ends calls, cancels copies and removes their temporary files.
-    /// Runs on a thread of its own (10 seconds at most).
+    /// Interrupts work before the app quits, after saving. Runs on a thread of its own (10 seconds at most).
     pub fn on_interrupt(
         &self,
         hook: impl Fn(&AppHandle<R>) -> Result<(), String> + Send + Sync + 'static,
@@ -262,8 +261,8 @@ impl<R: Runtime> UpdateRestart<R> {
         self.0.store.launch().map(<[_]>::to_vec)
     }
 
-    /// Linux: keeps the app from restarting by itself after its executable is replaced, while the guard lives (an app
-    /// that installs packages takes it until everything is done).
+    /// Linux: keeps the app from restarting by itself after its executable is replaced, while the guard lives (to be
+    /// held while packages are being installed).
     pub fn hold_restart(&self) -> RestartHold {
         RestartHold::new(self.0.holds.clone())
     }

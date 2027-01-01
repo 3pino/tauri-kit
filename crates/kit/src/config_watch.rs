@@ -525,7 +525,7 @@ mod tests {
         let got = changed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(got, br#"{"count": 3}"#);
 
-        // Removing the file triggers on_error (caller keeps previous valid state).
+        // Removing the file triggers on_error.
         std::fs::remove_file(&target).unwrap();
         let err = err_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!err.is_empty());

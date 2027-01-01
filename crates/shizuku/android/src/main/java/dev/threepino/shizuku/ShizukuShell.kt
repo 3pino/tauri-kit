@@ -16,8 +16,8 @@ import java.util.concurrent.TimeUnit
  * `moe.shizuku.privileged.api`.
  *
  * Shizuku hands its binder to the process that holds `rikka.shizuku.ShizukuProvider` (the library's
- * manifest puts it in the app's main process). An app whose screen runs in another process calls this
- * from the main process.
+ * manifest puts it in the app's main process). Call this from that process, also when the screen runs in
+ * another one.
  */
 object ShizukuShell {
     private const val TAG = "shizuku"
