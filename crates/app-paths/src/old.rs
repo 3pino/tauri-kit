@@ -4,8 +4,8 @@
 //! - The move was recorded before this run ([`Earlier`]): what a run moves itself is removed by a later one.
 //! - What replaced it is there and can be read ([`Item::ready`], as the app judges it).
 //! - No link and no junction from the old folder down to it: what a link leads to belongs to whoever made it.
-//! - It is nothing of the new folder's, unless the app names it as an old place inside that folder. Nor is it what a
-//!   link or a junction of the new folder leads to, or anything in or around that.
+//! - It is nothing of the new folder's, unless the app names it as an old place inside that folder (the folder itself
+//!   is never one). Nor is it what a link or a junction of the new folder leads to, or anything in or around that.
 //! - No variable replaces a folder of the app: such a run may have copied the real old files into a test folder and
 //!   recorded them as moved.
 //! - The old file and the new folder are inside the home folder: a run with only `HOME` changed may still find the
@@ -187,8 +187,10 @@ pub fn remove(places: &Places<'_>, items: &[Item]) -> Result<Removed, Refused> {
             Kind::Folder => kind.is_dir(),
             Kind::EmptyFolder => kind.is_dir() && is_empty(&item.path),
         };
-        // Named on purpose; else a link above the old folder led there
-        let inside = item.top.starts_with(places.app.root());
+        // Named on purpose; else a link above the old folder led there. The new folder itself is never an old place,
+        // though a variable such as `XDG_DATA_HOME` can name it as one.
+        let inside = item.top.starts_with(places.app.root())
+            && fs::canonicalize(&item.top).is_ok_and(|top| top != new);
         if !item.ready
             || !fits
             || linked(&item.top, &item.path)
