@@ -14,7 +14,7 @@
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスと状態を尋ねる。Pinohub を開く。Android では、Pinohub が渡す通知を受ける |
 | [`pinohub-link`](crates/pinohub-link) | CLI 向けに、サーバーのアドレスと Pinohub の状態を読む（Tauri に依存しない。`tauri-plugin-pinohub` の中身） |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
-| [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
+| [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、移した後の古い場所の削除、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
 | [`conditions`](crates/conditions) | 指定の一覧（対象外など）にデバイスの条件を書く構文の解析・判定・編集（Tauri に依存しない） |
 | [`tauri-plugin-diag`](crates/tauri-plugin-diag) | 診断ログの記録・プレビュー・保存・共有・削除・サーバー送信の Tauri プラグイン（Rust・Android Kotlin） |
@@ -421,6 +421,14 @@ JS から呼ぶコマンド（`plugin:dev|…`）:
 - `hold`: このフォルダを使うプロセスが、起動の最初に呼び、終了まで持ちます。
 - `move_into_app`: 改名で移します。コピー・上書き・削除はしません。他のプロセスが使っている間は、何も移しません。`hold` より前、パスを使う前に呼びます。アプリが残したプロセスは、渡した関数で止めます（移す物があるときに呼ばれます）。
 - `alone`: `hold` しない古い版が動いている間は移さないよう、`move_into_app` に渡す関数で呼びます（Linux のみ）。CLI など別の名前の実行ファイルも対象にするときは、`alone_without` に名前を渡します。
+
+`app_paths::old` は、統一フォルダへ移した後に残る古い場所を削除する部品です。削除は元に戻せません。
+
+- `Earlier::read`: 移行の記録があったかを、アプリの移行を動かす前に読みます。この起動で移した分は、次の起動で削除します。
+- `remove`: 渡された `Item` のうち、条件がそろったものを削除します。指定していないファイルは削除しません。古い版の変更を取り込むアプリは、取り込みが成功してから呼びます。
+- `Item::ready`: 移した先のファイルがあり、読めるかをアプリが判断して渡します。
+- 削除しない場合: 移行の記録がない、`THREEPINO_WORKS_HOME` か `overrides` の変数がある、ホームフォルダの外、リンクかジャンクションの先、移した先のフォルダ。
+- `retired`: 削除を始めた後は `true` です。アプリは、古い場所の内容を取り込みません。
 
 ## diag-log の使い方
 
