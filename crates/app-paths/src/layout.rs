@@ -79,7 +79,6 @@ fn program_name(link: &Path) -> Option<String> {
     Some(name.strip_suffix(" (deleted)").unwrap_or(name).to_string())
 }
 
-/// Whether another process than this one runs a program with one of `names`.
 fn another_runs(names: &[&str]) -> bool {
     if !cfg!(target_os = "linux") {
         return false;
@@ -258,7 +257,6 @@ mod tests {
 
     const NAMES: [&str; 2] = ["dictionaries", "learning.tsv"];
 
-    /// [`move_into_app`] with nothing to stop.
     fn move_names(app: &AppPaths, names: &[&str]) -> io::Result<Moved> {
         move_into_app(app, names, || Ok(()))
     }
@@ -449,13 +447,14 @@ mod tests {
         assert!(found && seen.is_err());
     }
 
-    /// Version 1 of an app may not have run on the device, so there is no mark of a process yet
+    /// No process has held the folder yet, so there is no mark: the move has to make it, to hold back a `hold` which
+    /// does not wait for the move's lock
     #[test]
     fn a_process_which_starts_during_the_move_waits_for_it() {
         let (_dir, app) = filled();
         let mut started = None;
         let done = move_into_app(&app, &NAMES, || {
-            // Version 1 takes the mark only, without waiting for the move's lock
+            // The `hold` of an older release takes the mark only, without waiting for the move's lock
             let mark = File::options()
                 .read(true)
                 .write(true)

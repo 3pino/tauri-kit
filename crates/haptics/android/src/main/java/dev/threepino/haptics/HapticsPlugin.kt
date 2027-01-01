@@ -73,7 +73,6 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   /**
-   * A touch cue. The WebView's navigator.vibrate is refused during a long press (no user activation), so this plays natively.
    * Does nothing and resolves when it does not play or there is no vibrator. A failure rejects with a fixed word (the exception is not passed on).
    */
   @Command
@@ -122,14 +121,12 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
     return vibrator?.takeIf { it.hasVibrator() }
   }
 
-  /** The ringer mode (unreadable is UNKNOWN, which does not play) */
   private fun currentRinger(): HapticsPolicy.Ringer = try {
     HapticsPolicy.ringerOf((activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.ringerMode)
   } catch (ex: Exception) {
     HapticsPolicy.Ringer.UNKNOWN
   }
 
-  /** Do Not Disturb (unreadable is UNKNOWN, which does not play) */
   private fun currentDnd(): HapticsPolicy.Dnd = try {
     HapticsPolicy.dndOf(activity.getSystemService(NotificationManager::class.java)?.currentInterruptionFilter)
   } catch (ex: Exception) {

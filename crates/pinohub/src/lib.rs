@@ -192,9 +192,8 @@ mod platform {
     }
 }
 
-/// Returns the server information from pinohub (Android: content provider via Kotlin; a PC: the connection to the
-/// running pinohub). Usable from Rust commands and plugins such as `tauri-plugin-diag`; it may block briefly. The
-/// address is filled on a PC also while pinohub does not run (from its config file).
+/// What `plugin:pinohub|server` answers, for Rust code. It may block briefly. On a PC the address is filled (from
+/// pinohub's config file) also while pinohub does not run.
 pub fn get_server<R: Runtime>(app: &AppHandle<R>) -> Result<Server, String> {
     platform::current(app)
 }

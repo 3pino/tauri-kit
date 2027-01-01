@@ -30,7 +30,6 @@ kotlin {
     }
 }
 
-// Library versions live in gradle-versions.properties at the crate root
 val versions = Properties().apply { file("../gradle-versions.properties").inputStream().use { load(it) } }
 
 dependencies {

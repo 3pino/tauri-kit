@@ -223,22 +223,18 @@ impl DiagHandle {
         self.shared.writer.enqueue(level, scope, message);
     }
 
-    /// Writes an info-level log entry.
     pub fn info(&self, scope: &str, message: &str) {
         self.log(Level::Info, scope, message);
     }
 
-    /// Writes a warn-level log entry.
     pub fn warn(&self, scope: &str, message: &str) {
         self.log(Level::Warn, scope, message);
     }
 
-    /// Writes an error-level log entry.
     pub fn error(&self, scope: &str, message: &str) {
         self.log(Level::Error, scope, message);
     }
 
-    /// Returns the resolved logs directory (if available).
     pub fn logs_dir(&self) -> Option<&Path> {
         self.shared.logs_dir.as_deref()
     }
@@ -248,7 +244,6 @@ impl DiagHandle {
         self.shared.writer.dropped_count()
     }
 
-    /// Flushes queued writes up to `timeout`.
     pub fn flush(&self, timeout: Duration) {
         self.shared.writer.flush(timeout);
     }
@@ -259,7 +254,6 @@ impl DiagHandle {
     }
 }
 
-/// Extension trait for accessing [`DiagHandle`] from a Tauri `AppHandle` or `App`.
 pub trait DiagExt<R: Runtime> {
     fn diag(&self) -> DiagHandle;
 }
@@ -813,7 +807,6 @@ async fn diag_send<R: Runtime>(app: AppHandle<R>, report_id: u64) -> Result<Send
     }
 }
 
-/// Initializes the `diag` plugin with app-specific configuration.
 pub fn init<R: Runtime>(config: DiagConfig<R>) -> TauriPlugin<R> {
     Builder::<R>::new("diag")
         .setup(move |app, api| {
@@ -932,18 +925,15 @@ mod tests {
             summary: "startup check".into(),
         });
 
-        // Stale reportId fails.
         assert_eq!(
             core.snapshot_for(4).unwrap_err().kind,
             SendErrorKind::ReportExpired
         );
-        // Matching reportId yields byte-for-byte identical body.
         let (snap, dev, sum) = core.snapshot_for(5).unwrap();
         assert_eq!(snap.text, built.text);
         assert_eq!(dev.as_deref(), Some("pixel-9"));
         assert_eq!(sum, "startup check");
 
-        // Second concurrent send fails with InFlight until guard drops.
         let guard = core.try_begin_send().unwrap();
         assert_eq!(
             core.try_begin_send().unwrap_err().kind,
@@ -952,7 +942,6 @@ mod tests {
         drop(guard);
         assert!(core.try_begin_send().is_ok());
 
-        // After clear, snapshot is rejected.
         core.clear_cache();
         assert_eq!(
             core.snapshot_for(5).unwrap_err().kind,

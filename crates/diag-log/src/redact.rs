@@ -5,7 +5,6 @@
 
 use std::path::{Component, Path, PathBuf};
 
-/// Replacement marker inserted for redacted values.
 pub const REDACTED: &str = "[REDACTED]";
 
 /// Exact secret keys matched in JSON, `key=value`, and `key: value` pairs
@@ -216,15 +215,10 @@ fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
         .any(|w| w[0].to_ascii_lowercase() == first && w.eq_ignore_ascii_case(needle))
 }
 
-/// Returns the current process's home directory from `USERPROFILE` (Windows) or `HOME` (Unix).
 pub fn current_home_dir() -> Option<String> {
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var(key).ok().filter(|s| !s.is_empty())
 }
-
-// ---------------------------------------------------------------------------
-// Pass 1: PEM private key blocks (multi-line or truncated)
-// ---------------------------------------------------------------------------
 
 fn redact_pem_blocks(text: &str) -> String {
     const BEGIN_MARKER: &str = "-----BEGIN ";
@@ -312,7 +306,6 @@ fn redact_pem_blocks(text: &str) -> String {
                 cursor = line_end;
                 continue;
             }
-            // Unrelated line reached without seeing END: stop before it.
             break;
         }
 
@@ -361,15 +354,10 @@ fn is_pem_body_line(line: &str) -> bool {
     {
         return true;
     }
-    // Contiguous base64/base64url body line with no internal whitespace.
     trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
 }
-
-// ---------------------------------------------------------------------------
-// Pass 2: Home directory path replacement
-// ---------------------------------------------------------------------------
 
 /// Replaces occurrences of `home` (including `/`-normalized, JSON-escaped, double-JSON-escaped,
 /// and percent-encoded variants) with `~`.
@@ -504,10 +492,6 @@ fn replace_path_prefix(text: &str, prefix: &str, replacement: &str, ascii_ci: bo
     out.push_str(&text[last_emit..]);
     out
 }
-
-// ---------------------------------------------------------------------------
-// Secrets path guard
-// ---------------------------------------------------------------------------
 
 /// Checks whether `path` points inside a `secrets/` directory.
 ///
@@ -681,10 +665,6 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Pass 3: URL credentials, Tailscale login URLs, and sensitive query params
-// ---------------------------------------------------------------------------
-
 fn redact_urls(text: &str) -> String {
     let bytes = text.as_bytes();
     let last_at = bytes.iter().rposition(|&c| c == b'@');
@@ -694,7 +674,6 @@ fn redact_urls(text: &str) -> String {
     while i < bytes.len() {
         let has_at_ahead = last_at.is_some_and(|pos| pos >= i);
 
-        // Check for `<scheme>://`
         if let Some(scheme_len) = match_url_scheme_at(bytes, i) {
             let prefix_end = i + scheme_len + 3; // includes "://"
             let url_end = find_scheme_url_end(bytes, prefix_end, has_at_ahead);
@@ -717,7 +696,6 @@ fn redact_urls(text: &str) -> String {
             }
         }
 
-        // Check for schemeless `user:pw@host` credentials (only when an `@` exists ahead).
         if has_at_ahead {
             if let Some((cred_end, total_end)) = match_schemeless_userinfo(text, i) {
                 out.push_str(REDACTED);
@@ -1147,11 +1125,6 @@ fn hex_val(c: u8) -> Option<u8> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pass 4: JSON (including nested escaped JSON), YAML, `key=value`, `key: value`,
-// and Rust `Some(...)` / `Ok(...)` / `String(...)` secret masking
-// ---------------------------------------------------------------------------
-
 fn redact_key_values(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -1168,7 +1141,6 @@ fn redact_key_values(text: &str) -> String {
                 out.push_str(REDACTED);
             }
             out.push_str(&text[m.val_end..m.total_end]);
-            // Keep `current_line_start` accurate across any matched newlines.
             if let Some(rel_nl) = bytes[i..m.total_end]
                 .iter()
                 .rposition(|&c| c == b'\n' || c == b'\r')
@@ -1354,7 +1326,6 @@ fn try_match_secret_kv(text: &str, start: usize, current_line_start: usize) -> O
         }
     }
 
-    // Standard quoted string value (`"..."` or `'...'`).
     if matches!(bytes[i], b'"' | b'\'') {
         let q = bytes[i];
         let val_start = i + 1;
@@ -1750,8 +1721,6 @@ fn find_line_end(bytes: &[u8], start: usize) -> usize {
     j
 }
 
-/// Normalizes a key name for matching by splitting camelCase boundaries with `_`,
-/// replacing `-` with `_`, and ASCII-lowercasing.
 fn normalize_key(key: &str) -> String {
     let bytes = key.as_bytes();
     let mut out = String::with_capacity(key.len() + 4);
@@ -1817,10 +1786,6 @@ fn should_skip_value(raw: &str) -> bool {
         "null" | "true" | "false" | "none" | "(none)" | "(unset)" | "<none>" | "<empty>" | "<omitted>"
     )
 }
-
-// ---------------------------------------------------------------------------
-// Pass 5: Known standalone token formats (`Bearer`, `Basic`, JWT, `tskey-`, `privkey:`)
-// ---------------------------------------------------------------------------
 
 fn redact_tokens(text: &str) -> String {
     let bytes = text.as_bytes();

@@ -27,7 +27,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 
-/// Default debounce window for coalescing rapid saves (within the planned 150–300 ms range).
+/// Default debounce window for coalescing rapid saves.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Tauri event emitted when an external valid change is loaded by [`watch_jsonc_file`].
@@ -57,12 +57,10 @@ pub struct ConfigErrorEvent {
     pub message: String,
 }
 
-/// Errors returned when starting a [`ConfigWatcher`].
 #[derive(Debug)]
 pub enum WatchError {
     /// Target path has no parent directory or file name, or hits a symlink loop.
     InvalidPath(PathBuf),
-    /// Underlying `notify` watcher error.
     Notify(notify::Error),
 }
 
@@ -111,8 +109,6 @@ fn watch_entry(path: &Path) -> Result<(PathBuf, OsString), WatchError> {
     Ok((parent, file_name))
 }
 
-/// Watches a single config file by watching its parent directory (and symlink target parent if linked).
-///
 /// Dropping this handle stops the watcher and joins its debounce thread.
 pub struct ConfigWatcher {
     target: PathBuf,
@@ -125,10 +121,8 @@ pub struct ConfigWatcher {
 }
 
 impl ConfigWatcher {
-    /// Starts watching `target` with `debounce`.
-    ///
-    /// - `initial_bytes`: pass already-loaded bytes if available. When `None`, the watcher starts
-    ///   first and then reads `target` so edits occurring right before startup are not missed.
+    /// - `initial_bytes`: pass already-loaded bytes if available. When `None`, `target` is read once
+    ///   the watches are active.
     /// - `on_change` runs when the file contents change externally (also called after
     ///   [`Self::update_jsonc_field`] writes if an external change arrived inside the debounce window).
     ///   Do not call [`Self::update_jsonc_field`] from inside `on_change` (it holds the watcher lock
@@ -375,7 +369,6 @@ fn run_debounce_loop<E>(
             }
         };
         if !from_retry {
-            // Coalesce bursts of events within `debounce`.
             loop {
                 match rx.recv_timeout(debounce) {
                     Ok(Signal::Changed) => continue,
@@ -425,9 +418,8 @@ fn run_debounce_loop<E>(
                 }
             }
             Err(err) => {
-                // On Windows, notify drops a deleted directory's watch silently without sending Rescan.
-                // This recovery does not trigger for directory renames (e.g. moving to the Recycle Bin)
-                // or deletions that never produce a failing read of the target file.
+                // On Windows, notify drops a deleted directory's watch without sending Rescan (what this
+                // does not catch: see the module doc)
                 if watch_dirs.iter().any(|d| !d.is_dir()) {
                     pending_rewatch = true;
                 }
@@ -439,7 +431,6 @@ fn run_debounce_loop<E>(
 
 /// Watches a JSONC file and emits [`EVENT_CONFIG_CHANGED`] or [`EVENT_CONFIG_ERROR`] to Tauri.
 ///
-/// Starts watching before reading the initial file contents so startup edits are not missed.
 /// Invalid edits emit [`EVENT_CONFIG_ERROR`] without replacing the webview's previous valid value.
 /// Revisions increase monotonically across the process even if the watcher is recreated.
 pub fn watch_jsonc_file<R, T>(

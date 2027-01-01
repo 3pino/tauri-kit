@@ -212,7 +212,6 @@ fn look<R: Runtime>(window: &Window<R>, closing: bool) -> tauri::Result<Look> {
     })
 }
 
-/// Notes that the main window has been on screen
 fn note_shown<R: Runtime>(app: &AppHandle<R>) {
     let Some(keeper) = app.try_state::<Keeper>() else {
         return;
@@ -341,7 +340,6 @@ mod tests {
         // As on Windows: the frame reaches 8 pixels past the screen
         let record = kept(Some(usual()), &maximized(-8, -8, 1936, 1056)).unwrap();
         assert_eq!(record, Record { maximized: true, ..usual() });
-        // And back
         assert_eq!(kept(Some(record), &look_at(100, 50, 800, 600)), Some(usual()));
     }
 

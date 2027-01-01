@@ -22,13 +22,11 @@ object Contract {
     /** The manifest's `<meta-data>` that names the app's [PinohubHandler]. */
     const val HANDLER_META = "dev.threepino.pinohub.handler"
 
-    /** Whether the signers include the genuine pinohub's. */
     fun isGenuine(certs: List<String>): Boolean = certs.any { it.equals(PINOHUB_CERT, ignoreCase = true) }
 
     /** pinohub's answer to `up` -> null when sent, else the reason. */
     fun upAnswer(ok: Boolean, reason: String?): String? = if (ok) null else reason?.ifEmpty { null } ?: "refused"
 
-    /** A version this library can read. */
     fun readable(v: Int): Boolean = v in 1..VERSION
 }
 

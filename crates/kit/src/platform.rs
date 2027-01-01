@@ -23,12 +23,10 @@ pub struct PlatformInfo {
 }
 
 impl PlatformInfo {
-    /// The facts about this build, without any per-app policy
     pub fn detect() -> Self {
         Self::detect_with(None)
     }
 
-    /// The facts about this build, with the app's own policy
     pub fn detect_with(capabilities: Option<serde_json::Value>) -> Self {
         let os = if cfg!(target_os = "windows") {
             "windows"
@@ -128,7 +126,6 @@ mod tests {
         assert!(script.contains(r#""capabilities":{"updater":"desktop"}"#), "{script}");
     }
 
-    /// An app's own type works too, as long as it serializes
     #[test]
     fn any_serializable_value_is_accepted() {
         #[derive(Serialize)]

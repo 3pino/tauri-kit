@@ -96,7 +96,6 @@ pub struct Status {
     pub closing: bool,
 }
 
-/// The outcome of `prepare`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "camelCase")]
 pub enum PrepareOutcome {
@@ -137,11 +136,9 @@ pub enum Reply {
     Status {
         status: Status,
     },
-    /// The app saves and quits
     Exiting {
         status: Status,
     },
-    /// The app saves and restarts
     Restarting {
         status: Status,
     },

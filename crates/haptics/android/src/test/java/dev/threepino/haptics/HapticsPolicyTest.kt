@@ -8,7 +8,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** The decision for a touch vibration: app setting, silent ringer, Do Not Disturb, default and bounds. The system touch setting is not read */
 class HapticsPolicyTest {
   private val open = HapticsPolicy.Snapshot(appEnabled = true, ringer = Ringer.NORMAL, dnd = Dnd.ALL, hasVibrator = true)
 

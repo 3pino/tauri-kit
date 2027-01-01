@@ -34,7 +34,7 @@ object ShizukuShell {
     /** How long a permission dialog of Shizuku may stay open in [awaitPermission]. */
     const val PERMISSION_WAIT_SECONDS = 120L
 
-    /** Where warnings go. An app with its own log (pinohub's diagnostics) replaces it. */
+    /** Where warnings go. An app with its own log replaces it. */
     @Volatile
     var warn: (String, Throwable?) -> Unit = { message, t -> Log.w(TAG, message, t) }
 

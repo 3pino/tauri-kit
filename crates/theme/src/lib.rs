@@ -1,4 +1,4 @@
-//! The themes of the 3pino Works apps (3pino Works): a theme is one CSS file which overrides design-system's
+//! The themes of the 3pino Works apps: a theme is one CSS file which overrides design-system's
 //! variables; several can be on, for all apps or for one app, and they apply in the order of the list. The files
 //! are in the unified folder (`store`), and each running app hears the changes ([`CHANGED_EVENT`], `watch`).
 //!

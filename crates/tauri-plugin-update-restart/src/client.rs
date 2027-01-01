@@ -59,7 +59,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The outcome of [`exit`].
 #[derive(Debug)]
 pub enum Exit {
     /// The app saved and its process ended. The status is from before it closed
@@ -68,18 +67,14 @@ pub enum Exit {
     Confirm(Status),
 }
 
-/// The outcome of [`restart`].
 #[derive(Debug)]
 pub enum Restart {
-    /// The app saves and restarts
     Restarting(Status),
-    /// The executable has not been replaced
     NotReplaced(Status),
     /// Work that was not confirmed is in progress. The app restarts by itself once it ends
     Confirm(Status),
 }
 
-/// The endpoint of the running app `app_id`.
 pub fn endpoint(app_id: &str) -> Result<local::Endpoint, Error> {
     local::endpoint(app_id, CHANNEL).map_err(|e| Error::Io(io::Error::other(e.to_string())))
 }
@@ -208,7 +203,6 @@ async fn acknowledge<S: AsyncWrite + Unpin>(stream: &mut S) {
     let _ = write(stream, b"\n").await;
 }
 
-/// Reads until the app closes the connection.
 async fn closed<S: AsyncRead + Unpin>(stream: &mut S) {
     let mut buf = [0u8; 64];
     while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}

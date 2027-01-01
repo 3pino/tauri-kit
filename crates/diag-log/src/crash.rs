@@ -22,9 +22,7 @@ use std::sync::{mpsc, Condvar, Mutex, PoisonError};
 use std::thread::ThreadId;
 use std::time::Duration;
 
-/// Default maximum size of `crash.log` (64 KiB).
 pub const DEFAULT_CRASH_MAX_BYTES: usize = 64 * 1024;
-/// Default maximum number of crash entries retained in `crash.log`.
 pub const DEFAULT_CRASH_MAX_ENTRIES: usize = 5;
 
 const MAX_BACKTRACE_BYTES: usize = 16 * 1024;
@@ -60,14 +58,13 @@ pub struct PanicHookOptions {
     pub logs_dir: PathBuf,
     /// App identifier (e.g. `"pinohub"`).
     pub app: String,
-    /// App version string (e.g. `"0.3.16-beta.5"`).
     pub version: String,
     /// Whether to attach a forced backtrace (even in release builds without `RUST_BACKTRACE`).
     /// The installed hook writes the record first and adds the backtrace afterwards, see
     /// [`install_panic_hook`].
     pub capture_backtrace: bool,
     /// When `false`, omits panic message, source file location, and backtrace so apps with
-    /// strict privacy rules (such as Fixplor) never persist file paths or error text.
+    /// strict privacy rules never persist file paths or error text.
     pub include_body: bool,
 }
 
@@ -87,7 +84,6 @@ impl PanicHookOptions {
         }
     }
 
-    /// Sets whether panic location, message, and backtrace are recorded.
     pub fn with_include_body(mut self, include: bool) -> Self {
         self.include_body = include;
         if !include {
@@ -392,7 +388,6 @@ pub fn record_crash(logs_dir: &Path, entry: &str) -> Result<(), DiagError> {
     )
 }
 
-/// Same as [`record_crash`], with custom byte and entry-count limits.
 pub fn record_crash_with_limits(
     logs_dir: &Path,
     entry: &str,

@@ -14,9 +14,9 @@ import java.util.Locale
  * in the same entry format used by `diag-log::crash` (capped at 64 KiB and 5 entries).
  *
  * Safe to call multiple times or alongside existing handlers:
- * - Tracked with a process-wide flag so even if another handler wraps over us between two calls
- *   (e.g. Pinohub `AppLog.init`), we never double-install or double-record.
- * - Multi-process apps (e.g. Pinohub `:core`) share `crash.log` using a bounded advisory lock
+ * - Tracked with a process-wide flag so even if another handler (an app's own log setup) wraps over
+ *   us between two calls, we never double-install or double-record.
+ * - The processes of a multi-process app share `crash.log` using a bounded advisory lock
  *   and tag each entry with the process name.
  * - Recording errors are silently swallowed and the previous handler is always invoked.
  * - Entries hold exception types and stack frames. Messages are omitted unless `includeMessage`
@@ -83,7 +83,6 @@ object CrashHandler {
         }
     }
 
-    /** Returns `<filesDir>/3pino-works/<appId>/logs` if `appId` is valid, or null. */
     fun logsDirFor(filesDir: File, appId: String): File? {
         if (!APP_ID_REGEX.matches(appId)) return null
         return File(File(File(filesDir, ANDROID_ROOT_DIR), appId), LOGS_DIR_NAME)
@@ -105,8 +104,8 @@ object CrashHandler {
     ): Boolean {
         if (includeMessage) CrashHandler.includeMessage = true
         if (stripBody) {
-            // Never downgrade stripBody back to false, and let a later strict caller (e.g.
-            // Fixplor's strip_crash_body(true)) tighten an earlier default installation.
+            // Never downgrade stripBody back to false, and let a later strict caller tighten an
+            // earlier default installation.
             CrashHandler.stripBody = true
         }
         if (installed) return false
@@ -124,7 +123,6 @@ object CrashHandler {
         return true
     }
 
-    /** Resets the process-wide installed flag (for unit tests only). */
     @Synchronized
     internal fun resetForTest() {
         installed = false
@@ -132,7 +130,6 @@ object CrashHandler {
         includeMessage = false
     }
 
-    /** Detects a short process tag (e.g. `core` for `dev.pinohub.app:core`), or null for main. */
     fun currentProcessTag(): String? = runCatching {
         val name = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             Application.getProcessName()
@@ -143,7 +140,6 @@ object CrashHandler {
         suffix.takeIf { it.isNotBlank() }?.replace(Regex("[^A-Za-z0-9._-]"), "_")?.take(32)
     }.getOrNull()
 
-    /** Pure formatter producing the same `--- crash <timestamp> ---` framing as `diag-log::crash`. */
     fun formatEntry(
         timestamp: String,
         appId: String,
@@ -170,7 +166,7 @@ object CrashHandler {
         return sb.toString()
     }
 
-    /** Pure trimmer keeping at most `maxEntries` newest entries and at most `maxBytes` UTF-8 bytes. */
+    /** Keeps the newest entries: at most `maxEntries`, and `maxBytes` of UTF-8. */
     fun trimEntries(
         existing: String,
         newEntry: String,
@@ -229,7 +225,6 @@ object CrashHandler {
     private fun formatTimestamp(epochMs: Long): String =
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).format(Date(epochMs))
 
-    /** Writes a crash entry into `logsDir/crash.log` with a bounded cross-process file lock. */
     fun appendCrashEntry(
         logsDir: File,
         entry: String,

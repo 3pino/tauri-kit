@@ -35,14 +35,10 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-/// Errors returned by `diag-log` operations.
 #[derive(Debug)]
 pub enum DiagError {
-    /// Underlying filesystem or lock I/O error.
     Io(io::Error),
-    /// Error resolving unified `app-paths` directories.
     Path(PathError),
-    /// Refused to read or write a path inside `secrets/`.
     SecretsPathForbidden(PathBuf),
     /// Refused to follow or operate on a symbolic link inside log storage.
     SymlinkForbidden(PathBuf),

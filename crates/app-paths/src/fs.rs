@@ -11,10 +11,8 @@ pub const TEMP_PREFIX: &str = ".tmp-3pino-";
 /// Filename prefix for temporary files written during migration.
 pub const MIGRATE_TEMP_PREFIX: &str = ".migrate-tmp-";
 
-/// Suffix for temporary files created by this crate.
 pub const TEMP_SUFFIX: &str = ".tmp";
 
-/// Maximum symlink hops followed by [`resolve_symlink_target`].
 const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Creates `path` and any missing parent directories with mode `0700` on Unix.

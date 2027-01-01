@@ -42,7 +42,7 @@ use tauri::{AppHandle, Runtime};
 /// crate root cannot be `pub`.
 pub mod commands {
     /// Opens the developer tools of the calling window (no-op on Android). Works in release builds too
-    /// (the `devtools` feature, on by default). The web side calls `invoke('open_devtools')`.
+    /// (the `devtools` feature, on by default).
     #[tauri::command]
     pub fn open_devtools(window: tauri::WebviewWindow) {
         #[cfg(all(desktop, feature = "devtools"))]
@@ -52,8 +52,7 @@ pub mod commands {
     }
 }
 
-/// Brings the main window (label `main`) to the front: shows it, un-minimizes it, focuses it.
-/// No-op when there is no such window. Desktop only.
+/// Shows, un-minimizes and focuses the window labelled `main`, if there is one.
 #[cfg(desktop)]
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     use tauri::Manager;
@@ -69,8 +68,7 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// Desktop: a second launch does not start a new app; the existing main window comes to the front.
     /// Call this before every other plugin (otherwise the second process starts up anyway).
     ///
-    /// On Windows, this and its variants also keep Alt and F10 alone from entering the window menu, which left
-    /// the page white when a window was brought to the front; see `alt_menu.rs`.
+    /// On Windows, this and its variants also keep Alt and F10 alone out of the window menu (see `alt_menu.rs`).
     fn with_single_instance(self) -> Self {
         #[cfg(desktop)]
         {
@@ -103,8 +101,7 @@ pub trait BuilderExt<R: Runtime>: Sized {
     /// `tauri.conf.json`) and the process plugin (relaunch after the swap). No-op on Android; there the
     /// app registers `tauri-plugin-apk-updater` itself.
     ///
-    /// On Windows, the app also tells the shell to read icons again when it first starts as a new version, so
-    /// that the taskbar and shortcuts do not keep the old icon; see `shell_notify.rs`.
+    /// On Windows, the app also makes the shell read icons again after an update (see `shell_notify.rs`).
     fn with_updater(self) -> Self;
 
     /// Assigns `window.<global_name>` to `info` before the page loads. See [`platform`]
@@ -124,10 +121,8 @@ pub trait BuilderExt<R: Runtime>: Sized {
     fn with_window_state_at(self, path: impl Into<PathBuf>) -> Self;
 
     /// Windows: a quick click or tap on a drag region (`data-tauri-drag-region`, `startDragging`) no longer
-    /// stops later drags of that window ([tauri-apps/tao#1470](https://github.com/tauri-apps/tao/issues/1470), in
-    /// tao 0.37.3 and later, 0.38 included). No-op elsewhere. For every Tauri 2 app that draws its own title bar,
-    /// until a tao with the fix ([tauri-apps/tao#1472](https://github.com/tauri-apps/tao/pull/1472)) is used; see
-    /// `window_drag.rs`.
+    /// stops later drags of that window (a bug of tao; see `window_drag.rs`). No-op elsewhere. For every app
+    /// that draws its own title bar.
     fn with_window_drag_fix(self) -> Self;
 
     /// Windows: watches for the end of the session (sign-out, shutdown, restart), after which the helpers of
@@ -240,7 +235,6 @@ pub mod window_state {
     use tauri::{plugin::TauriPlugin, Runtime};
     use tauri_plugin_window_state::{Builder, StateFlags};
 
-    /// The label of the window whose state is kept.
     pub const MAIN_WINDOW: &str = "main";
 
     /// What is kept: size, position and maximized. Not visibility (a tray app hides its window on purpose),
@@ -253,10 +247,9 @@ pub mod window_state {
         label == MAIN_WINDOW
     }
 
-    /// Default plugin using `tauri-plugin-window-state` (`<app_config_dir>/.window-state.json`).
-    /// Existing apps keep the exact same storage path when upgrading `tauri-kit`. On its own it writes only when
-    /// the app ends; [`BuilderExt::with_window_state`](super::BuilderExt::with_window_state) also writes while
-    /// the app runs.
+    /// `tauri-plugin-window-state` with its own path (`<app_config_dir>/.window-state.json`), which existing apps
+    /// already use. On its own it writes only when the app ends;
+    /// [`BuilderExt::with_window_state`](super::BuilderExt::with_window_state) also writes while the app runs.
     pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
         Builder::new().with_state_flags(FLAGS).with_filter(tracked).build()
     }
@@ -275,12 +268,9 @@ pub mod window_state {
             .to_owned()
     }
 
-    /// Window-state plugin storing state at an explicit absolute path (e.g. `<app>/local/window-state.json`).
-    ///
-    /// Ensures `path.parent()` exists before delegating to `tauri-plugin-window-state`'s
-    /// `with_filename`. Note: `tauri-plugin-window-state` may still create an empty `app_config_dir()`. Like
-    /// [`plugin`], it writes only when the app ends without
-    /// [`BuilderExt::with_window_state_at`](super::BuilderExt::with_window_state_at).
+    /// Like [`plugin`], with the state at the absolute `path`. See
+    /// [`BuilderExt::with_window_state_at`](super::BuilderExt::with_window_state_at), which also writes while the
+    /// app runs.
     pub fn plugin_at<R: Runtime>(path: PathBuf) -> TauriPlugin<R> {
         let filename = prepare_state_path(&path);
         Builder::new()

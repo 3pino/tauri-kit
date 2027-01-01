@@ -83,10 +83,7 @@ object NativeLog {
     private var backoffStep = 0
     private val backoffMs = longArrayOf(10_000L, 60_000L, 600_000L)
 
-    /**
-     * Initializes the native log directory. Idempotent and safe to call from `Application`,
-     * services, receivers, or multiple processes.
-     */
+    /** Idempotent, and safe to call from `Application`, services, receivers or several processes. */
     @Synchronized
     fun init(
         context: Context,
@@ -104,7 +101,7 @@ object NativeLog {
         return dir
     }
 
-    /** Direct directory initialization for tests and custom callers without a `Context`. */
+    /** [init] for callers without a `Context`, such as tests. */
     @Synchronized
     fun initDir(
         dir: File,
@@ -129,7 +126,6 @@ object NativeLog {
     fun w(scope: String, message: String, error: Throwable? = null, includeErrorMessage: Boolean = false) =
         write('W', scope, message, error, includeErrorMessage)
 
-    /** Same as [w] at error level. */
     fun e(scope: String, message: String, error: Throwable? = null, includeErrorMessage: Boolean = false) =
         write('E', scope, message, error, includeErrorMessage)
 
@@ -152,7 +148,7 @@ object NativeLog {
         runCatching { SystemClock.elapsedRealtime() }.getOrNull()?.takeIf { it > 0 }
             ?: (System.nanoTime() / 1_000_000)
 
-    /** Pure formatter matching `diag-log` ISO 8601 line format, with optional indented stack trace. */
+    /** The line format of `diag-log`. */
     fun formatLine(
         epochMs: Long,
         level: Char,
@@ -292,7 +288,6 @@ object NativeLog {
         entry.pending = 0
     }
 
-    /** Returns and clears the counts of lines that stopped repeating or were evicted. */
     internal fun takeSummaries(): List<Summary> = synchronized(rateLock) {
         val out = summaries.toList()
         summaries.clear()
@@ -376,7 +371,7 @@ object NativeLog {
         }
     }
 
-    /** Reads `native.1.log` then `native.log` (oldest first). Raw; redact before displaying/sending. */
+    /** Oldest first. Raw: redact before showing or sending. */
     fun read(): String = synchronized(fileLock) {
         val dir = logsDir ?: return ""
         runCatching {
@@ -386,7 +381,6 @@ object NativeLog {
         }.getOrDefault("")
     }
 
-    /** Deletes `native.log` and `native.1.log` and resets rate-limit state. */
     fun clear() {
         synchronized(rateLock) {
             recent.clear()
