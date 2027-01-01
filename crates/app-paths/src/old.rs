@@ -4,7 +4,8 @@
 //! - The move was recorded before this run ([`Earlier`]): what a run moves itself is removed by a later one.
 //! - What replaced it is there and can be read ([`Item::ready`], as the app judges it).
 //! - No link and no junction from the old folder down to it: what a link leads to belongs to whoever made it.
-//! - It is nothing of the new folder's, unless the app names it as an old place inside that folder.
+//! - It is nothing of the new folder's, unless the app names it as an old place inside that folder. Nor is it what a
+//!   link or a junction of the new folder leads to, or anything in or around that.
 //! - No variable replaces a folder of the app: such a run may have copied the real old files into a test folder and
 //!   recorded them as moved.
 //! - The old file and the new folder are inside the home folder: a run with only `HOME` changed may still find the
@@ -106,6 +107,8 @@ pub enum Refused {
     NotMoved,
     /// The app's folder is not inside the home folder.
     OutsideHome,
+    /// The app's folder cannot be looked through for links.
+    Unreadable(io::ErrorKind),
     /// That the old places are retired cannot be noted.
     CannotNote(io::ErrorKind),
 }
@@ -151,6 +154,15 @@ pub fn remove(places: &Places<'_>, items: &[Item]) -> Result<Removed, Refused> {
     if !new.starts_with(&home) {
         return Err(Refused::OutsideHome);
     }
+    // Looked through before anything is noted, and only when something is left to remove
+    let there = items
+        .iter()
+        .any(|item| fs::symlink_metadata(&item.path).is_ok());
+    let linked_to = if there {
+        link_targets(&new, items).map_err(|e| Refused::Unreadable(e.kind()))?
+    } else {
+        Vec::new()
+    };
     note_retired(places.app).map_err(|e| Refused::CannotNote(e.kind()))?;
 
     let mut done = Removed::default();
@@ -180,7 +192,7 @@ pub fn remove(places: &Places<'_>, items: &[Item]) -> Result<Removed, Refused> {
         if !item.ready
             || !fits
             || linked(&item.top, &item.path)
-            || !apart(&item.path, &home, &new, inside)
+            || !apart(&item.path, &home, &new, inside, &linked_to)
         {
             done.left += 1;
             continue;
@@ -224,13 +236,54 @@ fn linked(top: &Path, path: &Path) -> bool {
     })
 }
 
-/// Whether the real `path` is inside `home` and apart from the new folder: a link above the old folder can make an old
-/// and a new path name one file. (A second hard link of a file is no such case: the other name keeps the file.)
-/// `inside`: the old place is one within the new folder.
-fn apart(path: &Path, home: &Path, new: &Path, inside: bool) -> bool {
+/// Whether the real `path` is inside `home` and apart from the new folder: a link above the old folder, or one in the
+/// new folder, can make an old and a new path name one file. (A second hard link of a file is no such case: the other
+/// name keeps the file.) `inside`: the old place is one within the new folder.
+fn apart(path: &Path, home: &Path, new: &Path, inside: bool, linked_to: &[PathBuf]) -> bool {
     fs::canonicalize(path).is_ok_and(|real| {
-        real.starts_with(home) && !new.starts_with(&real) && (inside || !real.starts_with(new))
+        real.starts_with(home)
+            && !new.starts_with(&real)
+            && (inside || !real.starts_with(new))
+            && !linked_to
+                .iter()
+                .any(|target| target.starts_with(&real) || real.starts_with(target))
     })
+}
+
+/// What the links and junctions of the new folder lead to: real paths. A folder which one leads to is not looked
+/// through. A `Folder` which is to be removed is not either: a link in it goes with it.
+fn link_targets(new: &Path, items: &[Item]) -> io::Result<Vec<PathBuf>> {
+    let going: Vec<PathBuf> = items
+        .iter()
+        .filter(|item| item.kind == Kind::Folder)
+        .filter_map(|item| fs::canonicalize(&item.path).ok())
+        .collect();
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let mut found = Vec::new();
+    let mut folders = vec![new.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let entries = match fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) if gone(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(e),
+            };
+            let path = entry.path();
+            if kind.is_symlink() {
+                // One which leads to nothing that can be reached replaces no file
+                found.extend(fs::canonicalize(&path));
+            } else if kind.is_dir() && !going.contains(&path) {
+                folders.push(path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
