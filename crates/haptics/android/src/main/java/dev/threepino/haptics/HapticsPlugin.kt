@@ -9,12 +9,17 @@ import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Log
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.WebView
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -43,7 +48,13 @@ class SetEnabledArgs {
 @TauriPlugin
 class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
   private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-  private var webView: WebView? = null
+  private val main = Handler(Looper.getMainLooper())
+
+  /**
+   * The activity in front. Tauri makes its plugins once in a process and does not call [load] again for a later
+   * activity (Android recreated it, or the process outlived it), so this one and its WebView replace the first.
+   */
+  private var front: Activity = activity
 
   /** The app's setting for touch vibration, as last given to `set_enabled`. Default on */
   private var savedEnabled: Boolean
@@ -51,15 +62,14 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
     set(v) = prefs.edit().putBoolean(ENABLED_KEY, v).apply()
 
   override fun load(webView: WebView) {
-    this.webView = webView
     // The plugin may load after the first onResume, so attach the receiver here too (a second call does nothing)
     watch()
     applyToWebView()
   }
 
-  override fun onDestroy() {
-    unwatch()
-    webView = null
+  override fun onDestroy(activity: AppCompatActivity) {
+    // Every activity is reported. One which ends after the next was resumed must not detach the next one's receiver
+    if (activity === front) unwatch()
   }
 
   /** The receiver is attached only while the app is in front */
@@ -67,7 +77,8 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
     unwatch()
   }
 
-  override fun onResume() {
+  override fun onResume(activity: AppCompatActivity) {
+    front = activity
     watch()
     applyToWebView()
   }
@@ -100,7 +111,7 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
   /**
    * Saves the app's setting, applies it to the WebView, and resolves after that (so a caller which waits for it
    * keeps the order of the values). When there is no WebView yet it only saves and resolves (the next
-   * load applies it). A failed apply rejects with a fixed word.
+   * load or resume applies it). A failed apply rejects with a fixed word.
    */
   @Command
   fun setEnabled(invoke: Invoke) {
@@ -140,14 +151,10 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
    * [onDone] is called once after applying (on the UI thread). true: applied (or no WebView). false: failed.
    */
   private fun applyToWebView(onDone: (Boolean) -> Unit = {}) {
-    val view = webView
-    if (view == null) {
-      onDone(true)
-      return
-    }
-    val posted = view.post {
+    val posted = main.post {
       val ok = try {
-        view.isHapticFeedbackEnabled = HapticsPolicy.allowed(savedEnabled, currentRinger(), currentDnd())
+        findWebView(front.window.decorView)?.isHapticFeedbackEnabled =
+          HapticsPolicy.allowed(savedEnabled, currentRinger(), currentDnd())
         true
       } catch (ex: Exception) {
         Log.w(TAG, "apply failed")
@@ -155,8 +162,15 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
       }
       onDone(ok)
     }
-    // When it could not be posted (no window), do not make the caller wait either
+    // When it could not be posted, do not make the caller wait either
     if (!posted) onDone(false)
+  }
+
+  /** Looked up at each use: nothing tells a plugin about the WebView of a later activity */
+  private fun findWebView(view: View): WebView? = when (view) {
+    is WebView -> view
+    is ViewGroup -> (0 until view.childCount).asSequence().mapNotNull { findWebView(view.getChildAt(it)) }.firstOrNull()
+    else -> null
   }
 
   /** Decides the WebView's haptic feedback again when the ringer or Do Not Disturb changes (only while in front) */
@@ -174,8 +188,9 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
         addAction(AudioManager.RINGER_MODE_CHANGED_ACTION)
         addAction(NotificationManager.ACTION_INTERRUPTION_FILTER_CHANGED)
       }
-      // Only system broadcasts about the device state. Nothing from outside the device
-      ContextCompat.registerReceiver(activity, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+      // Only system broadcasts about the device state. Nothing from outside the device.
+      // On the application: the activity it was attached on may be gone when it is detached
+      ContextCompat.registerReceiver(activity.applicationContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
       receiverOn = true
     } catch (ex: Exception) {
       Log.w(TAG, "watch failed")
@@ -186,7 +201,7 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
     if (!receiverOn) return
     receiverOn = false
     try {
-      activity.unregisterReceiver(receiver)
+      activity.applicationContext.unregisterReceiver(receiver)
     } catch (ex: IllegalArgumentException) {
       // Already detached
     }
