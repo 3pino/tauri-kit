@@ -10,8 +10,8 @@ links = "tauri-plugin-theme"
 [dependencies]
 app-paths = { path = "../app-paths" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 tauri = { version = "2", features = [] }
+theme-store = { path = "../theme-store" }
 
 # PC: watching the files, and opening them
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
