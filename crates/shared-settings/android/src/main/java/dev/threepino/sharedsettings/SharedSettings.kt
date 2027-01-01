@@ -23,11 +23,9 @@ import java.io.File
 object SharedSettings {
     private const val ROOT = ".3pino-works"
 
-    /** `/storage/emulated/<user>/.3pino-works/<app>/settings.jsonc` */
     @Suppress("DEPRECATION")
     fun file(app: String): File = File(Environment.getExternalStorageDirectory(), "$ROOT/$app/settings.jsonc")
 
-    /** Android 11 or later, with all-files access and the shared storage there. */
     fun available(): Boolean =
         Build.VERSION.SDK_INT >= 30 &&
             Environment.isExternalStorageManager() &&

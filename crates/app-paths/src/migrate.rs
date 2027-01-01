@@ -49,7 +49,6 @@ use crate::fs::{
 };
 use crate::AppPaths;
 
-/// Current schema version of `local/migration-state.json`.
 pub const MIGRATION_SCHEMA_VERSION: u32 = 1;
 
 /// Which side the app should use for a given item `id`.
@@ -61,7 +60,7 @@ pub enum ActiveSide {
     Legacy,
 }
 
-/// One logical file to migrate, with candidate legacy source paths in priority order.
+/// One logical file to migrate.
 #[derive(Debug, Clone)]
 pub struct MigrateItem {
     /// Stable identifier recorded in `migration-state.json` (e.g. `"settings"`).
@@ -110,11 +109,11 @@ pub enum ItemOutcome {
     /// Source contents were copied to the destination.
     /// When a differing regular file already existed, it was moved to `backed_up_to` first.
     Copied { backed_up_to: Option<PathBuf> },
-    /// Destination already existed with identical contents, or no candidate source existed.
+    /// The destination already existed: with the source's contents, or with no candidate source.
     SkippedExisting,
     /// Destination was a symlink (including a dangling symlink) and was left intact.
     KeptLink,
-    /// No candidate source existed (and all candidate ancestors/roots were reachable).
+    /// Neither the destination nor a candidate source existed (and every candidate's ancestors were reachable).
     SkippedMissingSource,
     /// Processing failed; nothing was recorded for any pending item in this run.
     Failed { message: String },
@@ -157,7 +156,6 @@ pub struct MigrationReport {
 }
 
 impl MigrationReport {
-    /// Returns the side the app should use for `id`.
     pub fn active_side(&self, id: &str) -> ActiveSide {
         if self.future_schema || self.migrated_ids.contains(id) {
             ActiveSide::New
@@ -181,18 +179,11 @@ pub fn active_side(app: &AppPaths, id: &str) -> io::Result<ActiveSide> {
     }
 }
 
-/// Runs an idempotent, locked, non-destructive migration of `items`.
+/// Runs the migration of `items`, one process at a time (`app.migration_lock()`). The module's doc says how it
+/// treats what is there, and what the caller has to keep to.
 ///
-/// - Acquires `app.migration_lock()` before reading `app.migration_state_json()`.
-/// - Returns `Err` without copying anything if `migration-state.json` exists but cannot be read
-///   or parsed, or if `items` contains duplicate `id`s or duplicate destination paths.
-/// - Prepares all pending items (whose `id` is not yet in `migratedIds`) to synced temp files
-///   before touching any destination. If any item fails during preparation, no copies or backups
-///   are placed on the new side and `migration-state.json` is left untouched.
-/// - Writes `migration-state.json` once, atomically, only when all pending items succeed.
-/// - Never change an item's `id` after release and never delete `local/migration-state.json`.
-///   Inform the user when [`ItemOutcome::Copied::backed_up_to`] is `Some`.
-/// - Pass the same full item list from every process; abort before calling if listing items fails.
+/// Returns `Err` without copying anything if `migration-state.json` exists but cannot be read or parsed, or if
+/// `items` holds an `id` or a destination twice.
 pub fn migrate_files(app: &AppPaths, items: &[MigrateItem]) -> io::Result<MigrationReport> {
     migrate_files_inner(app, items, &mut |_| Ok(()))
 }
@@ -449,7 +440,7 @@ fn resolve_source(sources: &[PathBuf]) -> io::Result<Option<ChosenSource>> {
     for src in sources {
         match fs::symlink_metadata(src) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                // Verify target exists and is a regular file (dangling symlinks fail loudly).
+                // A dangling symlink is an error here, not a missing source
                 let target_meta = fs::metadata(src)?;
                 if !target_meta.is_file() {
                     return Err(io::Error::new(
@@ -586,7 +577,7 @@ fn prepare_one_fallible(
     from_symlink: &mut bool,
     hook: &mut dyn FnMut(Step<'_>) -> io::Result<()>,
 ) -> io::Result<PreparedAction> {
-    // 1. Always preserve an existing destination symlink (including dangling links).
+    // Always preserve an existing destination symlink (including dangling links).
     let dst_lmeta = match fs::symlink_metadata(&item.dst) {
         Ok(meta) if meta.file_type().is_symlink() => return Ok(PreparedAction::KeptLink),
         Ok(meta) if !meta.is_file() => {
@@ -600,7 +591,6 @@ fn prepare_one_fallible(
         Err(e) => return Err(e),
     };
 
-    // 2. Resolve the first existing candidate source.
     let source = resolve_source(&item.sources)?;
     let Some(source) = source else {
         return match dst_lmeta {
@@ -613,7 +603,6 @@ fn prepare_one_fallible(
     *chosen_src = Some(source.path.clone());
     *from_symlink = source.from_symlink;
 
-    // 3. Stage copy in a synced temp file without moving or modifying any destination file yet.
     if let Some(dst_meta) = dst_lmeta {
         if files_equal_verified(&source.path, &item.dst, &dst_meta)? {
             return Ok(PreparedAction::SkippedExisting {
@@ -938,7 +927,6 @@ mod tests {
         assert_eq!(first.items[2].outcome, ItemOutcome::SkippedMissingSource);
         assert_eq!(active_side(&app, "settings").unwrap(), ActiveSide::New);
 
-        // Persisted JSON has only schemaVersion and migratedIds.
         let state_json: serde_json::Value =
             serde_json::from_slice(&fs::read(app.migration_state_json()).unwrap()).unwrap();
         assert_eq!(
@@ -1043,7 +1031,6 @@ mod tests {
 
     #[test]
     fn first_failure_writes_no_state_and_retry_uses_latest_legacy() {
-        // Covers N2: failed run records nothing; updated legacy wins on retry while old copy is backed up.
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
@@ -1111,7 +1098,6 @@ mod tests {
         assert!(collect_backup_contents(app.root(), "b.json").is_empty());
         assert!(!app.migration_state_json().exists());
 
-        // No temp files remain after the failed run.
         let leftover_temps: Vec<_> = fs::read_dir(app.root())
             .unwrap()
             .flatten()
@@ -1138,7 +1124,6 @@ mod tests {
 
     #[test]
     fn failing_new_item_after_prior_migration_keeps_existing_ids_on_new_side() {
-        // Covers N1 & M3: previously recorded items stay New even if a newly added item fails.
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("app")).unwrap();
@@ -1157,7 +1142,7 @@ mod tests {
         assert!(r1.completed);
         assert_eq!(r1.active_side("a"), ActiveSide::New);
 
-        // User edits and deletes nothing, or edits a on new side and adds failing item b.
+        // a is edited on the new side, and an item b that fails is added
         fs::write(app.root().join("a.json"), b"new-a").unwrap();
         let r2 = migrate_files(
             &app,
@@ -1196,7 +1181,6 @@ mod tests {
 
     #[test]
     fn source_candidates_pick_first_existing_and_fail_on_unreadable_earlier_candidate() {
-        // Covers N3: Widfull-style widfull-config.json -> fullwid-config.json candidates.
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("legacy");
         let app = AppPaths::from_root(dir.path().join("new").join("widfull")).unwrap();
@@ -1539,7 +1523,6 @@ mod tests {
                     assert_eq!(active_side(&app, "b").unwrap(), ActiveSide::Legacy);
                 }
 
-                // Modify both sources before re-running, and fix the failing item if present.
                 fs::write(legacy.join("a.json"), b"a-v2").unwrap();
                 fs::write(legacy.join("b.json"), b"b-v2").unwrap();
                 if include_failing {
@@ -1569,7 +1552,6 @@ mod tests {
                     assert_eq!(fs::read(app.root().join("bad.json")).unwrap(), b"bad-v2");
                 }
 
-                // The pre-existing user file at b.json must never be lost.
                 let b_backups = collect_backup_contents(app.root(), "b.json");
                 assert!(
                     b_backups.iter().any(|c| c == b"b-preexisting"),

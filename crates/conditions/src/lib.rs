@@ -1,8 +1,7 @@
 //! Exclusion lists whose lines can hold on some devices only: a line per pattern, with a condition
 //! before it (`android: videos/`) or before an indented block. The syntax is in this crate's
-//! README. It says nothing about what a pattern means: each app matches them its own way
-//! (Pinohub Sync as gitignore, Fixplor's index as names and paths). There is no other
-//! implementation of the syntax; a screen asks the app's Rust.
+//! README. It says nothing about what a pattern means: each app matches them its own way.
+//! There is no other implementation of the syntax; a screen asks the app's Rust.
 //!
 //! - [`resolve`]: the patterns for one device. What cannot be told (the device's name is not known,
 //!   a word of a later version) leaves out more, never less.

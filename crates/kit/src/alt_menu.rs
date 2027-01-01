@@ -11,8 +11,8 @@
 //!
 //! A `WH_CBT` hook of the main thread refuses the command. It is installed before the first window is made, so it
 //! also holds for input handled while a WebView is being made. Alt+Space (the window's system menu), Alt+F4 and
-//! the app's own Alt shortcuts stay. 3pino's apps have no menu bar in their windows, which this would keep from
-//! being opened with Alt.
+//! the app's own Alt shortcuts stay. A menu bar in a window could not be opened with Alt under this hook;
+//! 3pino's apps have none.
 
 use tauri::{plugin::TauriPlugin, Runtime};
 use windows::Win32::{

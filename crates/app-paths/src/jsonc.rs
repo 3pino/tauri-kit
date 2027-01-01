@@ -15,13 +15,11 @@ static UPDATE_LOCK: Mutex<()> = Mutex::new(());
 /// Errors returned by JSONC parsing and update helpers.
 #[derive(Debug)]
 pub enum JsoncError {
-    /// Input bytes are not valid UTF-8.
     InvalidUtf8,
     /// Syntax error in JSONC (including an unterminated block comment).
     Syntax(String),
     /// Root JSON value is not an object (`{ ... }`).
     NotAnObject,
-    /// Underlying filesystem error.
     Io(std::io::Error),
 }
 
@@ -135,7 +133,6 @@ fn blank_comments(text: &str) -> Result<String, JsoncError> {
     String::from_utf8(out).map_err(|_| JsoncError::InvalidUtf8)
 }
 
-/// Parses JSONC bytes into a [`serde_json::Value`].
 pub fn parse_value(bytes: &[u8]) -> Result<Value, JsoncError> {
     let text = std::str::from_utf8(bytes).map_err(|_| JsoncError::InvalidUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -143,8 +140,6 @@ pub fn parse_value(bytes: &[u8]) -> Result<Value, JsoncError> {
     serde_json::from_str(&blanked).map_err(|e| JsoncError::Syntax(e.to_string()))
 }
 
-/// Parses JSONC bytes into a typed value `T`.
-///
 /// Note: `serde` error messages may include field values on type mismatch; do not use on secret files.
 pub fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, JsoncError> {
     let value = parse_value(bytes)?;
@@ -545,7 +540,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_whitespace_only_and_handles_comments_and_missing_file() {
-        // N4: 0-byte or whitespace-only must error so truncated files mid-save are never clobbered.
+        // 0-byte or whitespace-only must error so truncated files mid-save are never clobbered.
         assert!(matches!(set_field("", "theme", &json!("dark")), Err(JsoncError::Syntax(_))));
         assert!(matches!(
             set_field("  \n\t\r\n", "theme", &json!("dark")),

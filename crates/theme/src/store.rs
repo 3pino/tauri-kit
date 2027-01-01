@@ -67,7 +67,6 @@ pub enum Change {
     Set { scope: Scope, theme: String, on: bool },
     /// This app follows all apps, or has its own themes (starting from theirs).
     Same { same: bool },
-    /// The order of the list.
     Order { order: Vec<String> },
 }
 
@@ -95,7 +94,8 @@ pub struct ThemeState {
     pub error: Option<String>,
 }
 
-/// A theme taken over from elsewhere (the themes Disnans kept on the server).
+/// A theme taken over from elsewhere (the themes Disnans kept on the server). The import can be removed once every
+/// PC has opened Disnans 0.2.107 or later.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Import {
     pub id: String,
@@ -128,7 +128,6 @@ impl Store {
         self.themes_dir().join(format!("{name}.css"))
     }
 
-    /// The file of a theme, when there is one.
     pub fn file_of(&self, name: &str) -> Option<PathBuf> {
         let path = self.theme_path(name);
         (valid_name(name) && path.is_file()).then_some(path)

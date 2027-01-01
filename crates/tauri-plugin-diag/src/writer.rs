@@ -122,7 +122,6 @@ impl LogRateLimiter {
         count
     }
 
-    /// Evaluates whether `(level, scope, message)` should be written at `now`.
     pub fn check(&mut self, level: Level, scope: &str, message: &str, now: Instant) -> RateDecision {
         if now.duration_since(self.window_start) >= self.config.window {
             self.window_start = now;

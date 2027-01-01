@@ -36,7 +36,6 @@ const WATCH_INTERVAL: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
-/// The outcome of `restart`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "camelCase")]
 pub enum RestartOutcome {
@@ -53,7 +52,6 @@ pub enum RestartOutcome {
     Busy,
 }
 
-/// The outcome of `install_deb`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "result", rename_all = "camelCase")]
 pub enum InstallOutcome {
@@ -355,7 +353,6 @@ impl<R: Runtime> Shared<R> {
         }
     }
 
-    /// Moves a restored window once more when it has the size the restore gave it.
     #[cfg(target_os = "linux")]
     pub(crate) fn window_resized(&self, label: &str, size: PhysicalSize<u32>) {
         let size = (size.width, size.height);
@@ -365,7 +362,6 @@ impl<R: Runtime> Shared<R> {
         }
     }
 
-    /// Windows: the page of a window has finished loading.
     #[cfg(windows)]
     pub(crate) fn page_loaded(&self, label: &str) {
         lock(&self.desktop.loaded).insert(label.to_owned());

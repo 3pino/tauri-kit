@@ -18,7 +18,6 @@ pub struct Rule {
 /// What is wrong with a line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Problem {
-    /// A condition of no such word.
     UnknownCondition(String),
     /// `@` with what is not a device's name.
     DeviceName(String),
@@ -28,14 +27,14 @@ pub enum Problem {
     Indented,
     /// A condition inside a block.
     Nested,
-    /// `:` in a pattern. Where names can hold one (Fixplor's index), it is no mistake.
+    /// `:` in a pattern. Where names can hold one, it is no mistake.
     Colon,
     /// `condition:pattern`.
     NoSpace,
     /// `condition：`.
     FullWidthColon,
     /// A conditional `!` with no conditional line before it which it could bring back from. Where
-    /// `!` is an ordinary character (Fixplor's index), it is no mistake.
+    /// `!` is an ordinary character, it is no mistake.
     NothingToBringBack,
 }
 
@@ -246,7 +245,6 @@ pub fn resolve<S: AsRef<str>>(list: &[S], device: &Device) -> Resolved {
     resolved
 }
 
-/// Whether some pattern is for some devices only.
 pub fn has_conditions<S: AsRef<str>>(list: &[S]) -> bool {
     rules(list).iter().any(|rule| rule.condition.is_some())
 }

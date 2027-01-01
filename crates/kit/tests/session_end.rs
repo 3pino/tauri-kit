@@ -15,7 +15,6 @@ fn program() -> Command {
     command
 }
 
-/// Run as a child of the test below
 #[test]
 #[ignore = "a child of the test below"]
 fn prints_the_error_mode() {

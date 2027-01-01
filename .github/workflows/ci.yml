@@ -1,4 +1,3 @@
-# push・PR のたびに、Rust の試験と、Android のプラグインの Kotlin の試験（android-check/）が通るかを確かめる。
 name: CI
 
 on:
@@ -50,8 +49,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
-  # Compiles each plugin's Kotlin against the Android SDK and tauri's Android library, and runs the unit tests.
-  # No Rust build, no APK, no device.
+  # The Kotlin unit tests of the plugins (android-check/) and `cargo check` for Android: no APK, no device.
   android:
     runs-on: ubuntu-26.04
     steps:

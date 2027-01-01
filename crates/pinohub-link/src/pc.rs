@@ -369,7 +369,6 @@ mod imp {
         Ok(sid)
     }
 
-    /// The user's SID as text.
     pub(super) fn user_sid() -> io::Result<String> {
         unsafe {
             let mut token: HANDLE = std::ptr::null_mut();

@@ -439,7 +439,6 @@ mod tests {
         assert_eq!(err.kind, SendErrorKind::Busy);
         assert_eq!(err.status, Some(429));
 
-        // Offline port check.
         let offline_status = check_server_status(&client, "http://127.0.0.1:1").await;
         assert_eq!(offline_status, ServerStatus::offline());
         let offline_err = upload_report(&client, "http://127.0.0.1:1", &payload)

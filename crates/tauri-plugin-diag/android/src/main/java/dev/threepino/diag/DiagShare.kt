@@ -6,10 +6,7 @@ import android.content.Intent
 import androidx.core.content.FileProvider
 import java.io.File
 
-/**
- * Shares a diagnostic report text file using the plugin's dedicated [DiagFileProvider].
- * Clears any previous export files in `<cacheDir>/diag-export/` before writing the new one.
- */
+/** Shares a report as a text file. Only the latest export stays in `<cacheDir>/diag-export/`. */
 object DiagShare {
     private const val EXPORT_DIR = "diag-export"
     private const val DEFAULT_FILENAME = "diagnostic-log.txt"
@@ -22,7 +19,6 @@ object DiagShare {
         return if (base.isEmpty() || base == "." || base == "..") DEFAULT_FILENAME else base.take(96)
     }
 
-    /** Writes `text` to cache storage and opens the Android share sheet. */
     fun share(activity: Activity, text: String, filename: String, subject: String) {
         val dir = File(activity.cacheDir, EXPORT_DIR)
         if (dir.exists()) {

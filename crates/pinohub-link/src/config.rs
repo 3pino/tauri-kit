@@ -42,7 +42,7 @@ pub fn config_dir() -> Option<PathBuf> {
             return Some(dir.clone());
         }
     }
-    // Preserve previous behavior when no file exists yet: return override if set, else legacy.
+    // No file yet: the override if set, else the legacy folder
     dirs.last().cloned()
 }
 
@@ -155,7 +155,6 @@ pub fn server_url() -> Option<String> {
     override_url().or_else(file_server_url)
 }
 
-/// The address in pinohub's config file.
 pub(crate) fn file_server_url() -> Option<String> {
     server_in_candidates(&candidate_config_dirs())
 }
@@ -297,7 +296,7 @@ mod tests {
         std::fs::write(unified.path().join("settings.jsonc"), "{ broken").unwrap();
         assert_eq!(server_in_candidates(&dirs), None);
 
-        // Relative override yields empty candidates (matches prior behavior).
+        // Relative override yields empty candidates.
         assert!(candidate_dirs_from(
             Some(std::ffi::OsString::from("relative/pinohub")),
             Some(unified.path().to_path_buf()),

@@ -49,11 +49,10 @@ pub struct LauncherBadge {
 }
 
 impl LauncherBadge {
-    /// `desktop_ids`: the names of the `.desktop` files the app installs, e.g. `["pinohub.desktop",
-    /// "pinohub-app.desktop"]`: `<productName>.desktop` (made by Tauri; a launcher pinned from the application menu
-    /// uses it) and the one named like the window's app_id on Wayland (the binary's name, or the identifier with
-    /// `app.enableGTKAppId`; the window and a launcher pinned from it use it). Where the two are the same, one name.
-    /// The taskbar ignores a name that no installed file has.
+    /// `desktop_ids`: the names of the `.desktop` files the app installs: `<productName>.desktop` (made by Tauri; a
+    /// launcher pinned from the application menu uses it) and the one named like the window's app_id on Wayland (the
+    /// binary's name, or the identifier with `app.enableGTKAppId`; the window and a launcher pinned from it use it).
+    /// Where the two are the same, one name. The taskbar ignores a name that no installed file has.
     pub fn new<S: AsRef<str>>(desktop_ids: &[S]) -> Self {
         Self::at(None, desktop_ids)
     }

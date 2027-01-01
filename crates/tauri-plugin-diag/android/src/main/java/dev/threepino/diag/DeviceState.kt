@@ -14,13 +14,11 @@ import android.webkit.WebView
  * Every probe is isolated with `runCatching` so one failing query never aborts report generation.
  */
 object DeviceState {
-    /** Short OS label for `ReportMeta.os` and server metadata. */
     fun osLabel(release: String = Build.VERSION.RELEASE ?: "?", sdkInt: Int = Build.VERSION.SDK_INT, model: String = Build.MODEL ?: ""): String {
         val suffix = if (model.isNotBlank()) " / $model" else ""
         return "Android $release (API $sdkInt)$suffix".take(128)
     }
 
-    /** Maps `UsageStatsManager` standby bucket constants to readable labels. */
     fun bucketName(bucket: Int): String = when (bucket) {
         UsageStatsManager.STANDBY_BUCKET_ACTIVE -> "ACTIVE"
         UsageStatsManager.STANDBY_BUCKET_WORKING_SET -> "WORKING_SET"
@@ -30,14 +28,12 @@ object DeviceState {
         else -> bucket.toString()
     }
 
-    /** Maps `ConnectivityManager.restrictBackgroundStatus` to readable labels. */
     fun dataSaverName(status: Int): String = when (status) {
         ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED -> "enabled"
         ConnectivityManager.RESTRICT_BACKGROUND_STATUS_WHITELISTED -> "whitelisted"
         else -> "disabled"
     }
 
-    /** Returns the app's version name and code, or `"?"` on error. */
     fun appVersion(context: Context): String = runCatching {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
         @Suppress("DEPRECATION")
@@ -45,7 +41,6 @@ object DeviceState {
         "${info.versionName ?: "?"} ($code)"
     }.getOrDefault("?")
 
-    /** Builds a multi-line device state block suitable for the `===== device =====` section. */
     fun describe(context: Context, notificationChannels: List<String> = emptyList()): String {
         val lines = ArrayList<String>()
         fun add(label: String, value: () -> Any?) {
