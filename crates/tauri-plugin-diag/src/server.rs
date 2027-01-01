@@ -173,7 +173,7 @@ struct ApiErrorBody {
 /// Lazily builds and caches the `reqwest::Client` for the active proxy route.
 ///
 /// Always disables redirects and ignores environment proxy variables unless a proxy URL is
-/// explicitly supplied by the app callback (e.g. Pinohub's local SOCKS5 proxy).
+/// explicitly supplied by the proxy callback.
 #[cfg(feature = "server")]
 #[derive(Default)]
 pub struct HttpClientCache {

@@ -1,5 +1,5 @@
 //! PC: a running app connects to pinohub, gets its messages from the server, and sends its own (`up`)
-//! on pinohub's connection. pinohub's side: `app/src-tauri/src/server/handoff.rs` and its development/link.md
+//! on pinohub's connection. The protocol: pinohub's development/link.md
 //! ("起動しているアプリとの受け渡し（PC）"). The screen's `plugin:pinohub|server` does not use this (it only reads:
 //! `pinohub_link::pc::watch`).
 //!

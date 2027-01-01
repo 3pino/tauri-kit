@@ -6,17 +6,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Runtime};
 
-/// Runtime context passed to `tauri-plugin-diag` callbacks so apps can access
-/// `AppHandle` (e.g. `tauri_plugin_pinohub::get_server(ctx.app)`) and the resolved `logs_dir`.
+/// Runtime context passed to `tauri-plugin-diag` callbacks: the `AppHandle` and the resolved `logs_dir`.
 pub struct DiagHookContext<'a, R: Runtime> {
     pub app: &'a AppHandle<R>,
     pub logs_dir: Option<&'a Path>,
 }
 
-/// Callback supplying the server base URL (e.g. from `tauri-plugin-pinohub::get_server`).
+/// Callback supplying the server base URL.
 pub type ServerUrlFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
-/// Callback supplying an optional proxy URL (e.g. `socks5h://127.0.0.1:1080` for Pinohub).
+/// Callback supplying an optional proxy URL (e.g. `socks5h://127.0.0.1:1080`).
 pub type ProxyUrlFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
 /// Callback supplying app-specific lines for the `===== context =====` section.

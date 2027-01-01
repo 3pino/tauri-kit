@@ -1,6 +1,6 @@
 //! Quits a desktop app for an update and brings it back as it was: a confirmation only when work is in progress, saving
 //! and interrupting before quitting, restoring afterwards. Pinohub asks running apps with [`client`]; the app's own
-//! update button uses the commands.
+//! update uses the commands.
 //!
 //! On Android nothing quits the app: it saves and interrupts, and the install replaces it. Pinohub asks through the
 //! content provider of the Android library (`android/`), whose Kotlin also answers the webview's `status` and

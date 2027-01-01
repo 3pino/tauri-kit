@@ -32,7 +32,7 @@ object UpdateRestartClient {
         /** To `prepare`: work that was not confirmed is in progress. Ask the user, then prepare with `status.mark`. */
         data class Confirm(val status: Status) : Answer()
 
-        /** To `prepare`: another one is running (the app's own update button), so the update is not installed. */
+        /** To `prepare`: another one is running (the app's own update), so the update is not installed. */
         object Busy : Answer()
 
         /** The app is not running: there is nothing to save or interrupt, and it was not started. */
@@ -60,7 +60,7 @@ object UpdateRestartClient {
     private const val PREPARE_TIMEOUT_MS = 30_000L
 
     /**
-     * [running] tells whether the app's process is running (through Shizuku: `pidof <pkg>`), as asking an app that is
+     * [running] tells whether the app's process is running, as asking an app that is
      * not running would start it. It is called only for an app that has the provider. When it cannot tell, it should
      * say true: an app taken for stopped is replaced without being asked, in the middle of a call too. The time limit
      * of the answer does not cover it: it needs a short one of its own.

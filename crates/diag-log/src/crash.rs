@@ -140,7 +140,7 @@ pub fn install_panic_hook(options: PanicHookOptions) {
 }
 
 /// Waits up to `timeout` for the backtraces that the panic hook is still adding to `crash.log`; `true` when none
-/// is left. An app calls this before it exits, or the last ones may be missing.
+/// is left. Call this before exiting, or the last ones may be missing.
 pub fn wait_for_backtraces(timeout: Duration) -> bool {
     let adding = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
     let (adding, _) = ADDED

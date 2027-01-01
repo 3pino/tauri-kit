@@ -67,8 +67,8 @@ pub fn status(command: &mut Command) -> io::Result<ExitStatus> {
 
 /// Begins to watch for the end of the session, and sets the error mode that children inherit.
 ///
-/// Call it on the thread that runs the message loop. Apps use
-/// [`BuilderExt::with_session_end`](crate::BuilderExt::with_session_end). No-op elsewhere than Windows.
+/// Call it on the thread that runs the message loop, as
+/// [`BuilderExt::with_session_end`](crate::BuilderExt::with_session_end) does. No-op elsewhere than Windows.
 pub fn watch() {
     #[cfg(windows)]
     windows_session::watch();

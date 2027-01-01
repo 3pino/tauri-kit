@@ -45,7 +45,7 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
   private val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
   private var webView: WebView? = null
 
-  /** The app's setting for touch vibration. Default on. The web side sends it at startup and on every change */
+  /** The app's setting for touch vibration, as last given to `set_enabled`. Default on */
   private var savedEnabled: Boolean
     get() = prefs.getBoolean(ENABLED_KEY, true)
     set(v) = prefs.edit().putBoolean(ENABLED_KEY, v).apply()
@@ -98,8 +98,8 @@ class HapticsPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   /**
-   * Saves the app's setting, applies it to the WebView, and resolves after that (the web side sends the next
-   * value only after this one is done). When there is no WebView yet it only saves and resolves (the next
+   * Saves the app's setting, applies it to the WebView, and resolves after that (so a caller which waits for it
+   * keeps the order of the values). When there is no WebView yet it only saves and resolves (the next
    * load applies it). A failed apply rejects with a fixed word.
    */
   @Command
