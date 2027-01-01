@@ -763,6 +763,7 @@ impl MultiProcessLog {
         self.pid
     }
 
+    /// The line is redacted as by [`format_log_line`].
     pub fn append(&self, level: Level, scope: &str, message: &str) -> Result<(), DiagError> {
         let line = format_multi_log_line(
             level,

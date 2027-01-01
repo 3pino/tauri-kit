@@ -94,7 +94,8 @@ pub struct ThemeState {
     pub error: Option<String>,
 }
 
-/// A theme taken over from elsewhere (the themes Disnans kept on the server).
+/// A theme taken over from elsewhere (the themes Disnans kept on the server). The import can be removed once every
+/// PC has opened Disnans 0.2.107 or later.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Import {
     pub id: String,

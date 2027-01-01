@@ -306,7 +306,7 @@ fn redact_pem_blocks(text: &str) -> String {
                 cursor = line_end;
                 continue;
             }
-                break;
+            break;
         }
 
         rest = &rest[end_pos..];

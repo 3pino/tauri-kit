@@ -373,7 +373,8 @@ fn is_process_elevated() -> Result<bool, windows::core::Error> {
     }
 }
 
-/// Only listen when elevation is known to be false (fail closed when elevated or unknown).
+/// Only listen when elevation is known to be false (fail closed when elevated or unknown): otherwise a program of
+/// the same user which is not elevated could connect and run commands as administrator through `eval`.
 #[cfg(windows)]
 fn should_start_for_elevation(elevation: &Result<bool, impl std::fmt::Display>) -> bool {
     matches!(elevation, Ok(false))

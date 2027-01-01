@@ -225,6 +225,7 @@ pub fn set_field(text: &str, field: &str, value: &Value) -> Result<String, Jsonc
     };
 
     let result = format!("{bom}{out}");
+    // Safety net: verify the updated document still parses cleanly.
     let _ = parse_value(result.as_bytes())?;
     Ok(result)
 }
@@ -539,6 +540,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_whitespace_only_and_handles_comments_and_missing_file() {
+        // 0-byte or whitespace-only must error so truncated files mid-save are never clobbered.
         assert!(matches!(set_field("", "theme", &json!("dark")), Err(JsoncError::Syntax(_))));
         assert!(matches!(
             set_field("  \n\t\r\n", "theme", &json!("dark")),
