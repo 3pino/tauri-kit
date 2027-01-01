@@ -20,7 +20,8 @@ pub(crate) trait Window {
     fn visible(&self) -> bool;
     /// May not return
     fn move_to(&self, desktop: DesktopId) -> Result<(), String>;
-    /// If it has the focus, gives it to the window that was in front when the app started
+    /// If it has the focus, gives it to the window that was in front when the app started. Also ends the flashing of
+    /// its taskbar button
     fn give_up_focus(&self);
 }
 
@@ -142,8 +143,9 @@ mod system {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::Shell::{IVirtualDesktopManager, VirtualDesktopManager};
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetShellWindow, GetWindowLongW, IsIconic,
-        IsWindowVisible, SetForegroundWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        EnumWindows, FLASHW_STOP, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetForegroundWindow,
+        GetShellWindow, GetWindowLongW, IsIconic, IsWindowVisible, SetForegroundWindow,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
     use windows::core::{BOOL, GUID};
 
@@ -232,6 +234,18 @@ mod system {
         asked.is_ok() && cloaked != 0
     }
 
+    fn stop_flashing(window: HWND) {
+        let info = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd: window,
+            dwFlags: FLASHW_STOP,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        // SAFETY: a structure of the given size; a stale handle makes the call do nothing
+        let _ = unsafe { FlashWindowEx(&info) };
+    }
+
     fn extended_style(window: HWND) -> u32 {
         // SAFETY: a query of a window handle, which answers 0 for one that is gone
         unsafe { GetWindowLongW(window, GWL_EXSTYLE) as u32 }
@@ -303,18 +317,20 @@ mod system {
             let (window, before) = (self.window.raw(), self.before.raw());
             // SAFETY: queries and a focus change; the latter is allowed to the process that has the focus
             unsafe {
-                if GetForegroundWindow() != window {
-                    return;
+                if GetForegroundWindow() == window {
+                    // The desktop itself is a tool window, and can be what was in front
+                    let shell = GetShellWindow();
+                    let next = if before != window && (before == shell || takes_focus(before)) {
+                        before
+                    } else {
+                        front_window(window).unwrap_or(shell)
+                    };
+                    let _ = SetForegroundWindow(next);
                 }
-                // The desktop itself is a tool window, and can be what was in front
-                let shell = GetShellWindow();
-                let next = if before != window && (before == shell || takes_focus(before)) {
-                    before
-                } else {
-                    front_window(window).unwrap_or(shell)
-                };
-                let _ = SetForegroundWindow(next);
             }
+            // A restarted app is refused the focus at first, which makes its taskbar button flash, and takes it another
+            // way; given back here, the button flashes on. It can only be ended while it flashes (a few seconds)
+            stop_flashing(window);
         }
     }
 }
