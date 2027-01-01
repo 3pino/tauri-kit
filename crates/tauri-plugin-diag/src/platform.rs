@@ -106,7 +106,6 @@ pub fn save_unique_file(downloads_dir: &Path, filename: &str, text: &str) -> Res
     Err("too many report files with the same timestamp".to_owned())
 }
 
-/// Returns a short OS label for `ReportMeta::os` on desktop platforms.
 pub fn desktop_os_label() -> String {
     format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
 }

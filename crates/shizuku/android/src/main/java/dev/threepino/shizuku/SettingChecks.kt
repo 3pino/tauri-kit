@@ -162,7 +162,6 @@ object SettingChecks {
         return "$pkg/${if (cls.startsWith(".")) pkg + cls else cls}"
     }
 
-    /** Whether [item] is in place now. */
     fun isOk(ctx: Context, item: Item): Boolean = try {
         val pkg = ctx.packageName
         when (item.kind) {

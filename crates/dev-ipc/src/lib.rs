@@ -148,7 +148,6 @@ impl DevRequest {
     }
 }
 
-/// The request line.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RequestLine {
     pub v: u32,

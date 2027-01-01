@@ -109,7 +109,6 @@ impl Handoff {
         }
     }
 
-    /// Connected to pinohub now.
     pub fn is_connected(&self) -> bool {
         self.shared.out.lock().map(|o| o.is_some()).unwrap_or(false)
     }

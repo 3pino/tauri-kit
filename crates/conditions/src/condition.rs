@@ -12,7 +12,6 @@ pub enum Platform {
 }
 
 impl Platform {
-    /// The one this program was built for.
     pub const fn current() -> Self {
         if cfg!(target_os = "android") {
             Platform::Android
@@ -54,8 +53,8 @@ pub struct Condition {
     pub any: Vec<Term>,
 }
 
-/// The name without the `pinohub-` which Pinohub joins the tailnet under, unless the OS's Tailscale carries the
-/// device: one device, either way.
+/// The name without the `pinohub-` prefix. Pinohub joins the tailnet with it, and the OS's Tailscale without it:
+/// both are the same device.
 fn plain(name: &str) -> &str {
     const PREFIX: &str = "pinohub-";
     match name.get(..PREFIX.len()) {
@@ -66,7 +65,6 @@ fn plain(name: &str) -> &str {
     }
 }
 
-/// Whether `name` can be a device's name.
 fn is_device_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -134,7 +132,6 @@ impl Condition {
         })
     }
 
-    /// The device names it names.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.any.iter().filter_map(|term| match term {
             Term::Device(name) => Some(name.as_str()),

@@ -7,8 +7,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Registry allowing an app's Kotlin code (e.g. Disnans service states or Pinohub CoreProvider
- * bridge) to contribute named sections to diagnostic reports built by `tauri-plugin-diag`.
+ * Registry allowing an app's Kotlin code to contribute named sections to diagnostic reports built
+ * by `tauri-plugin-diag`.
  *
  * Each provider runs on a background daemon thread with a per-section timeout (default 5 s),
  * isolated from exceptions and hangs (`(read failed: ...)` / `(timeout)`), and its output is
@@ -28,12 +28,10 @@ object DiagSections {
         providers[clean] = provider
     }
 
-    /** Removes a previously registered provider. */
     fun unregister(title: String) {
         providers.remove(title.trim())
     }
 
-    /** Removes all registered providers (for tests). */
     fun clearForTest() {
         providers.clear()
     }
@@ -42,7 +40,7 @@ object DiagSections {
     fun collect(context: Context, timeoutMs: Long = DEFAULT_TIMEOUT_MS): List<Section> =
         collectEntries(providers.mapValues { (_, fn) -> { fn(context) } }, timeoutMs)
 
-    /** Pure collection logic shared by [collect] and JVM unit tests. */
+    /** [collect] without a `Context`, so that JVM unit tests can run it. */
     internal fun collectEntries(
         entries: Map<String, () -> String?>,
         timeoutMs: Long = DEFAULT_TIMEOUT_MS,

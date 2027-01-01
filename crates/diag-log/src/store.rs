@@ -12,13 +12,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Active log file name for single-process apps.
 pub const APP_LOG_FILE: &str = "app.log";
-/// Rotated backup log file name for single-process apps.
 pub const APP_LOG_PREV_FILE: &str = "app.1.log";
-/// Advisory lock file name for single-process apps.
 pub const APP_LOG_LOCK_FILE: &str = "app.lock";
-/// Crash/panic log file name.
 pub const CRASH_LOG_FILE: &str = "crash.log";
 /// Cutoff timestamp marker created when clearing multi-process logs.
 pub const CLEARED_MARKER_FILE: &str = ".cleared";
@@ -29,11 +25,8 @@ pub const DEFAULT_APP_LOG_MAX_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_MAX_LINE_CHARS: usize = 2000;
 /// Maximum bytes passed into secret redaction per log line before truncating.
 pub const MAX_REDACT_INPUT_BYTES: usize = 16 * 1024;
-/// Default per-file limit for multi-process logs (256 KiB).
 pub const DEFAULT_MULTI_FILE_MAX_BYTES: u64 = 256 * 1024;
-/// Default total directory limit for multi-process logs (2 MiB).
 pub const DEFAULT_MULTI_TOTAL_MAX_BYTES: u64 = 2 * 1024 * 1024;
-/// Default maximum file count for multi-process logs.
 pub const DEFAULT_MULTI_MAX_FILES: usize = 40;
 /// Default excerpt cap when reading logs into a report (512 KiB).
 pub const DEFAULT_LOG_EXCERPT_BYTES: usize = 512 * 1024;
@@ -44,7 +37,6 @@ const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 static MULTI_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Severity level for diagnostic log entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -179,9 +171,7 @@ pub fn format_log_line(level: Level, scope: &str, message: &str) -> String {
     format_log_line_at(&time::log_timestamp(), level, scope, message)
 }
 
-/// Formats a single diagnostic log line with an explicit timestamp string.
-///
-/// Secrets and home-directory paths are redacted before collapsing newlines and truncating.
+/// [`format_log_line`] with an explicit timestamp string.
 pub fn format_log_line_at(timestamp: &str, level: Level, scope: &str, message: &str) -> String {
     let clean_scope = sanitize_scope(scope);
     let prefix = format!("{timestamp} {} [{clean_scope}] ", level.tag());
@@ -216,7 +206,6 @@ fn format_prefixed_line(prefix: &str, message: &str) -> String {
     format!("{prefix}{clean_msg}\n")
 }
 
-/// Rejects `path` if it lies inside a `secrets/` directory.
 pub(crate) fn reject_secrets_path(path: &Path, known_logs_dir: Option<&Path>) -> Result<(), DiagError> {
     if is_secrets_path(path, known_logs_dir) {
         return Err(DiagError::SecretsPathForbidden(path.to_path_buf()));
@@ -270,7 +259,6 @@ fn retry_denied<T>(
     }
 }
 
-/// Rejects `path` if it is a symbolic link.
 pub(crate) fn reject_symlink(path: &Path) -> Result<(), DiagError> {
     reject_symlink_retrying(path, REPLACED_RETRIES)
 }
@@ -445,7 +433,6 @@ pub(crate) fn truncate_keep_tail(text: &str, max_bytes: usize, marker: &str) -> 
     (out, true)
 }
 
-/// Truncates `text` from the end so it fits within `max_bytes` without splitting UTF-8.
 pub(crate) fn truncate_utf8_prefix(text: &str, max_bytes: usize) -> &str {
     if text.len() <= max_bytes {
         return text;
@@ -518,10 +505,6 @@ pub(crate) fn read_file_tail_checked(
     Ok(out)
 }
 
-// ---------------------------------------------------------------------------
-// Single-process log (`app.log` + `app.1.log` + `app.lock`)
-// ---------------------------------------------------------------------------
-
 /// Rotating single-process diagnostic log stored under `<logs_dir>/app.log` and `app.1.log`.
 ///
 /// Operations acquire an OS advisory lock (`app.lock`) with a bounded timeout
@@ -535,12 +518,10 @@ pub struct SingleProcessLog {
 }
 
 impl SingleProcessLog {
-    /// Creates a logger pointing at `dir` with the default 512 KiB per-file limit.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self::with_limit(dir, DEFAULT_APP_LOG_MAX_BYTES)
     }
 
-    /// Creates a logger pointing at `dir` with a custom per-file byte limit.
     pub fn with_limit(dir: impl Into<PathBuf>, max_file_bytes: u64) -> Self {
         Self {
             dir: dir.into(),
@@ -556,27 +537,22 @@ impl SingleProcessLog {
         self
     }
 
-    /// Creates a logger using `paths.logs_dir()`.
     pub fn from_app_paths(paths: &AppPaths) -> Self {
         Self::new(paths.logs_dir())
     }
 
-    /// The log directory path.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Active log file path (`<dir>/app.log`).
     pub fn current_path(&self) -> PathBuf {
         self.dir.join(APP_LOG_FILE)
     }
 
-    /// Rotated backup log file path (`<dir>/app.1.log`).
     pub fn previous_path(&self) -> PathBuf {
         self.dir.join(APP_LOG_PREV_FILE)
     }
 
-    /// Lock file path (`<dir>/app.lock`).
     pub fn lock_path(&self) -> PathBuf {
         self.dir.join(APP_LOG_LOCK_FILE)
     }
@@ -587,17 +563,14 @@ impl SingleProcessLog {
         self.append_raw(&line)
     }
 
-    /// Appends an `Info` log line.
     pub fn info(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Info, scope, message)
     }
 
-    /// Appends a `Warn` log line.
     pub fn warn(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Warn, scope, message)
     }
 
-    /// Appends an `Error` log line.
     pub fn error(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Error, scope, message)
     }
@@ -677,10 +650,6 @@ pub(crate) fn remove_regular_file(path: &Path) -> Result<(), DiagError> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Multi-process log (`p-<start_ms>-<pid>[-<seq>].log` + `.1.log` + `.cleared`)
-// ---------------------------------------------------------------------------
-
 /// Limits for [`MultiProcessLog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MultiProcessConfig {
@@ -713,8 +682,8 @@ struct MultiWriterInner {
     open_denied: DeniedOpens,
 }
 
-/// Multi-process diagnostic log writer (for apps such as Kakiume where several host
-/// processes log into the same `logs/` directory without contending on a shared lock).
+/// Multi-process diagnostic log writer: several processes log into the same `logs/`
+/// directory without contending on a shared lock.
 ///
 /// Each instance writes to `p-<start_ms>-<pid>[-<seq>].log`, rotates to `.1.log`, and
 /// automatically attaches `[<process>:<pid>:<tid>]` after `[<scope>]`.
@@ -730,17 +699,14 @@ pub struct MultiProcessLog {
 }
 
 impl MultiProcessLog {
-    /// Creates a multi-process writer in `dir` with default limits (256 KiB / 2 MiB / 40 files).
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self::with_config(dir, MultiProcessConfig::default())
     }
 
-    /// Creates a multi-process writer using `paths.logs_dir()`.
     pub fn from_app_paths(paths: &AppPaths) -> Self {
         Self::new(paths.logs_dir())
     }
 
-    /// Creates a multi-process writer with custom limits.
     pub fn with_config(dir: impl Into<PathBuf>, config: MultiProcessConfig) -> Self {
         let dir = dir.into();
         let start_ms = time::unix_millis();
@@ -776,17 +742,14 @@ impl MultiProcessLog {
         }
     }
 
-    /// The log directory path.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
-    /// Active per-process log file path.
     pub fn current_path(&self) -> &Path {
         &self.current
     }
 
-    /// Rotated backup file path for this writer.
     pub fn previous_path(&self) -> &Path {
         &self.previous
     }
@@ -796,12 +759,10 @@ impl MultiProcessLog {
         &self.proc_name
     }
 
-    /// Process ID automatically attached to every line.
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
-    /// Appends a formatted, redacted line tagged with `[<process>:<pid>:<tid>]`.
     pub fn append(&self, level: Level, scope: &str, message: &str) -> Result<(), DiagError> {
         let line = format_multi_log_line(
             level,
@@ -814,17 +775,14 @@ impl MultiProcessLog {
         self.append_raw(&line)
     }
 
-    /// Appends an `Info` log line.
     pub fn info(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Info, scope, message)
     }
 
-    /// Appends a `Warn` log line.
     pub fn warn(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Warn, scope, message)
     }
 
-    /// Appends an `Error` log line.
     pub fn error(&self, scope: &str, message: &str) -> Result<(), DiagError> {
         self.append(Level::Error, scope, message)
     }

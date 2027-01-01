@@ -9,8 +9,8 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Reads Android 11+ (`ApplicationExitInfo`) process exit reasons, including child processes
- * for multi-process apps such as Pinohub.
+ * Reads Android 11+ (`ApplicationExitInfo`) process exit reasons, including those of the child
+ * processes of a multi-process app.
  */
 object ExitReasons {
     const val DEFAULT_MAX_ENTRIES = 12
@@ -48,7 +48,6 @@ object ExitReasons {
         else -> "UNKNOWN($reason)"
     }
 
-    /** Short name for `RunningAppProcessInfo.IMPORTANCE_*`. */
     fun importanceName(importance: Int): String = when {
         importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND -> "foreground"
         importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE -> "foreground_service"
@@ -58,7 +57,7 @@ object ExitReasons {
         else -> "gone($importance)"
     }
 
-    /** Formats a single exit reason entry. Pure function testable on JVM. */
+    /** Takes an [Entry], not an `ApplicationExitInfo`, so that JVM tests can run it. */
     fun renderEntry(
         entry: Entry,
         formatter: SimpleDateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US),
@@ -83,11 +82,9 @@ object ExitReasons {
         return sb.toString()
     }
 
-    /** Formats a list of exit entries (newest first). */
     fun formatEntries(entries: List<Entry>, includeDescription: Boolean = true): String =
         if (entries.isEmpty()) "(none)" else entries.joinToString("\n") { renderEntry(it, includeDescription = includeDescription) }
 
-    /** Returns historical exit reasons on Android 11+, or an empty list on older versions. */
     fun list(context: Context, max: Int = DEFAULT_MAX_ENTRIES, processFilter: String? = null): List<Entry> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return emptyList()
         val am = context.getSystemService(ActivityManager::class.java) ?: return emptyList()
@@ -130,7 +127,6 @@ object ExitReasons {
         prefs.edit().putLong("seen_ms", fresh.last().timeMs).apply()
     }
 
-    /** Returns the formatted `exit_reasons` report section. */
     fun report(context: Context, max: Int = DEFAULT_MAX_ENTRIES, includeDescription: Boolean = true): String {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return "(Android 10 and older do not keep process exit reasons)"

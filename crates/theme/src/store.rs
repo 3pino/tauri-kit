@@ -67,7 +67,6 @@ pub enum Change {
     Set { scope: Scope, theme: String, on: bool },
     /// This app follows all apps, or has its own themes (starting from theirs).
     Same { same: bool },
-    /// The order of the list.
     Order { order: Vec<String> },
 }
 
@@ -128,7 +127,6 @@ impl Store {
         self.themes_dir().join(format!("{name}.css"))
     }
 
-    /// The file of a theme, when there is one.
     pub fn file_of(&self, name: &str) -> Option<PathBuf> {
         let path = self.theme_path(name);
         (valid_name(name) && path.is_file()).then_some(path)

@@ -243,7 +243,6 @@ pub async fn dispatch<R: Runtime, T: Send + 'static>(
         .map_err(|_| internal("the UI queue did not answer"))?
 }
 
-/// Sends a request to the WebView and waits for its answer.
 async fn ask<R: Runtime, T: Serialize + Clone + Send + 'static>(
     app: &AppHandle<R>,
     name: &'static str,
@@ -321,7 +320,6 @@ async fn handle<R: Runtime>(app: AppHandle<R>, request: DevRequest) -> DevRespon
 }
 
 impl DevCliState {
-    /// Listens until `shutdown`.
     async fn listen<F>(&self, endpoint: Endpoint, handler: F) -> Result<(), DevError>
     where
         F: Fn(DevRequest) -> HandlerFuture + Send + Sync + 'static,
@@ -337,7 +335,6 @@ impl DevCliState {
     }
 }
 
-/// Returns whether the current Windows process token is elevated.
 #[cfg(windows)]
 fn is_process_elevated() -> Result<bool, windows::core::Error> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -382,7 +379,7 @@ fn should_start_for_elevation(elevation: &Result<bool, impl std::fmt::Display>) 
     matches!(elevation, Ok(false))
 }
 
-/// Called from plugin `setup`: starts listening. A failure is only logged.
+/// A failure to listen is only logged.
 pub fn start<R: Runtime>(app: &AppHandle<R>, app_id: String) {
     #[cfg(windows)]
     {

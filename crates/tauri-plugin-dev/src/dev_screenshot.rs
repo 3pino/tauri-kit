@@ -26,7 +26,6 @@ fn check<R: Runtime>(window: &WebviewWindow<R>) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A captured image: PNG bytes and its size.
 struct Png {
     bytes: Vec<u8>,
     width: u32,

@@ -10,7 +10,6 @@ use crate::DiagError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Report format schema version.
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum report text size matching the 3pino Works Server limit (2 MiB).

@@ -19,7 +19,6 @@ pub struct LocalDateTime {
 }
 
 impl LocalDateTime {
-    /// Returns the current local date/time.
     pub fn now() -> Self {
         platform::now()
     }
@@ -89,7 +88,6 @@ pub fn export_stamp() -> String {
     LocalDateTime::now().format_export_stamp()
 }
 
-/// Returns the current Unix timestamp in milliseconds.
 pub fn unix_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

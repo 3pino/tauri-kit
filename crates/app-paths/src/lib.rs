@@ -137,7 +137,7 @@ impl WorksHome {
         })
     }
 
-    /// Creates a [`WorksHome`] rooted at an explicit absolute directory (for tests or overrides).
+    /// Creates a [`WorksHome`] rooted at an explicit absolute directory.
     pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, PathError> {
         let root = root.into();
         if !root.is_absolute() {
@@ -146,7 +146,6 @@ impl WorksHome {
         Ok(Self { root })
     }
 
-    /// Creates a [`WorksHome`] under an Android app's `filesDir`: `<filesDir>/3pino-works`.
     pub fn from_android_files_dir(files_dir: impl Into<PathBuf>) -> Result<Self, PathError> {
         let files_dir = files_dir.into();
         if !files_dir.is_absolute() {
@@ -157,22 +156,18 @@ impl WorksHome {
         })
     }
 
-    /// The root directory (`~/.3pino-works` or `<filesDir>/3pino-works`).
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// Cross-app shared directory (`<root>/shared`).
     pub fn shared(&self) -> PathBuf {
         self.root.join("shared")
     }
 
-    /// Cross-app shared themes directory (`<root>/shared/themes`).
     pub fn shared_themes(&self) -> PathBuf {
         self.shared().join("themes")
     }
 
-    /// Paths for a specific app (`<root>/<app_id>`).
     pub fn app(&self, app_id: &str) -> Result<AppPaths, PathError> {
         if !is_valid_app_id(app_id) {
             return Err(PathError::InvalidAppId(app_id.to_owned()));
@@ -190,7 +185,7 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Wraps an already-resolved absolute app directory (useful in tests).
+    /// Wraps an already-resolved absolute app directory.
     pub fn from_root(root: impl Into<PathBuf>) -> Result<Self, PathError> {
         let root = root.into();
         if !root.is_absolute() {
@@ -199,12 +194,10 @@ impl AppPaths {
         Ok(Self { root })
     }
 
-    /// The app root directory (`<root>/<app_id>`).
     pub fn root(&self) -> &Path {
         &self.root
     }
 
-    /// User-editable settings file (`<app>/settings.jsonc`).
     pub fn settings_jsonc(&self) -> PathBuf {
         self.root.join("settings.jsonc")
     }
@@ -234,57 +227,54 @@ impl AppPaths {
         moved
     }
 
-    /// Secrets directory (`secrets/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn secrets_dir(&self) -> PathBuf {
         self.managed("secrets")
     }
 
-    /// Device-local directory (`local/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn local_dir(&self) -> PathBuf {
         self.managed("local")
     }
 
-    /// Rebuildable cache directory (`cache/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn cache_dir(&self) -> PathBuf {
         self.managed("cache")
     }
 
-    /// Logs directory (`logs/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn logs_dir(&self) -> PathBuf {
         self.managed("logs")
     }
 
-    /// Large model binaries directory (`models/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn models_dir(&self) -> PathBuf {
         self.managed("models")
     }
 
-    /// Large external tools directory (`tools/`, see [`Self::managed`]).
+    /// Looked up at each call ([`Self::managed`]).
     pub fn tools_dir(&self) -> PathBuf {
         self.managed("tools")
     }
 
-    /// Device identity and per-device flags (`<app>/local/device.json`).
+    /// Device identity and per-device flags.
     pub fn device_json(&self) -> PathBuf {
         self.local_dir().join("device.json")
     }
 
-    /// Desktop window state (`<app>/local/window-state.json`).
     pub fn window_state_json(&self) -> PathBuf {
         self.local_dir().join("window-state.json")
     }
 
-    /// Local UI/runtime state (`<app>/local/state.json`).
+    /// UI and runtime state of this device.
     pub fn state_json(&self) -> PathBuf {
         self.local_dir().join("state.json")
     }
 
-    /// Migration lock file (`<app>/local/migration.lock`).
     pub fn migration_lock(&self) -> PathBuf {
         self.local_dir().join("migration.lock")
     }
 
-    /// Migration completion record (`<app>/local/migration-state.json`).
     pub fn migration_state_json(&self) -> PathBuf {
         self.local_dir().join("migration-state.json")
     }

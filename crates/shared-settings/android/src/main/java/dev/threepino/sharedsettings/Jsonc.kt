@@ -55,8 +55,6 @@ internal object Jsonc {
         is Node.Value -> node.value
     }
 
-    // ---- writing ----
-
     /** [value] as JSON with two-space indentation; the lines after the first start with [indent]. */
     fun stringify(value: Any?, indent: String = ""): String = buildString { write(this, value, indent) }
 
@@ -128,8 +126,6 @@ internal object Jsonc {
         else -> throw IllegalArgumentException("not a JSON value: ${value.javaClass.simpleName}")
     }
 
-    // ---- changing ----
-
     /** [text] with the value at [path] (a name, or a section and a name) set to [value]; the rest stays. */
     fun set(text: String, path: List<String>, value: Any?): String {
         val root = parse(text).root
@@ -200,8 +196,6 @@ internal object Jsonc {
         while (end < text.length && (text[end] == ' ' || text[end] == '\t')) end++
         return text.substring(start, end)
     }
-
-    // ---- reading ----
 
     private val NUMBER = Regex("-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?")
 

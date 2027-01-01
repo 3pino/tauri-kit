@@ -123,7 +123,7 @@ fn parse_error(mut message: String) -> DevResponse {
     }
 }
 
-/// Starts `script`. `Err` is a script that did not parse, so nothing of it ran.
+/// `Err` is a script that did not parse, so nothing of it ran.
 type Started = oneshot::Sender<Result<(), String>>;
 
 #[cfg(target_os = "linux")]

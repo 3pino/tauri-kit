@@ -22,7 +22,7 @@ pub type ProxyUrlFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> +
 /// Callback supplying app-specific lines for the `===== context =====` section.
 pub type ContextFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Option<String> + Send + Sync>;
 
-/// Callback supplying additional log sources (e.g. Pinohub `core.log` / `display.log`).
+/// Callback supplying additional log sources.
 ///
 /// Paths returned here must be trusted app paths; never forward paths from WebView JS.
 pub type ExtraLogsFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>) -> Vec<ExtraLog> + Send + Sync>;
@@ -43,7 +43,7 @@ pub type SummaryFn<R> = Arc<dyn Fn(&DiagHookContext<'_, R>, &str) -> String + Se
 /// Callback invoked before writing a log line from WebView or Rust.
 ///
 /// Returning `None` drops the entry. Returning `Some((scope, message))` writes the
-/// transformed values (for strict allowlist apps such as Fixplor).
+/// transformed values (for apps with a strict allowlist).
 pub type WriteFilterFn = Arc<dyn Fn(Level, &str, &str) -> Option<(String, String)> + Send + Sync>;
 
 /// Callback invoked when the user clears diagnostic logs, allowing apps to clear extra logs.
@@ -61,7 +61,7 @@ pub struct RateLimitConfig {
     pub dedup_window: Duration,
     /// Number of distinct recent lines remembered for deduplication (prevents A/B loops).
     pub recent_keys: usize,
-    /// Sliding/tumbling window duration for `max_lines_per_window`.
+    /// The window of `max_lines_per_window`: its count starts over after this long.
     pub window: Duration,
     /// Maximum lines actually written to disk per `window`.
     pub max_lines_per_window: usize,
@@ -108,7 +108,7 @@ pub struct DiagConfig<R: Runtime = tauri::Wry> {
     /// Install the Android `UncaughtExceptionHandler` once per process.
     pub install_android_crash_handler: bool,
     /// Strip message, file paths, and stack traces from panic, Android crash, and exit-reason
-    /// descriptions (for strict privacy apps such as Fixplor).
+    /// descriptions (for apps with strict privacy rules).
     pub strip_crash_body: bool,
     /// Optional Android process tag (e.g. `"ui"` or `"core"`).
     pub android_process_tag: Option<String>,
@@ -122,25 +122,15 @@ pub struct DiagConfig<R: Runtime = tauri::Wry> {
     pub rate_limit: RateLimitConfig,
     /// Server URL resolver. When `None`, server upload is disabled.
     pub server_url: Option<ServerUrlFn<R>>,
-    /// Optional proxy URL resolver (e.g. `socks5h://127.0.0.1:<port>` for Pinohub).
     pub proxy_url: Option<ProxyUrlFn<R>>,
-    /// App-specific context section provider.
     pub context: Option<ContextFn<R>>,
-    /// Additional trusted log files or inline logs.
     pub extra_logs: Option<ExtraLogsFn<R>>,
-    /// Additional named report sections.
     pub extra_sections: Option<ExtraSectionsFn<R>>,
-    /// Additional crash records (e.g. Go crash dumps).
     pub crash_extra: Option<CrashExtraFn<R>>,
-    /// Optional non-sensitive device label printed in `===== app =====` and sent to `/api/reports`.
     pub device_label: Option<DeviceLabelFn<R>>,
-    /// Optional non-sensitive summary builder printed in `===== app =====` and sent to `/api/reports`.
     pub summary_fn: Option<SummaryFn<R>>,
-    /// Optional write filter/allowlist applied before persisting entries.
     pub write_filter: Option<WriteFilterFn>,
-    /// Optional hook to clear app-managed extra log files.
     pub clear_extra: Option<ClearExtraFn<R>>,
-    /// Optional hook to reveal a saved report file in the desktop file manager.
     pub open_saved: Option<OpenSavedFn>,
 }
 
@@ -238,8 +228,6 @@ impl<R: Runtime> DiagConfig<R> {
         self
     }
 
-    /// Strips message bodies, source file locations, and stack traces from panic, Android crash,
-    /// and exit-reason descriptions (for apps such as Fixplor).
     pub fn strip_crash_body(mut self, enabled: bool) -> Self {
         self.strip_crash_body = enabled;
         self

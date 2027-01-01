@@ -48,7 +48,6 @@ pub(crate) fn now_ms() -> u64 {
     u64::try_from(since_epoch().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The file of what to restore in the app's data folder.
 pub(crate) fn restore_file_in(paths: &app_paths::AppPaths) -> PathBuf {
     paths.local_dir().join("update-restart.json")
 }

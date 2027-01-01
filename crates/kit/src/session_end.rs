@@ -22,7 +22,6 @@ pub mod test;
 /// Process creation flag: the child gets the system's error mode, not the app's.
 pub const CREATE_DEFAULT_ERROR_MODE: u32 = 0x0400_0000;
 
-/// What [`check`] says while the session ends.
 const ENDING: &str = "the Windows session is ending: no process is started";
 
 /// Whether the session is ending: no new process may be started. An app without [`watch`] (a command line program,

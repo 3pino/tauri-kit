@@ -124,7 +124,6 @@ impl Default for Server {
 }
 
 impl Server {
-    /// pinohub is not there.
     pub fn absent() -> Self {
         Self::default()
     }
