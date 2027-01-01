@@ -12,12 +12,15 @@
 //!   - `imported`: ids of themes taken over from elsewhere, never taken over again
 //!
 //! Pinohub Sync keeps these files the same on the user's devices, so they can change at any time.
+//!
+//! The theme plugin and `3pino-works theme` both write through this crate, so it does not depend on Tauri.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use app_paths::WorksHome;
 use app_paths::{fs as paths_fs, jsonc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -25,7 +28,8 @@ use serde_json::{Map, Value};
 /// A new theme's file. Every declaration is a comment: making it changes nothing.
 pub const TEMPLATE: &str = "\
 /* 保存すると、すぐ反映される。色は light-dark(ライト, ダーク)。
-   変えられるもの: https://github.com/3pino/works/blob/main/docs/themes.md */
+   変えられるもの: https://github.com/3pino/works/blob/main/docs/themes.md
+   AI に作らせるときは「3pino-works theme guide を読んで」と伝える。 */
 :root[data-app] {
   /* --accent: light-dark(oklch(0.45 0.11 300), oklch(0.74 0.13 300)); */
   /* --bg: light-dark(oklch(0.97 0.02 90), oklch(0.17 0.02 90)); */
@@ -114,6 +118,16 @@ impl Store {
     /// `shared` is the unified folder's `shared/`; `app` is the app's id (`works/apps.json`).
     pub fn new(shared: PathBuf, app: &str) -> Self {
         Self { shared, app: app.to_owned() }
+    }
+
+    /// The apps which have their own themes, whichever app this is.
+    pub fn apps_with_own(&self) -> Result<Vec<String>, String> {
+        let (_, map) = self.settings()?;
+        Ok(apps_in(&map).into_iter().filter(|app| self.for_app(app).own_of(&map).is_some()).collect())
+    }
+
+    fn for_app(&self, app: &str) -> Self {
+        Self::new(self.shared.clone(), app)
     }
 
     pub fn settings_path(&self) -> PathBuf {
@@ -297,13 +311,8 @@ impl Store {
                     let names = sorted(&all_of(map), &order);
                     put_all(map, &names);
                 }
-                let apps: BTreeSet<String> = [APPS, APP_THEMES]
-                    .iter()
-                    .filter_map(|key| map.get(*key).and_then(Value::as_object))
-                    .flat_map(|object| object.keys().cloned())
-                    .collect();
-                for app in apps {
-                    let other = Self { shared: self.shared.clone(), app };
+                for app in apps_in(map) {
+                    let other = self.for_app(&app);
                     if let Some(names) = other.own_of(map) {
                         other.put_own(map, Some(&sorted(&names, &order)));
                     }
@@ -426,6 +435,15 @@ fn strings(value: Option<&Value>) -> Vec<String> {
         }
     }
     out
+}
+
+/// The ids which settings.jsonc has something about.
+fn apps_in(map: &Map<String, Value>) -> BTreeSet<String> {
+    [APPS, APP_THEMES]
+        .iter()
+        .filter_map(|key| map.get(*key).and_then(Value::as_object))
+        .flat_map(|object| object.keys().cloned())
+        .collect()
 }
 
 fn order_of(map: &Map<String, Value>) -> Vec<String> {
@@ -580,6 +598,7 @@ mod tests {
         assert_eq!(fixplor.state().own, Some(vec!["a".to_owned()]));
         fixplor.change(&set(Scope::Own, "b", true)).unwrap();
         fixplor.change(&set(Scope::Own, "a", false)).unwrap();
+        assert_eq!(disnans.apps_with_own().unwrap(), ["fixplor"]);
         assert_eq!(fixplor.state().applied, ["b"]);
         assert_eq!(disnans.state().applied, ["a"]);
         assert_eq!(disnans.state().own, None);

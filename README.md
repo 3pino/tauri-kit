@@ -14,6 +14,7 @@
 | [`tauri-plugin-pinohub`](crates/pinohub) | Pinohub との連携: サーバーのアドレスと状態を尋ねる。Pinohub を開く。Android では、Pinohub が渡す通知を受ける |
 | [`pinohub-link`](crates/pinohub-link) | CLI 向けに、サーバーのアドレスと Pinohub の状態を読む（Tauri に依存しない。`tauri-plugin-pinohub` の中身） |
 | [`dev-ipc`](crates/dev-ipc) | 開発者 CLI のローカル IPC プロトコルと、Linux・Windows・macOS の通信（Tauri に依存しない） |
+| [`theme-store`](crates/theme-store) | テーマのファイルと、使うテーマの選択の読み書き。`tauri-plugin-theme` と `3pino-works theme` が使う（Tauri に依存しない） |
 | [`app-paths`](crates/app-paths) | 統一保存フォルダ `~/.3pino-works/<アプリ>/` のパス解決、権限付き作成、原子的書き込み、移行の補助、コメント保持 JSONC（Tauri に依存しない） |
 | [`diag-log`](crates/diag-log) | 診断ログの保存・切り替え・秘密の除去・レポートの組み立て・panic の記録（Tauri に依存しない） |
 | [`conditions`](crates/conditions) | 指定の一覧（対象外など）にデバイスの条件を書く構文の解析・判定・編集（Tauri に依存しない） |

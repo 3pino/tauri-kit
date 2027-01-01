@@ -1,6 +1,6 @@
 //! The themes of the 3pino Works apps: a theme is one CSS file which overrides design-system's
 //! variables; several can be on, for all apps or for one app, and they apply in the order of the list. The files
-//! are in the unified folder (`store`), and each running app hears the changes ([`CHANGED_EVENT`], `watch`).
+//! are in the unified folder (`theme-store`), and each running app hears the changes ([`CHANGED_EVENT`], `watch`).
 //!
 //! On Android the files are pinohub's to read: the Kotlin plugin asks it (`android/`), themes are only chosen
 //! and ordered (`editable: false`), and the screen asks again when it comes back (nothing is heard).
@@ -13,7 +13,6 @@
 //! `@3pino/app-kit-web/theme` on the screen. Without a pinohub which has them, a phone has no themes
 //! (`available: false`).
 
-mod store;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod watch;
 
@@ -24,8 +23,8 @@ use tauri::{
     AppHandle, Manager, Runtime,
 };
 
-pub use store::{Change, Import, Scope, ThemeState};
-use store::Store;
+pub use theme_store::{Change, Import, Scope, ThemeState};
+use theme_store::Store;
 
 /// The event a screen hears when what it shows changed; the payload is a [`ThemeState`].
 pub const CHANGED_EVENT: &str = "theme://changed";

@@ -10,7 +10,7 @@ use std::time::Duration;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::store::{Store, ThemeState};
+use theme_store::{Store, ThemeState};
 
 /// Saves of editors and syncs come as several events.
 const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -68,7 +68,7 @@ fn watch(watcher: &mut RecommendedWatcher, watched: &mut HashSet<PathBuf>, store
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{Change, Scope};
+    use theme_store::{Change, Scope};
 
     fn turn_on(store: &Store, theme: &str) {
         store.change(&Change::Set { scope: Scope::All, theme: theme.to_owned(), on: true }).unwrap();
