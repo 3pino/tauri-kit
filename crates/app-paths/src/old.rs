@@ -582,6 +582,68 @@ mod tests {
         assert!(secrets.join("tunnel-auth.json").is_file());
     }
 
+    /// A folder of the new one's is a link to an old folder: what the app reads there is the old files.
+    #[test]
+    fn what_a_link_in_the_new_folder_leads_to_stays() {
+        let world = world();
+        let secrets = world.app.root().join("secrets");
+        fs::create_dir_all(&secrets).unwrap();
+        link(&world.top.join("logs"), &secrets.join("logs"));
+        let done = run(&world, &all(&world)).unwrap();
+        // `config.json` and the empty `old/`; the folder which is linked to and the one around it stay
+        assert_eq!((done.removed, done.left), (2, 2), "{done:?}");
+        assert!(secrets.join("logs").join("app.log").is_file());
+    }
+
+    /// A link to a folder around the old files: they are files of the new folder's too.
+    #[test]
+    fn what_is_under_a_link_of_the_new_folder_stays() {
+        let world = world();
+        let local = world.app.local_dir();
+        link(&world.top, &local.join("old-config"));
+        let done = run(&world, &all(&world)).unwrap();
+        assert_eq!((done.removed, done.left), (0, 4), "{done:?}");
+        untouched(&world);
+    }
+
+    #[test]
+    fn a_link_inside_what_goes_does_not_keep_it() {
+        let world = world();
+        let local = world.app.local_dir();
+        let kept = local.join("before-move-1");
+        write(&kept.join("data").join("a"));
+        link(&kept.join("data"), &kept.join("current"));
+        let items = [Item::folder(&local, &kept, true)];
+        let done = run(&world, &items).unwrap();
+        assert_eq!((done.removed, done.left), (1, 0), "{done:?}");
+        assert!(!kept.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_which_a_new_file_is_a_link_to_stays() {
+        let world = world();
+        let secrets = world.app.root().join("secrets");
+        fs::create_dir_all(&secrets).unwrap();
+        let config = world.top.join("config.json");
+        link(&config, &secrets.join("tunnel-auth.json"));
+        link(
+            &world.top.join("logs").join("app.log"),
+            &secrets.join("app.log"),
+        );
+        // A link to nothing keeps nothing
+        link(&world.home.join("gone"), &secrets.join("gone"));
+        let done = run(&world, &all(&world)).unwrap();
+        assert_eq!((done.removed, done.left), (1, 3), "{done:?}");
+        untouched_files(&world);
+    }
+
+    #[cfg(unix)]
+    fn untouched_files(world: &World) {
+        assert!(world.top.join("config.json").is_file());
+        assert!(world.top.join("logs").join("app.log").is_file());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_stays() {
