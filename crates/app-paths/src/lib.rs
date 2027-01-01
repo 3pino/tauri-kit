@@ -19,6 +19,7 @@ pub mod fs;
 pub mod jsonc;
 pub mod layout;
 pub mod migrate;
+pub mod old;
 
 use std::fmt;
 use std::io;
