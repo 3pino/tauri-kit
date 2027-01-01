@@ -491,6 +491,26 @@ mod tests {
         assert!(world.app.migration_state_json().is_file());
     }
 
+    /// A variable such as `XDG_DATA_HOME` can make an app's old folder the new one, or one around it.
+    #[test]
+    fn nothing_goes_when_the_old_folder_is_the_new_one_or_around_it() {
+        let world = world();
+        let root = world.app.root().to_path_buf();
+        let draft = root.join("drafts").join("a.json");
+        write(&draft);
+        fs::create_dir_all(root.join("empty")).unwrap();
+        let around = root.parent().unwrap().to_path_buf();
+        let items = [
+            Item::file(&root, &draft, true),
+            Item::empty_folder(&root, root.join("empty")),
+            Item::file(&around, &draft, true),
+        ];
+        let done = run(&world, &items).unwrap();
+        assert_eq!((done.removed, done.left), (0, 3));
+        assert!(draft.is_file());
+        assert!(root.join("empty").is_dir());
+    }
+
     /// Kakiume keeps what it moved within its own folder.
     #[test]
     fn an_old_place_named_inside_the_new_folder_goes() {
