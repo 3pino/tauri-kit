@@ -28,8 +28,7 @@ use serde_json::{Map, Value};
 /// A new theme's file. Every declaration is a comment: making it changes nothing.
 pub const TEMPLATE: &str = "\
 /* 保存すると、すぐ反映される。色は light-dark(ライト, ダーク)。
-   変えられるもの: https://github.com/3pino/works/blob/main/docs/themes.md
-   AI に作らせるときは「3pino-works theme guide を読んで」と伝える。 */
+   変えられるもの: https://github.com/3pino/works/blob/main/docs/themes.md */
 :root[data-app] {
   /* --accent: light-dark(oklch(0.45 0.11 300), oklch(0.74 0.13 300)); */
   /* --bg: light-dark(oklch(0.97 0.02 90), oklch(0.17 0.02 90)); */
